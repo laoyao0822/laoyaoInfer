@@ -3,7 +3,10 @@
 
 #include <array>
 #include <exception>
+#include <map>
+#include <memory>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 using namespace laoyao::infer;
@@ -160,12 +163,98 @@ void pins_and_eviction_follow_resource_lifetimes() {
     CHECK(cache.evict(0, 1) == std::vector<PrefixResource>{{0, 4, 17}});
     CHECK(cache.match_and_pin(chain).pin.size() == 0);
 
-    // 用页末位置最大的资源优先淘汰，验证排序策略可替换。
-    PrefixManager deepest(4, {CacheGroup::full()}, [](const EvictionCandidate& a, const EvictionCandidate& b) noexcept {
-        return a.resource.end > b.resource.end;
-    });
-    CHECK(deepest.publish(chain, 4, 0, 17) && deepest.publish(chain, 8, 0, 42));
-    CHECK(deepest.evict(0, 1) == std::vector<PrefixResource>{{0, 8, 42}});
+    // 用页末位置最大的叶资源优先淘汰，验证 EvictionPolicy 可按独立策略替换。
+    class DeepestFirstPolicy final : public EvictionPolicy {
+    public:
+        void on_insert(const BlockHash& key, const PrefixResource& resource) override { ends_.emplace(key, resource.end); }
+        void on_evictable(const BlockHash& key) override { evictable_.emplace(ends_.at(key), key); }
+        void on_protected(const BlockHash& key) override {
+            const auto [first, last] = evictable_.equal_range(ends_.at(key));
+            for (auto it = first; it != last; ++it) {
+                if (it->second == key) {
+                    evictable_.erase(it);
+                    return;
+                }
+            }
+        }
+        std::optional<BlockHash> pop_victim() override {
+            if (evictable_.empty()) return std::nullopt;
+            const auto first = evictable_.begin();
+            const BlockHash victim = first->second;
+            evictable_.erase(first);
+            ends_.erase(victim);
+            return victim;
+        }
+        std::size_t evictable_count() const override { return evictable_.size(); }
+
+    private:
+        std::unordered_map<BlockHash, std::size_t, BlockHashHasher> ends_;
+        std::multimap<std::size_t, BlockHash, std::greater<>> evictable_;
+    };
+
+    PrefixManager deepest(4, {CacheGroup::full()}, [] { return std::make_unique<DeepestFirstPolicy>(); });
+    auto branch_tokens = tokens;
+    branch_tokens[4] = -77;
+    BlockHashChain short_branch(4, "full");
+    short_branch.extend(std::span(branch_tokens).first(8));
+    BlockHashChain long_branch(4, "full");
+    long_branch.extend(std::span(tokens).first(12));
+    CHECK(deepest.publish(long_branch, 4, 0, 17) && deepest.publish(long_branch, 8, 0, 42) &&
+          deepest.publish(long_branch, 12, 0, 63) && deepest.publish(short_branch, 8, 0, 99));
+    // 两支叶页分别为 end=12 和 end=8，自定义策略优先淘汰更深的 end=12。
+    CHECK(deepest.evict(0, 1) == std::vector<PrefixResource>{{0, 12, 63}});
+}
+
+// 验证 Full Attention 的 LRU 淘汰从叶页向根页推进，不产生不可命中的孤儿页，且不影响 SWA。
+void full_lru_evicts_leaves_before_ancestors() {
+    BlockHashChain a(4, "lru-full");
+    a.extend(std::span(tokens).first(16));
+    auto branch_tokens = tokens;
+    branch_tokens[4] = -99;
+    BlockHashChain b(4, "lru-full");
+    b.extend(std::span(branch_tokens).first(8));
+
+    PrefixManager cache(4, {CacheGroup::full(), CacheGroup::swa(4)});
+    for (std::size_t end : {4, 8, 12, 16}) {
+        CHECK(cache.publish(a, end, 0, end));
+        CHECK(cache.publish(a, end, 1, 100 + end));
+    }
+    // 顺序发布后，Full 组必须先淘汰叶页 16，剩余 12 个 token 仍可完整命中。
+    CHECK(cache.evict(0, 1) == std::vector<PrefixResource>{{0, 16, 16}});
+    CHECK(cache.match_and_pin(a).matched_tokens == 12);
+    // SWA 组无父子依赖，仍优先淘汰最旧的页 4。
+    CHECK(cache.evict(1, 1) == std::vector<PrefixResource>{{1, 4, 104}});
+
+    // 分叉前缀：共享根页 4，分支 A 为 4->8->12（更旧），分支 B 为 4->8'（更新）。
+    CHECK(cache.publish(b, 8, 0, 208));
+    CHECK(cache.publish(b, 8, 1, 218));
+    CHECK(cache.evict(0, 1) == std::vector<PrefixResource>{{0, 12, 12}});
+    CHECK(cache.evict(0, 1) == std::vector<PrefixResource>{{0, 8, 8}});
+    // 此时分支 B 仍依赖根页 4，必须先淘汰 8' 再淘汰根页 4。
+    CHECK(cache.match_and_pin(b).matched_tokens == 8);
+    CHECK(cache.evict(0, 2) == std::vector<PrefixResource>({{0, 8, 208}, {0, 4, 4}}));
+    CHECK(cache.evict(0, 1).empty());
+
+    // 独立双链：淘汰冷链叶页后解锁的冷父页仍保留原访问时间，不会误删更热链的叶页。
+    auto cold_tokens = tokens;
+    cold_tokens[0] = -50;
+    BlockHashChain hot(4, "lru-recency");
+    hot.extend(std::span(tokens).first(8));
+    BlockHashChain cold(4, "lru-recency");
+    cold.extend(std::span(cold_tokens).first(8));
+    PrefixManager recency(4, {CacheGroup::full()});
+    CHECK(recency.publish(hot, 4, 0, 1) && recency.publish(hot, 8, 0, 2));
+    CHECK(recency.publish(cold, 4, 0, 3) && recency.publish(cold, 8, 0, 4));
+    CHECK(recency.match_and_pin(hot).matched_tokens == 8);
+    CHECK(recency.evict(0, 2) == std::vector<PrefixResource>({{0, 8, 4}, {0, 4, 3}}));
+    CHECK(recency.match_and_pin(hot).matched_tokens == 8);
+
+    // publish_and_pin 传入父哈希时同样建立父子保护。
+    CHECK(cache.publish(a, 4, 0, 4));
+    auto child = cache.publish_and_pin({a.pages()[1], 0}, {0, 8, 8}, a.pages()[0]);
+    CHECK(child.accepted && cache.evict(0, 1).empty());
+    cache.unpin(child.pin);
+    CHECK(cache.evict(0, 2) == std::vector<PrefixResource>({{0, 8, 8}, {0, 4, 4}}));
 }
 
 }  // namespace
@@ -178,4 +267,5 @@ int main() {
     exact_pins_protect_the_canonical_slot();
     bulk_publication_pins_each_receiver();
     pins_and_eviction_follow_resource_lifetimes();
+    full_lru_evicts_leaves_before_ancestors();
 }

@@ -8,7 +8,7 @@
 namespace laoyao::infer {
 
 // 槽位列表已分配，在索引锁内逐一增加引用。
-void PrefixPin::acquire(const std::shared_ptr<detail::PrefixIndex>& index) noexcept {
+void PrefixPin::acquire(const std::shared_ptr<detail::PrefixIndex>& index) {
     index_ = index;
     for (auto* slot : slots_) index_->acquire(*slot);
 }
@@ -36,6 +36,6 @@ void PrefixPin::release() noexcept {
 }
 
 // 借用第 i 个组槽的资源记录，包括该槽所有分片的物理页。
-const PrefixResource& PrefixPin::operator[](std::size_t i) const { return slots_[i]->candidate.resource; }
+const PrefixResource& PrefixPin::operator[](std::size_t i) const { return slots_[i]->resource; }
 
 }  // namespace laoyao::infer

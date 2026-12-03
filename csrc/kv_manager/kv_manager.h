@@ -26,7 +26,8 @@ public:
 
     // 建立实例的前缀布局，按 pool_sizes 的顺序初始化物理池。
     KVManager(std::size_t page_size, std::string_view cache_namespace, std::vector<CacheGroup> groups,
-              EvictionPolicy policy = least_recently_used, std::span<const std::size_t> pool_sizes = {});
+              EvictionPolicyFactory policy_factory = make_lru_eviction_policy,
+              std::span<const std::size_t> pool_sizes = {});
     // 控制线程读取容量快照，数组下标即 PoolId。
     [[nodiscard]] std::vector<PoolCapacity> capacities() const { return allocator_.capacities(); }
     // 按输入顺序查询前缀长度。整批取不到同一份视图时返回 nullopt。

@@ -27,4 +27,9 @@ std::size_t CacheGroup::required_pages(std::size_t prefix_pages, std::size_t pag
     }, rule_);
 }
 
+// 由本组的规则判断槽位当前是否具备淘汰资格。
+bool CacheGroup::can_evict(std::size_t pins, std::size_t children) const {
+    return std::visit([pins, children](const auto& rule) { return rule.can_evict(pins, children); }, rule_);
+}
+
 }  // namespace laoyao::infer

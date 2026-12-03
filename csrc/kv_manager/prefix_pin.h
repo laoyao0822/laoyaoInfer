@@ -37,7 +37,7 @@ public:
 private:
     friend class PrefixManager;
     // 在调用方的索引锁内取得已收集的槽位引用。
-    void acquire(const std::shared_ptr<detail::PrefixIndex>& index) noexcept;
+    void acquire(const std::shared_ptr<detail::PrefixIndex>& index);
     // 归还持有的所有引用，并清空凭据。
     void release() noexcept;
     std::shared_ptr<detail::PrefixIndex> index_;

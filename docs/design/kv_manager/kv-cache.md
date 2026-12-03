@@ -22,7 +22,7 @@ flowchart TD
 
 `PrefixManager` 维护 `BlockHash → PrefixEntry` 索引。同一个页前缀下，Full Attention、SWA 的页和 KDA 快照分别登记在各自的缓存组。`PrefixManager` 计算所有必需组都能恢复的最长前缀，由 `KVManager` 将命中长度和 `PrefixPin` 返回给 Scheduler。设备读取期间，租约持续保护用到的资源。[前缀条目与匹配规则](prefix-manager.md)
 
-`KVManager` 在每条请求的 `RequestKV` 中维护块表，登记命中的页号和新分配的页号。它通过 `KVAllocator` 预留各池容量、分配物理页和归还引用。需要回收时，`PrefixManager` 按 `EvictionPolicy` 移除未被 pin 的缓存，`GPUAllocator` 在最后一份物理引用归还后复用该页。[容量预留与物理页分配](kv-allocator.md)
+`KVManager` 在每条请求的 `RequestKV` 中维护块表，登记命中的页号和新分配的页号。它通过 `KVAllocator` 预留各池容量、分配物理页和归还引用。需要回收时，`PrefixManager` 按各组组件的淘汰资格与独立的 `EvictionPolicy` 移除可淘汰缓存，`GPUAllocator` 在最后一份物理引用归还后复用该页。[容量预留与物理页分配](kv-allocator.md)
 
 ## 结构和调用关系总图
 

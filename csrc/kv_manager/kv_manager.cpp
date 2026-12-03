@@ -8,8 +8,10 @@ namespace laoyao::infer {
 
 // 空链只计算一次根哈希，每个新请求从同一命名空间和页大小开始。
 KVManager::KVManager(std::size_t page_size, std::string_view cache_namespace, std::vector<CacheGroup> groups,
-                     EvictionPolicy policy, std::span<const std::size_t> pool_sizes)
-    : empty_chain_(page_size, cache_namespace), allocator_(pool_sizes), prefixes_(page_size, std::move(groups), policy) {}
+                     EvictionPolicyFactory policy_factory, std::span<const std::size_t> pool_sizes)
+    : empty_chain_(page_size, cache_namespace),
+      allocator_(pool_sizes),
+      prefixes_(page_size, std::move(groups), std::move(policy_factory)) {}
 
 // 两种长度共用已发布页的读数。启用预测时，另计那些前置依赖仍可完成的生产。
 std::optional<std::vector<kv::SearchResult>> KVManager::search(
@@ -104,7 +106,8 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
     lease->prefix_ = local.grant.pin;
     lease->parts_.reserve(request.targets.size());
     for (const auto& target : request.targets) {
-        const PrefixKey key{local.chain.pages()[target.end / local.chain.page_size() - 1], target.group_id};
+        const auto page_index = target.end / local.chain.page_size() - 1;
+        const PrefixKey key{local.chain.pages()[page_index], target.group_id};
         auto ready = prefixes_.pin_ready(key);
         const bool produces = ready.size() == 0;
         if (produces) {
@@ -115,6 +118,7 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
         }
 
         auto segment = std::make_shared<PendingKV::Segment>(key, target.end, 0);
+        if (page_index > 0) segment->parent = local.chain.pages()[page_index - 1];
         if (produces) {
             segment->production_id = next_production_id_++;
             for (auto index : target.after) segment->inputs.push_back(lease->parts_[index].segment);
@@ -142,7 +146,8 @@ bool KVManager::settle(const Completion& completion) {
         return true;
     }
     if (!segment.inputs_ready()) return false;
-    auto published = prefixes_.publish_and_pin(segment.key, {segment.key.group_id, segment.end, *completion.handle});
+    auto published =
+        prefixes_.publish_and_pin(segment.key, {segment.key.group_id, segment.end, *completion.handle}, segment.parent);
     PendingKV::finish(segment, producers_.get(), std::move(published.pin));
     return published.accepted;
 }

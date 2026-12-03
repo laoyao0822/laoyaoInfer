@@ -24,7 +24,7 @@ KVManager::Grant match(KVManager& manager, std::string id, std::span<const std::
 // 实例按启动时的池号返回容量，只配置前缀时返回空列表。
 void instance_pool_capacities() {
     const std::size_t sizes[]{8, 3};
-    const KVManager manager(4, "model", {CacheGroup::full()}, least_recently_used, sizes);
+    const KVManager manager(4, "model", {CacheGroup::full()}, make_lru_eviction_policy, sizes);
     const auto pools = manager.capacities();
     CHECK(pools.size() == 2 && pools[0].total == 8 && pools[1].total == 3);
 

@@ -1,6 +1,12 @@
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
-add_library(laoyao_prefix_manager STATIC block_hash.cpp components/cache_group.cpp prefix_manager.cpp ../prefix_pin.cpp)
+add_library(laoyao_prefix_manager STATIC
+    block_hash.cpp
+    components/cache_group.cpp
+    eviction_policy/lru_policy.cpp
+    prefix_manager.cpp
+    ../prefix_pin.cpp
+)
 target_compile_features(laoyao_prefix_manager PUBLIC cxx_std_20)
 target_include_directories(laoyao_prefix_manager PUBLIC "${PROJECT_SOURCE_DIR}/csrc")
 target_link_libraries(laoyao_prefix_manager PRIVATE OpenSSL::Crypto Threads::Threads)

@@ -38,6 +38,7 @@ public:
         State state = State::Pending;
         PrefixPin pin;  // Ready 时保护这一个槽位。
         std::vector<std::shared_ptr<const Segment>> inputs;  // 生产期间持有前置段，收尾时归还。
+        std::optional<BlockHash> parent{};  // 前一逻辑页的哈希，首页为空。
 
         // 所有前置段都已发布时，这段计算具备所需的 KV 输入。
         bool inputs_ready() const;

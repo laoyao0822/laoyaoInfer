@@ -37,7 +37,8 @@ struct PrefixPublishBatchResult {
 class PrefixManager {
 public:
     // 创建本实例的前缀索引，各组按传入顺序编号。
-    PrefixManager(std::size_t page_size, std::vector<CacheGroup> groups, EvictionPolicy policy = least_recently_used);
+    PrefixManager(std::size_t page_size, std::vector<CacheGroup> groups,
+                  EvictionPolicyFactory policy_factory = make_lru_eviction_policy);
     // 禁用复制构造，使一个索引只有一个管理入口。
     PrefixManager(const PrefixManager&) = delete;
     // 禁用复制赋值，保留管理器与实例索引的绑定。
@@ -54,10 +55,12 @@ public:
     // 保护键对应的已发布槽位，缺失时返回空凭据。
     [[nodiscard]] PrefixPin pin_ready(const PrefixKey& key);
     // 发布并保护该槽，重复提交时返回原资源的 pin，参数无效时返回空结果。
-    [[nodiscard]] PrefixPublishResult publish_and_pin(const PrefixKey& key, PrefixResource resource);
+    [[nodiscard]] PrefixPublishResult publish_and_pin(const PrefixKey& key, PrefixResource resource,
+                                                      std::optional<BlockHash> parent = std::nullopt);
     // 一次发布，为每个接收者取得独立的 pin。数量为零时返回空结果。
     [[nodiscard]] PrefixPublishBatchResult publish_and_pin(const PrefixKey& key, PrefixResource resource,
-                                                           std::size_t pin_count);
+                                                           std::size_t pin_count,
+                                                           std::optional<BlockHash> parent = std::nullopt);
     // 提前归还本凭据持有的引用，其他持有者仍可使用相同资源。
     static void unpin(PrefixPin& pin) noexcept { pin.release(); }
     // 返回撤销的索引引用，由 KVAllocator 判断物理资源何时可复用。
@@ -78,7 +81,8 @@ private:
         return key.group_id == resource.group_id && can_publish(resource.end, key.group_id);
     }
     // 为各空凭据分配槽位空间，再登记资源并取得引用。
-    bool publish_to_pins(const BlockHash& hash, PrefixResource resource, std::span<PrefixPin> pins);
+    bool publish_to_pins(const BlockHash& hash, PrefixResource resource, std::span<PrefixPin> pins,
+                         const BlockHash* parent = nullptr);
     std::shared_ptr<detail::PrefixIndex> index_;
 };
 

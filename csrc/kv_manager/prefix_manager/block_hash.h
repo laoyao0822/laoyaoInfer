@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -10,6 +11,15 @@
 namespace laoyao::infer {
 
 using BlockHash = std::array<std::uint8_t, 32>;
+
+// 取摘要开头的字节作为本地散列值，查表时仍以完整的 BlockHash 判断相等。
+struct BlockHashHasher {
+    std::size_t operator()(const BlockHash& hash) const noexcept {
+        std::size_t bucket;
+        std::memcpy(&bucket, hash.data(), sizeof(bucket));
+        return bucket;
+    }
+};
 
 class BlockHashChain {
 public:
