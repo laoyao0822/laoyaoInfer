@@ -27,6 +27,9 @@ std::span<const Candidate> in_arrival_order(std::span<const Candidate> candidate
 
 std::vector<BatchItem> SchedulingPolicy::select_batch(std::span<const Candidate> candidates,
                                                       BatchBudget budget) const {
+    if (candidates.empty() || budget.request_slots == 0 || budget.tokens == 0) return {};
+    std::vector<Candidate> scratch;
+    candidates = in_arrival_order(candidates, scratch);
     switch (kind_) {
     case SchedulePolicyKind::Fcfs:
         return select_fcfs(candidates, budget);
@@ -37,40 +40,33 @@ std::vector<BatchItem> SchedulingPolicy::select_batch(std::span<const Candidate>
 }
 
 std::vector<BatchItem> SchedulingPolicy::select_fcfs(std::span<const Candidate> candidates, BatchBudget budget) const {
-    if (budget.request_slots == 0 || budget.tokens == 0) return {};
-    std::vector<Candidate> scratch;
     auto batch = make_batch(candidates.size(), budget);
-    for (const auto& candidate : in_arrival_order(candidates, scratch)) {
-        if (!try_append(candidate, budget, batch)) break;
+    for (const auto& candidate : candidates.first(std::min(candidates.size(), budget.request_slots))) {
+        if (!try_append(candidate, budget.tokens, batch)) break;
     }
     return batch;
 }
 
 std::vector<BatchItem> SchedulingPolicy::select_fcfs_maxbatch(std::span<const Candidate> candidates,
                                                              BatchBudget budget) const {
-    if (budget.request_slots == 0 || budget.tokens == 0 || candidates.empty()) return {};
-    std::vector<Candidate> scratch;
-    candidates = in_arrival_order(candidates, scratch);
     auto batch = make_batch(candidates.size(), budget);
-    if (!try_append(candidates.front(), budget, batch)) return batch;
-
-    for (const auto& candidate : candidates.subspan(1)) {
-        if (budget.request_slots == 0 || budget.tokens == 0) break;
-        try_append(candidate, budget, batch);
+    for (const auto& candidate : candidates) {
+        if (batch.size() == budget.request_slots || budget.tokens == 0) break;
+        // 队首必须能放下，之后再跳过放不下的候选。
+        if (!try_append(candidate, budget.tokens, batch) && batch.empty()) break;
     }
     return batch;
 }
 
-bool SchedulingPolicy::try_append(const Candidate& candidate, BatchBudget& budget, std::vector<BatchItem>& batch) const {
-    if (budget.request_slots == 0 || budget.tokens == 0 || candidate.begin >= candidate.limit) return false;
-    std::size_t tokens = role_ == InstanceRole::Decode ? 1 : candidate.limit - candidate.begin;
-    // 队首可截短，后续候选只在完整 chunk 能放下时入批。
-    if (batch.empty()) tokens = std::min(tokens, budget.tokens);
-    if (tokens > budget.tokens) return false;
+bool SchedulingPolicy::try_append(const Candidate& candidate, std::size_t& remaining_tokens,
+                                  std::vector<BatchItem>& batch) const {
+    if (candidate.begin >= candidate.limit) return false;
+    const auto end = role_ == InstanceRole::Decode ? candidate.begin + 1 : candidate.limit;
+    const auto tokens = end - candidate.begin;
+    if (tokens > remaining_tokens) return false;
 
-    batch.push_back({candidate.request, candidate.begin, candidate.begin + tokens});
-    --budget.request_slots;
-    budget.tokens -= tokens;
+    batch.push_back({candidate.request, candidate.begin, end});
+    remaining_tokens -= tokens;
     return true;
 }
 

@@ -40,7 +40,7 @@ public:
 private:
     std::vector<BatchItem> select_fcfs(std::span<const Candidate> candidates, BatchBudget budget) const;
     std::vector<BatchItem> select_fcfs_maxbatch(std::span<const Candidate> candidates, BatchBudget budget) const;
-    bool try_append(const Candidate& candidate, BatchBudget& budget, std::vector<BatchItem>& batch) const;
+    bool try_append(const Candidate& candidate, std::size_t& remaining_tokens, std::vector<BatchItem>& batch) const;
 
     InstanceRole role_;
     SchedulePolicyKind kind_;

@@ -22,13 +22,13 @@ std::vector<BatchItem> select_batch(std::span<const Candidate> candidates, Batch
 
 | 接口项 | 含义 |
 | --- | --- |
-| `candidates` | 本轮候选。每项包含对 `ActiveRequest` 的只读引用和本轮可执行的 token 区间 `[begin, limit)`。 |
+| `candidates` | 本轮候选。每项包含对 `ActiveRequest` 的只读引用和可执行区间 `[begin, limit)`。Prefill 候选的区间是按用户配置确定的完整 chunk。 |
 | `budget` | 本批剩余的请求名额和可计算的 token 数。 |
-| 返回值 | 按批内顺序排列的 `BatchItem`。每项给出入选请求及实际计算区间 `[begin, end)`，起点沿用候选的 `begin`，终点由策略在可执行范围和预算内选定。空列表表示本轮没有请求入选。 |
+| 返回值 | 按批内顺序排列的 `BatchItem`。Prefill 沿用候选的完整区间 `[begin, limit)`，Decode 取 `[begin, begin + 1)`。空列表表示本轮没有请求入选。 |
 
 两种策略都按本实例的收件时间 `received_at` 从早到晚选取候选。收发线程首次收到完整提交时用单调时钟记录该值。Prefill 续块沿用请求原有的收件时间，与本轮其他就绪候选一起排序。时间相同的候选保留传入顺序。
 
-每条入选请求占一个请求名额。Prefill 队首的 chunk 可以截短到本批剩余的 token 预算，后续候选按完整 chunk 尝试。Decode 每条入选请求取一个 token 位置。名额或 token 预算耗尽时结束选批。[选批实现](../../../csrc/scheduler/batching/scheduling_policy.cpp)
+每条入选请求占一个请求名额。Prefill 按整个 chunk 的长度扣减 token 预算，Decode 扣减一个 token。名额或 token 预算耗尽时结束选批。[选批实现](../../../csrc/scheduler/batching/scheduling_policy.cpp)
 
 - **`fcfs`** 依次选取请求，下一条在剩余预算内无法入批时结束本轮。
-- **`fcfs-maxbatch`** 先选入队首，再向后扫描。放不下的候选留待下一轮，继续用后面能放下的候选补齐本批。
+- **`fcfs-maxbatch`** 先尝试队首，队首放不下时本轮返回空批。队首入批后向后扫描，跳过放不下的候选，用后面能放下的候选补齐本批。

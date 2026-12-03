@@ -33,8 +33,8 @@ void prefill_respects_the_head_and_the_budget() {
     CHECK(packed.size() == 2 && &packed[0].request.get() == &a && &packed[1].request.get() == &c);
     CHECK(packed[0].begin == 3 && packed[0].end == 6 && packed[1].begin == 0 && packed[1].end == 2);
 
-    const auto head = maxbatch.select_batch(candidates, {3, 1});
-    CHECK(head.size() == 1 && &head[0].request.get() == &a && head[0].begin == 3 && head[0].end == 4);
+    CHECK(fcfs.select_batch(candidates, {3, 2}).empty());
+    CHECK(maxbatch.select_batch(candidates, {3, 2}).empty());
     CHECK(maxbatch.select_batch(candidates, {1, 10}).size() == 1);
     CHECK(fcfs.select_batch(candidates, {0, 10}).empty());
     CHECK(maxbatch.select_batch(candidates, {3, 0}).empty());
