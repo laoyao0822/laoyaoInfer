@@ -33,6 +33,8 @@ flowchart TB
     C["调用方<br/>提交申请、完成结果、归还的请求 ID"]
     K["实例的 KV 管理入口<br/>KVManager"]
     C -.->|"批量交接 exchange / 直接发布 publish_ready"| K
+    C -.->|"选批前查询 search"| K
+    K -.->|"按请求顺序返回前缀长度"| Q["SearchResult · ready_tokens / potential_tokens"]
     K -.->|"exchange 返回"| O["整批调用的返回值 · BatchResult<br/>grants 是申请结果列表<br/>accepted 是完成回报的接收结果"]
 
     K -->|"requests_ 表，按请求 ID 保存"| R["一条请求的 KV 记录 · RequestKV<br/>chain 是完整页的哈希链<br/>grant 是当前申请结果"]
@@ -54,6 +56,17 @@ flowchart TB
     P -->|"index_ 持有"| I["已发布页的底层索引 · PrefixIndex<br/>按页哈希找到条目，再按缓存组找到资源"]
     H -.->|"取得或归还时更新页的引用计数"| I
 ```
+
+## 选批前查询
+
+`KVManager::search(requests, include_potential = false)` 只读取每条请求的 `token_ids`，按输入顺序返回 `kv::SearchResult`。Scheduler 可以查询尚未登记的请求，用结果比较候选。实际使用资源时通过 `exchange()` 取得租约。
+
+| 字段 | 含义 |
+| --- | --- |
+| `ready_tokens` | 当前已发布且所有必需缓存组都能恢复的最长前缀，单位为 token。 |
+| `potential_tokens` | 默认返回 `-1`，跳过在途生产查询。开启后返回仍可完成的生产全部发布时能恢复的**总前缀长度**，其中包含 `ready_tokens`。 |
+
+两项长度沿同一条完整页哈希链计算。开启预测时，只在缺页处查询已登记的生产及其前置依赖。同一页重新登记生产，依赖原生产的任务仍按原结果判断。整批共用一次元数据视图。读取时遇到争用或版本变化，接口直接返回 `std::nullopt`，Scheduler 可以继续选批。成功查到零命中时，长度为 `0`。[查询接口](../../../csrc/kv_manager/kv_manager.h)
 
 ## 匹配与发布
 

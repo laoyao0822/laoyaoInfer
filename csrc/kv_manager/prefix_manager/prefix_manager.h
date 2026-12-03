@@ -6,11 +6,17 @@
 #include "kv_manager/prefix_manager/prefix_resource.h"
 #include "kv_manager/prefix_pin.h"
 
+#include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
 namespace laoyao::infer {
+
+namespace kv {
+struct SearchResult;
+}
 
 struct PrefixMatch {
     std::size_t matched_tokens = 0;
@@ -58,6 +64,15 @@ public:
     [[nodiscard]] std::vector<PrefixResource> evict(std::size_t group_id, std::size_t count);
 
 private:
+    friend class KVManager;
+    // 只在缺少已发布槽位时查询其生产者。空函数表示只查已发布页。
+    using PendingLookup = std::function<std::optional<bool>(const PrefixKey&)>;
+    // 按组计算一条链的就绪长度和可选的待发布长度，整批共用同一索引版本。
+    bool try_search(const BlockHashChain& chain, const PendingLookup& pending,
+                    std::optional<std::uint64_t>& revision, kv::SearchResult& result) const;
+    // 首次读取记下索引版本，后续读取遇到版本变化或索引正忙时返回 false。
+    bool try_read_page(const BlockHash& hash, std::span<std::uint8_t> ready,
+                       std::optional<std::uint64_t>& revision) const;
     // 检查键与资源的组号及页末是否有效。
     bool valid_publication(const PrefixKey& key, const PrefixResource& resource) const {
         return key.group_id == resource.group_id && can_publish(resource.end, key.group_id);

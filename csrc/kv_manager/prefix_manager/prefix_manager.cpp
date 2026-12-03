@@ -1,6 +1,8 @@
 #include "kv_manager/prefix_manager/prefix_manager.h"
 
 #include "kv_manager/prefix_manager/detail/prefix_index.h"
+#include "kv_manager/prefix_manager/detail/prefix_length.h"
+#include "kv_manager/types/kv_exchange.h"
 
 #include <algorithm>
 #include <cstring>
@@ -47,33 +49,21 @@ std::pair<PrefixSlot*, bool> PrefixIndex::insert_slot(const BlockHash& hash, Pre
     }
     ++clock;
     slot.key = &it->first;
+    ++revision;
     return {&slot, true};
 }
 
 // 沿哈希链找到所有组都能恢复的最远页末，返回截至该位置的条目序列。
 std::vector<PrefixEntry*> PrefixIndex::match_path(std::span<const BlockHash> hashes) {
     std::vector<PrefixEntry*> path;
-    // consecutive 按组累计连续就绪的页数，best 记住最近一次所有组都就绪时的页数。
-    std::vector<std::size_t> consecutive(groups.size());
-    std::size_t best = 0;
+    PrefixLength length(groups, page_size);
     for (const auto& hash : hashes) {
         auto it = entries.find(hash);
         auto* entry = it == entries.end() ? nullptr : &it->second;
+        if (!length.append([entry](std::size_t g) { return entry && entry->slots[g].key; })) break;
         path.push_back(entry);
-        bool ready = true;
-        for (std::size_t g = 0; g < groups.size(); ++g) {
-            const bool present = entry && entry->slots[g].key;
-            // Full 缺页后无法恢复更长前缀。SWA 可以重新攒满窗口，KDA 可以命中后续快照。
-            if (!present && groups[g].needs_full_prefix()) {
-                path.resize(best);
-                return path;
-            }
-            consecutive[g] = present ? consecutive[g] + 1 : 0;
-            if (consecutive[g] < groups[g].required_pages(path.size(), page_size)) ready = false;
-        }
-        if (ready) best = path.size();
     }
-    path.resize(best);
+    path.resize(length.matched_pages());
     return path;
 }
 
@@ -96,6 +86,48 @@ void PrefixIndex::release(PrefixSlot& slot) noexcept {
 // 按实例的页大小、缓存组和淘汰策略创建本地前缀索引。
 PrefixManager::PrefixManager(std::size_t page_size, std::vector<CacheGroup> groups, EvictionPolicy policy)
     : index_(std::make_shared<detail::PrefixIndex>(page_size, std::move(groups), policy)) {}
+
+// 一页只读一次。两条长度使用同一组恢复规则，预测长度还可以使用仍有生产者的槽位。
+bool PrefixManager::try_search(const BlockHashChain& chain, const PendingLookup& pending,
+                               std::optional<std::uint64_t>& revision, kv::SearchResult& result) const {
+    detail::PrefixLength published(index_->groups, index_->page_size);
+    std::optional<detail::PrefixLength> projected;
+    if (pending) projected.emplace(index_->groups, index_->page_size);
+    std::vector<std::uint8_t> ready(index_->groups.size());
+    auto present = [&](std::size_t g) { return ready[g] != 0; };
+    for (const auto& hash : chain.pages()) {
+        if (!try_read_page(hash, ready, revision)) return false;
+        bool can_extend = published.append(present);
+        if (projected) {
+            bool readable = true;
+            can_extend = projected->append([&](std::size_t g) {
+                if (present(g)) return true;
+                if (!readable) return false;
+                const auto viable = pending({hash, g});
+                readable = viable.has_value();
+                return viable.value_or(false);
+            });
+            if (!readable) return false;
+        }
+        if (!can_extend) break;
+    }
+    result = {.ready_tokens = published.matched_pages() * index_->page_size};
+    if (projected) result.potential_tokens = static_cast<std::int64_t>(projected->matched_pages() * index_->page_size);
+    return true;
+}
+
+// 只复制一个哈希下各缓存组的就绪标记，随即归还索引锁。
+bool PrefixManager::try_read_page(const BlockHash& hash, std::span<std::uint8_t> ready,
+                                  std::optional<std::uint64_t>& revision) const {
+    std::unique_lock lock(index_->mutex, std::try_to_lock);
+    if (!lock || (revision && *revision != index_->revision)) return false;
+    revision = index_->revision;
+    const auto it = index_->entries.find(hash);
+    for (std::size_t g = 0; g < ready.size(); ++g) {
+        ready[g] = it != index_->entries.end() && it->second.slots[g].key;
+    }
+    return true;
+}
 
 // 按固定的组布局检查发布边界。
 bool PrefixManager::can_publish(std::size_t end, std::size_t group_id) const {
@@ -195,6 +227,7 @@ std::vector<PrefixResource> PrefixManager::evict(std::size_t group_id, std::size
         order.erase(order.begin());
         removed.push_back(std::move(slot->candidate.resource));
         slot->key = nullptr;
+        ++index.revision;
         // 多个组共用一个哈希条目，最后一个槽清空后才删除条目。
         if (std::ranges::none_of(entry->second.slots, [](const auto& s) { return s.key; })) {
             index.entries.erase(entry);

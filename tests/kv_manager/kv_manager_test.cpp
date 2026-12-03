@@ -96,6 +96,43 @@ void hybrid_slots_and_stale_producers() {
     CHECK(batch.grants.front().matched_tokens == 8 && batch.grants.front().pin->size() == 3);
 }
 
+// 同一批查询分别看到已发布的前缀，以及把仍可完成的生产算进去后的前缀。
+void search_ready_and_potential_prefixes() {
+    KVManager manager(4, "search", {CacheGroup::full(), CacheGroup::swa(4), CacheGroup::kda(8)});
+    (void)match(manager, "producer", tokens);
+    for (std::size_t end : {4, 8, 12, 16}) CHECK(manager.publish_ready("producer", tokens, {0, end, 1}));
+    for (std::size_t end : {8, 16}) CHECK(manager.publish_ready("producer", tokens, {1, end, 2}));
+    CHECK(manager.publish_ready("producer", tokens, {2, 8, 3}));
+
+    const std::array<std::size_t, 1> first{0}, second{1};
+    const std::array targets{Target{1, 4}, Target{1, 12, first}, Target{2, 16, second}};
+    const std::array production{Request{"producer", tokens, targets}};
+    auto lease = manager.exchange(production).grants.front().pending;
+    auto fork = tokens;
+    fork[8] = -1;
+    const std::array queries{Request{"new", tokens}, Request{"branch", fork}, Request{"short", std::span(tokens).first(3)}};
+    const auto ready = manager.search(queries).value();
+    CHECK(ready.size() == 3 && ready[0].ready_tokens == 8 && ready[0].potential_tokens == -1);
+    const auto projected = manager.search(queries, true).value();
+    CHECK(projected.size() == 3 && projected[0].ready_tokens == 8 && projected[0].potential_tokens == 16);
+    CHECK(projected[1].ready_tokens == 8 && projected[1].potential_tokens == 8);
+    CHECK(projected[2].ready_tokens == 0 && projected[2].potential_tokens == 0);
+
+    const std::array failed{Completion{lease, 0, std::nullopt}};
+    CHECK(manager.exchange({}, failed).accepted.front());
+    const std::array retry{Request{"retry", tokens, std::span(targets).first(1)}};
+    (void)manager.exchange(retry);  // 重做第一页不能修复原快照依赖的那次生产。
+    CHECK(manager.search(queries, true).value()[0].potential_tokens == 8);
+    const std::array discard{Completion{lease, 2, std::nullopt}};
+    const std::array snapshot_target{Target{2, 16}};
+    const std::array snapshot{Request{"snapshot", tokens, snapshot_target}};
+    auto replacement = manager.exchange(snapshot, discard).grants.front().pending;
+    const std::array done{Completion{replacement, 0, 5}};
+    CHECK(manager.exchange({}, done).accepted.front());
+    const auto published = manager.search(queries, true).value();
+    CHECK(published[0].ready_tokens == 16 && published[0].potential_tokens == 16);
+}
+
 // 前缀 pin 在双方都归还后释放。重用请求名时，新输入按自己的哈希链匹配。
 void release_and_reuse_request_id() {
     KVManager manager(4, "model", {CacheGroup::full()});
@@ -151,5 +188,6 @@ void release_and_reuse_request_id() {
 int main() {
     shared_transfer_survives_a_fork_and_cancellation();
     hybrid_slots_and_stale_producers();
+    search_ready_and_potential_prefixes();
     release_and_reuse_request_id();
 }

@@ -1,6 +1,11 @@
 #pragma once
 
+#include "kv_manager/prefix_manager/components/full.h"
+#include "kv_manager/prefix_manager/components/linear_state.h"
+#include "kv_manager/prefix_manager/components/swa.h"
+
 #include <cstddef>
+#include <variant>
 
 namespace laoyao::infer {
 
@@ -14,19 +19,20 @@ public:
     static CacheGroup kda(std::size_t checkpoint_interval);
 
     // 判断恢复时是否要求从序列起点到当前页连续就绪。
-    bool needs_full_prefix() const { return kind_ == Kind::Full; }
+    bool needs_full_prefix() const {
+        return std::visit([](const auto& rule) { return rule.needs_full_prefix; }, rule_);
+    }
     // 检查候选页末是否符合本组的发布规则。
     bool can_publish(std::size_t end) const;
     // 返回恢复此页末所需的连续槽位数，KDA 只需末端快照。
     std::size_t required_pages(std::size_t prefix_pages, std::size_t page_size) const;
 
 private:
-    enum class Kind { Full, Swa, Kda };
-    // 保存组类型及其窗口长度或快照间隔，Full 组的参数为零。
-    CacheGroup(Kind kind, std::size_t tokens) : kind_(kind), tokens_(tokens) {}
+    using Rule = std::variant<detail::FullGroup, detail::SwaGroup, detail::LinearStateGroup>;
+    // 每个缓存组按值持有自己的发布与恢复规则。
+    explicit CacheGroup(Rule rule) : rule_(rule) {}
 
-    Kind kind_;
-    std::size_t tokens_;
+    Rule rule_;
 };
 
 }  // namespace laoyao::infer

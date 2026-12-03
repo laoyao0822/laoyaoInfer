@@ -6,7 +6,10 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace laoyao::infer {
@@ -53,7 +56,16 @@ private:
         std::shared_ptr<Segment> segment;
         bool produces;
     };
-    using Producers = std::map<PrefixKey, std::shared_ptr<Segment>>;
+    struct Producers {
+        std::map<PrefixKey, std::shared_ptr<Segment>> by_key;
+        mutable std::mutex mutex;
+        std::uint64_t revision = 0;  // 登记或移除生产者时递增，供整批查询核对。
+        // 首次读取记录版本。本次忙或版本已变化时返回未持有的锁。
+        std::unique_lock<std::mutex> try_read(std::optional<std::uint64_t>& version) const;
+        // 检查一项生产及其原始依赖，按生产编号复用本批已经查过的结果。
+        std::optional<bool> try_viable(const PrefixKey& key, std::optional<std::uint64_t>& version,
+                                       std::unordered_map<std::uint64_t, bool>& known) const;
+    };
     // 交付就绪 pin 或结束失败的生产，同时归还输入和生产登记。
     static void finish(Segment& segment, Producers* producers, PrefixPin pin = {});
 

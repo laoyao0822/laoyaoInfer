@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,6 +26,9 @@ public:
     // 建立实例的页哈希命名空间和缓存组布局。
     KVManager(std::size_t page_size, std::string_view cache_namespace, std::vector<CacheGroup> groups,
               EvictionPolicy policy = least_recently_used);
+    // 按输入顺序查询前缀长度。整批取不到同一份视图时返回 nullopt。
+    [[nodiscard]] std::optional<std::vector<kv::SearchResult>> search(
+        std::span<const Request> requests, bool include_potential = false) const;
     // 先按依赖顺序收回报，再归还请求引用，最后成批匹配和登记新增目标。
     [[nodiscard]] BatchResult exchange(std::span<const Request> requests = {},
                                        std::span<const Completion> completions = {},

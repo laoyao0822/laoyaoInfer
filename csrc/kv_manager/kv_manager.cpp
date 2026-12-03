@@ -11,6 +11,36 @@ KVManager::KVManager(std::size_t page_size, std::string_view cache_namespace, st
                      EvictionPolicy policy)
     : empty_chain_(page_size, cache_namespace), prefixes_(page_size, std::move(groups), policy) {}
 
+// 两种长度共用已发布页的读数。启用预测时，另计那些前置依赖仍可完成的生产。
+std::optional<std::vector<kv::SearchResult>> KVManager::search(
+    std::span<const Request> requests, bool include_potential) const {
+    std::vector<kv::SearchResult> results;
+    if (requests.empty()) return results;
+    results.reserve(requests.size());
+    std::optional<std::uint64_t> pending_version;
+    std::unordered_map<std::uint64_t, bool> known;
+    PrefixManager::PendingLookup pending;
+    if (include_potential) {
+        const auto lock = producers_->try_read(pending_version);
+        if (!lock) return std::nullopt;
+        if (!producers_->by_key.empty()) {
+            pending = [&](const PrefixKey& key) { return producers_->try_viable(key, pending_version, known); };
+        }
+    }
+
+    std::optional<std::uint64_t> published_version;
+    for (const auto& request : requests) {
+        auto chain = empty_chain_;
+        chain.extend(request.token_ids);
+        auto& result = results.emplace_back();
+        if (!prefixes_.try_search(chain, pending, published_version, result)) return std::nullopt;
+        if (include_potential && !pending) result.potential_tokens = static_cast<std::int64_t>(result.ready_tokens);
+    }
+    // 生产记录从采样到扫描已发布页期间必须属于同一版本。
+    if (pending_version && !producers_->try_read(pending_version)) return std::nullopt;
+    return results;
+}
+
 // 输入只追加。预先检查可以让整批无效申请在接收任何设备句柄之前返回。
 void KVManager::validate_requests(std::span<const Request> requests, std::span<const std::string> released) const {
     if (requests.empty()) return;
@@ -78,7 +108,7 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
         auto ready = prefixes_.pin_ready(key);
         const bool produces = ready.size() == 0;
         if (produces) {
-            if (auto it = producers_->find(key); it != producers_->end()) {
+            if (auto it = producers_->by_key.find(key); it != producers_->by_key.end()) {
                 lease->parts_.push_back({it->second, false});
                 continue;
             }
@@ -88,7 +118,9 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
         if (produces) {
             segment->production_id = next_production_id_++;
             for (auto index : target.after) segment->inputs.push_back(lease->parts_[index].segment);
-            producers_->emplace(key, segment);
+            std::lock_guard lock(producers_->mutex);
+            producers_->by_key.emplace(key, segment);
+            ++producers_->revision;
         } else {
             segment->state = PendingKV::State::Ready;
             segment->pin = std::move(ready);
@@ -128,7 +160,7 @@ bool KVManager::publish_ready(const std::string& request_id, std::span<const std
     const auto known = it->second.chain.pages();
     const auto overlap = std::min(confirmed.size(), known.size());
     if (overlap && confirmed[overlap - 1] != known[overlap - 1]) return false;
-    if (producers_->contains({confirmed.back(), resource.group_id})) return false;
+    if (producers_->by_key.contains({confirmed.back(), resource.group_id})) return false;
     return prefixes_.publish(confirmed_chain, std::move(resource));
 }
 

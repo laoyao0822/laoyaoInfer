@@ -13,11 +13,17 @@
 
 namespace laoyao::infer::kv {
 
-// Scheduler 交给 exchange() 的一条前缀申请，两个 span 在这次调用期间有效。
+// search() 只读取 token_ids。exchange() 按请求 ID 登记前缀和目标，两个 span 在调用期间有效。
 struct Request {
     std::string request_id;
     std::span<const std::int32_t> token_ids;
     std::span<const PendingKV::Target> targets{};  // 留空时只匹配可恢复前缀。
+};
+
+// 一条查询可恢复的前缀长度，单位为 token。
+struct SearchResult {
+    std::size_t ready_tokens = 0;        // 只计已发布的 KV。
+    std::int64_t potential_tokens = -1;  // 包含仍可完成的在途生产，-1 表示本次未查询。
 };
 
 // 一条 Request 的匹配结果，Scheduler 可以跨 step 持有返回的租约。

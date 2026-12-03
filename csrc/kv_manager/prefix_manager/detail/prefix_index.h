@@ -64,6 +64,7 @@ struct PrefixIndex {
     const std::vector<CacheGroup> groups;
     std::unordered_map<BlockHash, PrefixEntry, HashBucket> entries;
     std::vector<EvictableSlots> evictable;
+    std::uint64_t revision = 0;  // 只有发布和淘汰会改变可查询的页。
     std::uint64_t clock = 0;
     std::mutex mutex;
 };
