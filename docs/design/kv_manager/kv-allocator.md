@@ -24,6 +24,7 @@
 | 接口 | 返回值 | 调用约定 |
 | --- | --- | --- |
 | `capacity(pool)` | `PoolCapacity` | `total`、`free`、`reserved` 分别为该池的总容量、空闲数量和已承诺但尚未领取的数量。 |
+| `capacities()` | `std::vector<PoolCapacity>` | 实例控制线程通过 `KVManager::capacities()` 一次读取各池的容量。数组下标为 `PoolId`，物理池列表为空时返回空数组。 |
 | `try_reserve(counts)` | 预留编号或空 | 所需各池都有足够余量时，登记整笔预留。任一池不足则返回空，本次申请占用的额度为零。 |
 | `cancel(reservation)` | `void` | 归还这笔预留中尚未领取的额度，并关闭预留。已经领到的页通过 `release` 归还。 |
 | `acquire(pool, reservation, count)` | 新分配的页号列表 | 从这笔预留在指定池的余额中领取 `count` 页，可以分次领取。该池的空闲数和预留数各减去 `count`，每个新页建立一份物理引用。 |
@@ -32,7 +33,7 @@
 
 ## 容量查询与预留
 
-每个池可直接预留的数量为 `free - reserved`。`KVManager` 另从 `PrefixManager` 取得淘汰候选数，供 Scheduler 估算可回收空间。入批以实际预留结果为准。[单步调度](../scheduler/scheduler-step.md#怎样组-batch)
+每个池可直接预留的数量为 `free - reserved`。可淘汰的页在实际归还物理池后计入 `free`。Scheduler 对可回收空间的估算另取自 `PrefixManager` 的淘汰候选数。入批以实际预留结果为准。[单步调度](../scheduler/scheduler-step.md#怎样组-batch)
 
 跨 rank 的请求将各参与池的新增需求放入同一次 `try_reserve(counts)`。若每段 KV 在每个参与池各需一页，可新增的段数取这些池可预留页数的最小值。若各池每页容纳的 token 数不同，则按本步的 token 范围和各池已有的页分别计算新增页数。
 

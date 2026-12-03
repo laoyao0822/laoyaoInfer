@@ -19,8 +19,10 @@ void reservations_across_pools() {
     const auto first = allocator.try_reserve(first_need).value();
     CHECK(!allocator.try_reserve(too_many_states));
     const auto second = allocator.try_reserve(second_need).value();
-    CHECK(allocator.capacity(0).total == 4 && allocator.capacity(0).free == 4);
-    CHECK(allocator.capacity(0).reserved == 4 && allocator.capacity(1).reserved == 2);
+    auto pools = allocator.capacities();
+    CHECK(pools.size() == 2);
+    CHECK(pools[0].total == 4 && pools[0].free == 4 && pools[0].reserved == 4);
+    CHECK(pools[1].total == 2 && pools[1].free == 2 && pools[1].reserved == 2);
 
     try {
         (void)allocator.acquire(0, second, 2);
@@ -30,8 +32,9 @@ void reservations_across_pools() {
     CHECK(pages.size() == 2 && pages[0] != pages[1]);
     CHECK(allocator.capacity(0).free == 2 && allocator.capacity(0).reserved == 2);
     allocator.cancel(first);
-    CHECK(allocator.capacity(0).free == 2 && allocator.capacity(0).reserved == 1);
-    CHECK(allocator.capacity(1).free == 2 && allocator.capacity(1).reserved == 1);
+    pools = allocator.capacities();
+    CHECK(pools[0].free == 2 && pools[0].reserved == 1);
+    CHECK(pools[1].free == 2 && pools[1].reserved == 1);
 
     const auto page = allocator.acquire(0, second, 1);
     const auto state = allocator.acquire(1, second, 1);
@@ -40,6 +43,8 @@ void reservations_across_pools() {
     allocator.release(0, page);
     CHECK(allocator.capacity(0).free == 4 && allocator.capacity(1).free == 1);
     allocator.release(1, state);
+    pools = allocator.capacities();
+    CHECK(pools[0].free == 4 && pools[1].free == 2);
 }
 
 // 请求归还两页后，传输仍持有的那一页要等传输完成才能再次分配。

@@ -27,6 +27,8 @@ public:
     KVAllocator& operator=(const KVAllocator&) = delete;
 
     [[nodiscard]] PoolCapacity capacity(PoolId pool) const;
+    // 按 PoolId 返回各池的容量快照，可直接预留的数量为 free - reserved。
+    [[nodiscard]] std::vector<PoolCapacity> capacities() const;
     // counts 每池一项。所有池都有余量才登记预留，容量不足返回空。
     [[nodiscard]] std::optional<ReservationId> try_reserve(std::span<const std::size_t> counts);
     // 撤销这笔预留尚未领取的部分。

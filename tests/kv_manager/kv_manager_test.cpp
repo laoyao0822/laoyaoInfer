@@ -21,6 +21,17 @@ KVManager::Grant match(KVManager& manager, std::string id, std::span<const std::
     return manager.exchange(requests).grants.front();
 }
 
+// 实例按启动时的池号返回容量，只配置前缀时返回空列表。
+void instance_pool_capacities() {
+    const std::size_t sizes[]{8, 3};
+    const KVManager manager(4, "model", {CacheGroup::full()}, least_recently_used, sizes);
+    const auto pools = manager.capacities();
+    CHECK(pools.size() == 2 && pools[0].total == 8 && pools[1].total == 3);
+
+    const KVManager prefix_only(4, "model", {CacheGroup::full()});
+    CHECK(prefix_only.capacities().empty());
+}
+
 // A、B 共用前一页的传输，各自生产分叉页。释放 A 后，传输仍能把结果交给 B。
 void shared_transfer_survives_a_fork_and_cancellation() {
     KVManager manager(4, "model", {CacheGroup::full()});
@@ -184,8 +195,9 @@ void release_and_reuse_request_id() {
 
 }  // namespace
 
-// 从 Scheduler 视角验证批量申请、按段发布和租约归还。
+// 从 Scheduler 视角验证容量查询、批量申请、按段发布和租约归还。
 int main() {
+    instance_pool_capacities();
     shared_transfer_survives_a_fork_and_cancellation();
     hybrid_slots_and_stale_producers();
     search_ready_and_potential_prefixes();

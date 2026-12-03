@@ -8,8 +8,8 @@ namespace laoyao::infer {
 
 // 空链只计算一次根哈希，每个新请求从同一命名空间和页大小开始。
 KVManager::KVManager(std::size_t page_size, std::string_view cache_namespace, std::vector<CacheGroup> groups,
-                     EvictionPolicy policy)
-    : empty_chain_(page_size, cache_namespace), prefixes_(page_size, std::move(groups), policy) {}
+                     EvictionPolicy policy, std::span<const std::size_t> pool_sizes)
+    : empty_chain_(page_size, cache_namespace), allocator_(pool_sizes), prefixes_(page_size, std::move(groups), policy) {}
 
 // 两种长度共用已发布页的读数。启用预测时，另计那些前置依赖仍可完成的生产。
 std::optional<std::vector<kv::SearchResult>> KVManager::search(

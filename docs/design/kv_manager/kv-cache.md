@@ -84,4 +84,4 @@ flowchart TB
 
 `KVManager::exchange` 支持批量申请、按段交回计算或传输结果、归还请求引用。调用方和管理器共享前缀 pin 与待发布租约，`PrefixManager` 负责查询、发布和淘汰。[批量交接与租约](pending-kv.md)
 
-`KVAllocator` 已实现多池预留、页号分配、共享与归还物理引用。后续由 `KVManager` 持有该分配器，在 Worker 启动时登记各 rank 的物理池，在分配时更新 `RequestKV` 块表。Scheduler 与 Engine 及传输回报的对接也属于后续集成。[物理池与 rank](kv-allocator.md#物理池与-rank)
+`KVManager` 持有实例的 `KVAllocator`，构造时接收各池容量，控制线程通过 `capacities()` 按池读取分配器的计数。`KVAllocator` 已实现多池预留、页号分配、共享与归还物理引用。Worker 上报物理池布局、按请求预留和更新 `RequestKV` 块表，以及 Scheduler 与 Engine、传输回报的对接，属于后续集成。[物理池与 rank](kv-allocator.md#物理池与-rank)

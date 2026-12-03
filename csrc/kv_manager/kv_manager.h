@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kv_manager/kv_allocator/kv_allocator.h"
 #include "kv_manager/pending_kv.h"
 #include "kv_manager/prefix_manager/prefix_manager.h"
 #include "kv_manager/types/kv_exchange.h"
@@ -23,9 +24,11 @@ public:
     using Completion = kv::Completion;
     using BatchResult = kv::BatchResult;
 
-    // 建立实例的页哈希命名空间和缓存组布局。
+    // 建立实例的前缀布局，按 pool_sizes 的顺序初始化物理池。
     KVManager(std::size_t page_size, std::string_view cache_namespace, std::vector<CacheGroup> groups,
-              EvictionPolicy policy = least_recently_used);
+              EvictionPolicy policy = least_recently_used, std::span<const std::size_t> pool_sizes = {});
+    // 控制线程读取容量快照，数组下标即 PoolId。
+    [[nodiscard]] std::vector<PoolCapacity> capacities() const { return allocator_.capacities(); }
     // 按输入顺序查询前缀长度。整批取不到同一份视图时返回 nullopt。
     [[nodiscard]] std::optional<std::vector<kv::SearchResult>> search(
         std::span<const Request> requests, bool include_potential = false) const;
@@ -53,6 +56,7 @@ private:
     bool settle(const Completion& completion);
 
     const BlockHashChain empty_chain_;
+    KVAllocator allocator_;
     PrefixManager prefixes_;
     std::unordered_map<std::string, RequestKV> requests_;
     std::shared_ptr<PendingKV::Producers> producers_ = std::make_shared<PendingKV::Producers>();

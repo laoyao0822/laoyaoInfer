@@ -22,6 +22,13 @@ PoolCapacity KVAllocator::capacity(PoolId pool) const {
     return {storage.pages.total(), storage.pages.free_count(), storage.reserved};
 }
 
+std::vector<PoolCapacity> KVAllocator::capacities() const {
+    std::vector<PoolCapacity> result;
+    result.reserve(pools_.size());
+    for (PoolId pool = 0; pool < pools_.size(); ++pool) result.push_back(capacity(pool));
+    return result;
+}
+
 std::optional<ReservationId> KVAllocator::try_reserve(std::span<const std::size_t> counts) {
     if (counts.size() != pools_.size()) throw std::invalid_argument("expected one KV count per pool");
     for (PoolId pool = 0; pool < counts.size(); ++pool) {
