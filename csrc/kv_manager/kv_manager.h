@@ -7,7 +7,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -30,9 +29,9 @@ public:
               std::span<const std::size_t> pool_sizes = {});
     // 控制线程读取容量快照，数组下标即 PoolId。
     [[nodiscard]] std::vector<PoolCapacity> capacities() const { return allocator_.capacities(); }
-    // 按输入顺序查询前缀长度。整批取不到同一份视图时返回 nullopt。
-    [[nodiscard]] std::optional<std::vector<kv::SearchResult>> search(
-        std::span<const Request> requests, bool include_potential = false) const;
+    // 按输入顺序返回近似前缀长度。可由控制线程或外部路由线程并发调用，不阻塞主流程。
+    [[nodiscard]] std::vector<kv::SearchResult> search(std::span<const Request> requests,
+                                                       bool include_potential = false) const;
     // 先按依赖顺序收回报，再归还请求引用，最后成批匹配和登记新增目标。
     [[nodiscard]] BatchResult exchange(std::span<const Request> requests = {},
                                        std::span<const Completion> completions = {},

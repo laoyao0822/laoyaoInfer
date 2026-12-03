@@ -40,14 +40,13 @@
 | --- | --- |
 | `can_publish(end, group_id)` | 按实例布局检查边界。组号有效且 `end` 为正的整页边界时，Full 和 SWA 组返回 `true`。KDA 组还要求 `end` 对齐快照间隔。其余情况返回 `false`。 |
 | `publish(chain, resource)` | 从链中取出页末的哈希，首次登记槽位时接收非空的物理页列表并返回 `true`。边界无效、物理页为空、超出哈希链或重复发布时返回 `false`，重复发布保留原资源。组号越界抛出 `std::out_of_range`。 |
-| `match_and_pin(chain)` | 在一次本地原子操作中确定恢复位置并保护所需资源。未命中时返回长度 0 和空 pin。刷新匹配时先取得新 pin，再归还旧 pin。 |
+| `match_and_pin(chain, min_tokens)` | 在一次本地原子操作中确定恢复位置；仅在命中长度严格大于 `min_tokens`（默认 0）时保护所需资源并返回，否则返回长度 0 和空 pin，避免无增长时重复 pin/unpin。刷新匹配时先取得新 pin，再归还旧 pin。 |
 | `pin_ready(key)` | 返回只保护指定槽位的 `PrefixPin`。组号越界或槽位缺失时返回空 pin。例如 Full 页已到位置 8、KDA 快照仍在生成时，可以单独保护这张 Full 页。 |
-| `publish_and_pin(key, resource, parent)` | 在同一把索引锁内发布并保护槽位，返回 `PrefixPublishResult{accepted, pin}`。首次发布时索引接收新引用，`accepted` 为 `true`；对需要保护父页的缓存组（如 Full），传入父页哈希可建立父子保护。重复发布时为 `false`，pin 保护已登记的资源，新提交的引用仍归提交者。键与资源的组号不一致或未通过 `can_publish` 时，返回 `false` 和空 pin。 |
-| `publish_and_pin(key, resource, pin_count, parent)` | 返回 `PrefixPublishBatchResult{accepted, pins}`。首次发布和重复发布都返回 `pin_count` 份可独立转交、归还的单槽 pin，重复发布时每份都保护已登记的资源。`accepted` 与单 pin 接口含义相同。数量为零或参数无效时返回 `false` 和空向量。 |
+| `publish_and_pin(key, resource, parent)` | 在同一把索引锁内发布并保护槽位，返回 `PrefixPublishResult{accepted, pin}`。首次发布时索引接收新引用，`accepted` 为 `true`；对需要保护父页的缓存组（如 Full），传入父页哈希可建立父子保护。重复发布时为 `false`，pin 保护已登记的资源，新提交的引用仍归提交者。键与资源的组号不一致、物理页为空或未通过 `can_publish` 时，返回 `false` 和空 pin。 |
 | `unpin(pin)` | 归还这份 pin 持有的引用。其他请求持有的 pin 继续有效。最后一个 pin 解除后，已发布的资源仍可命中，并在满足本组组件的淘汰资格时交回策略参与淘汰。 |
 | `evict(group_id, count)` | 由该组独立的 `EvictionPolicy` 实例从其自身维护的可淘汰集合中选择最多 `count` 项。各组组件定义淘汰资格：Full Attention 组要求未被 pin 且没有在缓存子页（`pins == 0 && children == 0`，叶槽移除后父槽才恢复资格），SWA 和 KDA 组只要求未被 pin（`pins == 0`）。每个被移除的槽返回一份 `PrefixResource`，其中的物理页列表随资源一并归还。接入分配器后，`KVManager` 可按池归还引用。物理引用数降到零的页才计入该池的空闲容量。 |
 
-在途生产交接时，`KVManager` 使用单 pin 的 `publish_and_pin`。同一段的使用者共享本次取得的 pin，可以从各自的租约读取同一份资源记录。[C++ 索引接口](../../../csrc/kv_manager/prefix_manager/prefix_manager.h)
+在途生产交接时，`KVManager` 使用 `publish_and_pin` 取得单份 pin，同一段的使用者通过共享的 `PendingKV::Segment` 读取同一份资源记录。[C++ 索引接口](../../../csrc/kv_manager/prefix_manager/prefix_manager.h)
 
 ## 代码组织与共享示例
 

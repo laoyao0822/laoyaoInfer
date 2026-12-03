@@ -5,7 +5,6 @@
 #include "kv_manager/prefix_manager/eviction_policy/eviction_policy.h"
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -53,7 +52,6 @@ struct PrefixIndex {
     const std::vector<CacheGroup> groups;
     std::unordered_map<BlockHash, PrefixEntry, BlockHashHasher> entries;
     std::vector<std::unique_ptr<EvictionPolicy>> policies;
-    std::uint64_t revision = 0;  // 只有发布和淘汰会改变可查询的页。
     std::mutex mutex;
 };
 

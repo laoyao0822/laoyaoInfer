@@ -13,49 +13,35 @@ KVManager::KVManager(std::size_t page_size, std::string_view cache_namespace, st
       allocator_(pool_sizes),
       prefixes_(page_size, std::move(groups), std::move(policy_factory)) {}
 
-// 两种长度共用已发布页的读数。启用预测时，另计那些前置依赖仍可完成的生产。
-std::optional<std::vector<kv::SearchResult>> KVManager::search(
-    std::span<const Request> requests, bool include_potential) const {
+// 两种长度共用已发布页的读数。启用预测时，另计仍在生产中的槽位。
+std::vector<kv::SearchResult> KVManager::search(std::span<const Request> requests, bool include_potential) const {
     std::vector<kv::SearchResult> results;
     if (requests.empty()) return results;
     results.reserve(requests.size());
-    std::optional<std::uint64_t> pending_version;
     PrefixManager::PendingLookup pending;
-    if (include_potential) {
-        const auto lock = producers_->try_read(pending_version);
-        if (!lock) return std::nullopt;
-        if (!producers_->by_key.empty()) {
-            pending = [&](const PrefixKey& key) { return producers_->try_contains(key, pending_version); };
-        }
+    if (include_potential && producers_->has_pending()) {
+        pending = [&](const PrefixKey& key) { return producers_->contains(key); };
     }
-
-    std::optional<std::uint64_t> published_version;
     for (const auto& request : requests) {
         auto chain = empty_chain_;
         chain.extend(request.token_ids);
-        auto& result = results.emplace_back();
-        if (!prefixes_.try_search(chain, pending, published_version, result)) return std::nullopt;
+        auto result = prefixes_.search(chain, pending);
         if (include_potential && !pending) result.potential_tokens = static_cast<std::int64_t>(result.ready_tokens);
+        results.push_back(result);
     }
-    // 生产记录从采样到扫描已发布页期间必须属于同一版本。
-    if (pending_version && !producers_->try_read(pending_version)) return std::nullopt;
     return results;
 }
 
 // 输入只追加。预先检查可以让整批无效申请在接收任何物理页回报之前返回。
 void KVManager::validate_requests(std::span<const Request> requests, std::span<const std::string> released) const {
-    if (requests.empty()) return;
-    std::unordered_map<std::string_view, std::size_t> page_counts;
-    for (const auto& id : released) page_counts.emplace(id, 0);
     for (const auto& request : requests) {
-        auto [count, first] = page_counts.try_emplace(request.request_id, 0);
-        if (first) {
-            auto local = requests_.find(request.request_id);
-            if (local != requests_.end()) count->second = local->second.chain.pages().size();
+        if (std::ranges::find(released, request.request_id) == released.end()) {
+            if (auto local = requests_.find(request.request_id); local != requests_.end()) {
+                if (request.token_ids.size() / empty_chain_.page_size() < local->second.chain.pages().size()) {
+                    throw std::invalid_argument("a prefix hash chain cannot shrink");
+                }
+            }
         }
-        const auto pages = request.token_ids.size() / empty_chain_.page_size();
-        if (pages < count->second) throw std::invalid_argument("a prefix hash chain cannot shrink");
-        count->second = pages;
         for (std::size_t i = 0; i < request.targets.size(); ++i) {
             const auto& target = request.targets[i];
             if (target.end > request.token_ids.size() || !prefixes_.can_publish(target.end, target.group_id))
@@ -86,8 +72,7 @@ KVManager::Grant KVManager::acquire(const Request& request) {
     local.chain.extend(request.token_ids);
     auto& grant = local.grant;
     if (grant.matched_tokens < local.chain.pages().size() * local.chain.page_size()) {
-        auto match = prefixes_.match_and_pin(local.chain);
-        if (match.matched_tokens > grant.matched_tokens) {
+        if (auto match = prefixes_.match_and_pin(local.chain, grant.matched_tokens); match.matched_tokens > 0) {
             grant.pin = std::make_shared<PrefixPin>(std::move(match.pin));
             grant.matched_tokens = match.matched_tokens;
         }
@@ -127,7 +112,6 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
                 if (input->state == PendingKV::State::Pending) input->dependents.push_back(segment);
             }
             producers_->by_key.emplace(key, segment);
-            ++producers_->revision;
         } else {
             segment->state = PendingKV::State::Ready;
             segment->pin = std::move(ready);

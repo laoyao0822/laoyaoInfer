@@ -28,11 +28,6 @@ struct PrefixPublishResult {
     PrefixPin pin;
 };
 
-struct PrefixPublishBatchResult {
-    bool accepted = false;
-    std::vector<PrefixPin> pins;
-};
-
 // 发布与匹配使用的哈希链和本实例的索引共用同一逻辑页大小。
 class PrefixManager {
 public:
@@ -48,17 +43,13 @@ public:
     [[nodiscard]] bool can_publish(std::size_t end, std::size_t group_id) const;
     // 直接登记完整资源（至少包含一页物理位置），pin 与淘汰都可取回同一份物理位置。
     [[nodiscard]] bool publish(const BlockHashChain& chain, PrefixResource resource);
-    // 返回最长可恢复前缀的 token 数，并保护恢复所需的资源。
-    [[nodiscard]] PrefixMatch match_and_pin(const BlockHashChain& chain);
+    // 返回严格超过 min_tokens 的最长可恢复前缀 token 数，并保护恢复所需的资源；未超过时返回空匹配。
+    [[nodiscard]] PrefixMatch match_and_pin(const BlockHashChain& chain, std::size_t min_tokens = 0);
     // 保护键对应的已发布槽位，缺失时返回空凭据。
     [[nodiscard]] PrefixPin pin_ready(const PrefixKey& key);
     // 发布并保护该槽，重复提交时返回原资源的 pin，参数无效时返回空结果。
     [[nodiscard]] PrefixPublishResult publish_and_pin(const PrefixKey& key, PrefixResource resource,
                                                       std::optional<BlockHash> parent = std::nullopt);
-    // 一次发布，为每个接收者取得独立的 pin。数量为零时返回空结果。
-    [[nodiscard]] PrefixPublishBatchResult publish_and_pin(const PrefixKey& key, PrefixResource resource,
-                                                           std::size_t pin_count,
-                                                           std::optional<BlockHash> parent = std::nullopt);
     // 提前归还本凭据持有的引用，其他持有者仍可使用相同资源。
     static void unpin(PrefixPin& pin) noexcept { pin.release(); }
     // 返回撤销的索引引用，由 KVAllocator 判断物理资源何时可复用。
@@ -67,20 +58,15 @@ public:
 private:
     friend class KVManager;
     // 只在缺少已发布槽位时查询其生产者。空函数表示只查已发布页。
-    using PendingLookup = std::function<std::optional<bool>(const PrefixKey&)>;
-    // 按组计算一条链的就绪长度和可选的待发布长度，整批共用同一索引版本。
-    bool try_search(const BlockHashChain& chain, const PendingLookup& pending,
-                    std::optional<std::uint64_t>& revision, kv::SearchResult& result) const;
-    // 首次读取记下索引版本，后续读取遇到版本变化或索引正忙时返回 false。
-    bool try_read_page(const BlockHash& hash, std::span<std::uint8_t> ready,
-                       std::optional<std::uint64_t>& revision) const;
+    using PendingLookup = std::function<bool(const PrefixKey&)>;
+    // 按组计算一条链的近似就绪长度和可选的待发布长度。
+    kv::SearchResult search(const BlockHashChain& chain, const PendingLookup& pending) const;
+    // 复制一个哈希下各缓存组的就绪标记，锁忙时近似视为未命中。
+    void read_page(const BlockHash& hash, std::span<std::uint8_t> ready) const;
     // 检查键与资源的组号、页末及物理页列表是否有效。
     bool valid_publication(const PrefixKey& key, const PrefixResource& resource) const {
         return key.group_id == resource.group_id && !resource.pages.empty() && can_publish(resource.end, key.group_id);
     }
-    // 为各空凭据分配槽位空间，再登记资源并取得引用。
-    bool publish_to_pins(const BlockHash& hash, PrefixResource resource, std::span<PrefixPin> pins,
-                         const BlockHash* parent = nullptr);
     std::shared_ptr<detail::PrefixIndex> index_;
 };
 

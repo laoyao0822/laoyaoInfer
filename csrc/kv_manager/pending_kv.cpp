@@ -25,10 +25,7 @@ void PendingKV::finish(Segment& segment, Producers* producers, PrefixPin pin) {
         segment.pin = std::move(pin);
         segment.inputs.clear();
         segment.dependents.clear();
-        if (producers) {
-            producers->by_key.erase(segment.key);
-            ++producers->revision;
-        }
+        if (producers) producers->by_key.erase(segment.key);
         return;
     }
 
@@ -39,10 +36,7 @@ void PendingKV::finish(Segment& segment, Producers* producers, PrefixPin pin) {
         if (current->state != State::Pending) continue;
         current->state = State::Failed;
         current->inputs.clear();
-        if (producers) {
-            producers->by_key.erase(current->key);
-            ++producers->revision;
-        }
+        if (producers) producers->by_key.erase(current->key);
         auto deps = std::move(current->dependents);
         for (const auto& weak : deps) {
             if (auto dep = weak.lock(); dep && dep->state == State::Pending) {
@@ -58,20 +52,14 @@ bool PendingKV::Segment::inputs_ready() const {
     return std::ranges::all_of(inputs, [](const auto& input) { return input->state == State::Ready; });
 }
 
-// 查询只在复制一个页或一个生产者的元数据期间持锁。
-std::unique_lock<std::mutex> PendingKV::Producers::try_read(std::optional<std::uint64_t>& version) const {
+bool PendingKV::Producers::has_pending() const {
     std::unique_lock lock(mutex, std::try_to_lock);
-    if (!lock || (version && *version != revision)) return {};
-    version = revision;
-    return lock;
+    return lock && !by_key.empty();
 }
 
-// 失败段及其下游都已级联摘除，表内保留的均为仍可完成的生产。
-std::optional<bool> PendingKV::Producers::try_contains(const PrefixKey& key,
-                                                       std::optional<std::uint64_t>& version) const {
-    const auto lock = try_read(version);
-    if (!lock) return std::nullopt;
-    return by_key.contains(key);
+bool PendingKV::Producers::contains(const PrefixKey& key) const {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    return lock && by_key.contains(key);
 }
 
 }  // namespace laoyao::infer

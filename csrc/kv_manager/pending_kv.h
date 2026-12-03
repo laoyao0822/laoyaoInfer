@@ -60,11 +60,10 @@ private:
     struct Producers {
         std::map<PrefixKey, std::shared_ptr<Segment>> by_key;
         mutable std::mutex mutex;
-        std::uint64_t revision = 0;  // 登记或移除生产者时递增，供整批查询核对。
-        // 首次读取记录版本。本次忙或版本已变化时返回未持有的锁。
-        std::unique_lock<std::mutex> try_read(std::optional<std::uint64_t>& version) const;
-        // 查询该槽位是否仍有可完成的在途生产（失败段已级联移除）。
-        std::optional<bool> try_contains(const PrefixKey& key, std::optional<std::uint64_t>& version) const;
+        // 非阻塞检查当前是否存在在途生产，锁忙时近似返回 false。
+        bool has_pending() const;
+        // 非阻塞检查指定槽位是否在生产中，锁忙时近似返回 false。
+        bool contains(const PrefixKey& key) const;
     };
     // 交付就绪 pin 或结束失败的生产，同时归还输入和生产登记。
     static void finish(Segment& segment, Producers* producers, PrefixPin pin = {});

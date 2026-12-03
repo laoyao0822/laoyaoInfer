@@ -135,9 +135,9 @@ void search_ready_and_potential_prefixes() {
     auto fork = tokens;
     fork[8] = -1;
     const std::array queries{Request{"new", tokens}, Request{"branch", fork}, Request{"short", std::span(tokens).first(3)}};
-    const auto ready = manager.search(queries).value();
+    const auto ready = manager.search(queries);
     CHECK(ready.size() == 3 && ready[0].ready_tokens == 8 && ready[0].potential_tokens == -1);
-    const auto projected = manager.search(queries, true).value();
+    const auto projected = manager.search(queries, true);
     CHECK(projected.size() == 3 && projected[0].ready_tokens == 8 && projected[0].potential_tokens == 16);
     CHECK(projected[1].ready_tokens == 8 && projected[1].potential_tokens == 8);
     CHECK(projected[2].ready_tokens == 0 && projected[2].potential_tokens == 0);
@@ -148,14 +148,14 @@ void search_ready_and_potential_prefixes() {
     CHECK((*lease)[1].state == State::Failed && (*lease)[2].state == State::Failed);
     const std::array retry{Request{"retry", tokens, std::span(targets).first(1)}};
     (void)manager.exchange(retry);
-    CHECK(manager.search(queries, true).value()[0].potential_tokens == 8);
+    CHECK(manager.search(queries, true)[0].potential_tokens == 8);
     const std::array snapshot_target{Target{2, 16}};
     const std::array snapshot{Request{"snapshot", tokens, snapshot_target}};
     auto replacement = manager.exchange(snapshot).grants.front().pending;
     CHECK(replacement->produces(0));
     const std::array done{Completion{replacement, 0, single_page(5)}};
     CHECK(manager.exchange({}, done).accepted.front());
-    const auto published = manager.search(queries, true).value();
+    const auto published = manager.search(queries, true);
     CHECK(published[0].ready_tokens == 16 && published[0].potential_tokens == 16);
 }
 

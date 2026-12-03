@@ -2,10 +2,8 @@
 #include "kv_manager/prefix_manager/prefix_manager.h"
 
 #include <array>
-#include <exception>
 #include <map>
 #include <memory>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 
@@ -78,53 +76,20 @@ void publication_checks_group_boundaries() {
         CHECK(!cache.can_publish(resource.end, resource.group_id));
         auto result = cache.publish_and_pin(key, resource);
         CHECK(!result.accepted && result.pin.size() == 0);
-        auto batch = cache.publish_and_pin(key, resource, 2);
-        CHECK(!batch.accepted && batch.pins.empty() && cache.pin_ready(key).size() == 0);
     }
     const PrefixKey valid_key{{}, 0};
     auto empty_pages = cache.publish_and_pin(valid_key, {0, 4, {}});
     CHECK(!empty_pages.accepted && empty_pages.pin.size() == 0);
 }
 
-// 验证批量发布为每个接收者取得独立引用，重复发布仍保护原槽位。
-void bulk_publication_pins_each_receiver() {
-    static_assert(std::is_nothrow_move_constructible_v<PrefixPublishBatchResult>);
-    BlockHashChain chain(4, "handoff");
-    chain.extend(std::span(tokens).first(4));
-    PrefixManager cache(4, {CacheGroup::full()});
-    const PrefixKey key{chain.pages()[0], 0};
-    // 一个逻辑槽覆盖两个池，池内页号可以相同，一个池也可以贡献多页。
-    const PrefixResource sharded{.group_id = 0, .end = 4, .pages = {{2, 7}, {5, 7}, {5, 3}}};
-    auto none = cache.publish_and_pin(key, sharded, 0);
-    CHECK(!none.accepted && none.pins.empty() && cache.pin_ready(key).size() == 0);
-    try {
-        (void)cache.publish_and_pin(key, sharded, std::vector<PrefixPin>{}.max_size() + 1);
-        CHECK(false);
-    } catch (const std::exception&) {
-        CHECK(cache.pin_ready(key).size() == 0);
-    }
-    auto first = cache.publish_and_pin(key, sharded, 3);
-    CHECK(first.accepted && first.pins.size() == 3);
-    for (const auto& pin : first.pins) CHECK(pin.size() == 1 && pin[0].pages == sharded.pages);
-    auto duplicate = cache.publish_and_pin(key, page(0, 4, 99), 2);
-    CHECK(!duplicate.accepted && duplicate.pins.size() == 2);
-    for (const auto& pin : duplicate.pins) CHECK(pin.size() == 1 && pin[0] == sharded);
-
-    auto last = std::move(duplicate.pins.back());
-    first.pins.clear();
-    duplicate.pins.clear();
-    CHECK(last.size() == 1 && last[0] == sharded && cache.evict(0, 1).empty());
-    cache.unpin(last);
-    CHECK(cache.evict(0, 1) == std::vector<PrefixResource>{sharded});
-}
-
-// 验证整段尚不可恢复时仍可单独保护就绪页，重复发布沿用原物理页。
+// 验证整段尚不可恢复时仍可单独保护跨池分片的就绪页，重复发布沿用原物理页。
 void exact_pins_protect_the_canonical_slot() {
     BlockHashChain chain(4, "exact");
     chain.extend(std::span(tokens).first(8));
     PrefixManager cache(4, {CacheGroup::full(), CacheGroup::kda(8)});
     const PrefixKey key{chain.pages()[1], 0};
-    const PrefixResource canonical = page(0, 8, 42);
+    // 一个逻辑槽覆盖多个池，池内页号可以相同，一个池也可以贡献多页。
+    const PrefixResource canonical{.group_id = 0, .end = 8, .pages = {{2, 7}, {5, 7}, {5, 3}}};
     CHECK(cache.publish(chain, page(0, 4, 17)));
     auto first = cache.publish_and_pin(key, canonical);
     CHECK(first.accepted && first.pin.size() == 1 && first.pin[0] == canonical);
@@ -164,8 +129,10 @@ void pins_and_eviction_follow_resource_lifetimes() {
         CHECK(c.pin[0] == page(0, 4, 17) && cache.evict(0, 8) == std::vector<PrefixResource>{page(0, 8, 42)});
         CHECK(cache.evict(0, 1).empty());
     }
+    CHECK(cache.match_and_pin(chain, 4).matched_tokens == 0);
     CHECK(cache.match_and_pin(chain).matched_tokens == 4);
     CHECK(cache.publish(chain, page(0, 8, 43)));
+    CHECK(cache.match_and_pin(chain, 4).matched_tokens == 8);
     CHECK(cache.match_and_pin(head).matched_tokens == 4);
     CHECK(cache.evict(0, 1) == std::vector<PrefixResource>{page(0, 8, 43)});
     CHECK(cache.evict(0, 1) == std::vector<PrefixResource>{page(0, 4, 17)});
@@ -273,7 +240,6 @@ int main() {
     hybrid_match_pins_only_the_recovery_set();
     publication_checks_group_boundaries();
     exact_pins_protect_the_canonical_slot();
-    bulk_publication_pins_each_receiver();
     pins_and_eviction_follow_resource_lifetimes();
     full_lru_evicts_leaves_before_ancestors();
 }
