@@ -46,9 +46,7 @@ public:
 
     // 检查缓存组和页末是否符合本实例的发布规则。
     [[nodiscard]] bool can_publish(std::size_t end, std::size_t group_id) const;
-    // 调用方只发布已确认且本地就绪的资源。成功时索引接收一份引用，重复发布保留原句柄。
-    [[nodiscard]] bool publish(const BlockHashChain& chain, std::size_t end, std::size_t group_id, std::uint64_t handle);
-    // 直接登记完整资源，pin 与淘汰都可取回同一份物理位置。
+    // 直接登记完整资源（至少包含一页物理位置），pin 与淘汰都可取回同一份物理位置。
     [[nodiscard]] bool publish(const BlockHashChain& chain, PrefixResource resource);
     // 返回最长可恢复前缀的 token 数，并保护恢复所需的资源。
     [[nodiscard]] PrefixMatch match_and_pin(const BlockHashChain& chain);
@@ -76,9 +74,9 @@ private:
     // 首次读取记下索引版本，后续读取遇到版本变化或索引正忙时返回 false。
     bool try_read_page(const BlockHash& hash, std::span<std::uint8_t> ready,
                        std::optional<std::uint64_t>& revision) const;
-    // 检查键与资源的组号及页末是否有效。
+    // 检查键与资源的组号、页末及物理页列表是否有效。
     bool valid_publication(const PrefixKey& key, const PrefixResource& resource) const {
-        return key.group_id == resource.group_id && can_publish(resource.end, key.group_id);
+        return key.group_id == resource.group_id && !resource.pages.empty() && can_publish(resource.end, key.group_id);
     }
     // 为各空凭据分配槽位空间，再登记资源并取得引用。
     bool publish_to_pins(const BlockHash& hash, PrefixResource resource, std::span<PrefixPin> pins,

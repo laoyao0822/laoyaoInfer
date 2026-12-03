@@ -20,13 +20,12 @@ std::optional<std::vector<kv::SearchResult>> KVManager::search(
     if (requests.empty()) return results;
     results.reserve(requests.size());
     std::optional<std::uint64_t> pending_version;
-    std::unordered_map<std::uint64_t, bool> known;
     PrefixManager::PendingLookup pending;
     if (include_potential) {
         const auto lock = producers_->try_read(pending_version);
         if (!lock) return std::nullopt;
         if (!producers_->by_key.empty()) {
-            pending = [&](const PrefixKey& key) { return producers_->try_viable(key, pending_version, known); };
+            pending = [&](const PrefixKey& key) { return producers_->try_contains(key, pending_version); };
         }
     }
 
@@ -43,7 +42,7 @@ std::optional<std::vector<kv::SearchResult>> KVManager::search(
     return results;
 }
 
-// 输入只追加。预先检查可以让整批无效申请在接收任何设备句柄之前返回。
+// 输入只追加。预先检查可以让整批无效申请在接收任何物理页回报之前返回。
 void KVManager::validate_requests(std::span<const Request> requests, std::span<const std::string> released) const {
     if (requests.empty()) return;
     std::unordered_map<std::string_view, std::size_t> page_counts;
@@ -93,8 +92,8 @@ KVManager::Grant KVManager::acquire(const Request& request) {
             grant.matched_tokens = match.matched_tokens;
         }
     }
-    if (request.targets.empty()) return {grant.matched_tokens, grant.pin, {}};
-    grant.pending.reset();  // 在途任务仍持有原租约，已经归还的生产可重新登记。
+    grant.pending.reset();  // 在途任务仍持有原租约，本轮不续期时归还管理器侧的旧租约。
+    if (request.targets.empty()) return grant;
     grant.pending = claim(request, local);
     return grant;
 }
@@ -121,8 +120,12 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
         if (page_index > 0) segment->parent = local.chain.pages()[page_index - 1];
         if (produces) {
             segment->production_id = next_production_id_++;
-            for (auto index : target.after) segment->inputs.push_back(lease->parts_[index].segment);
             std::lock_guard lock(producers_->mutex);
+            for (auto index : target.after) {
+                auto& input = lease->parts_[index].segment;
+                segment->inputs.push_back(input);
+                if (input->state == PendingKV::State::Pending) input->dependents.push_back(segment);
+            }
             producers_->by_key.emplace(key, segment);
             ++producers_->revision;
         } else {
@@ -141,13 +144,13 @@ bool KVManager::settle(const Completion& completion) {
     if (!lease || index >= lease->size() || !lease->produces(index)) return false;
     auto& segment = *lease->parts_[index].segment;
     if (segment.state != PendingKV::State::Pending || lease->producers_.lock() != producers_) return false;
-    if (!completion.handle) {
+    if (completion.pages.empty()) {
         PendingKV::finish(segment, producers_.get());
         return true;
     }
     if (!segment.inputs_ready()) return false;
     auto published =
-        prefixes_.publish_and_pin(segment.key, {segment.key.group_id, segment.end, *completion.handle}, segment.parent);
+        prefixes_.publish_and_pin(segment.key, {segment.key.group_id, segment.end, completion.pages}, segment.parent);
     PendingKV::finish(segment, producers_.get(), std::move(published.pin));
     return published.accepted;
 }
@@ -156,7 +159,7 @@ bool KVManager::settle(const Completion& completion) {
 bool KVManager::publish_ready(const std::string& request_id, std::span<const std::int32_t> confirmed_inputs,
                               PrefixResource resource) {
     const auto it = requests_.find(request_id);
-    if (it == requests_.end() || resource.end > confirmed_inputs.size() ||
+    if (it == requests_.end() || resource.pages.empty() || resource.end > confirmed_inputs.size() ||
         !prefixes_.can_publish(resource.end, resource.group_id)) return false;
 
     auto confirmed_chain = empty_chain_;

@@ -14,9 +14,7 @@
 
 一个 `PrefixEntry` 对应一个页边界，`PrefixEntry.slots[group_id]` 按缓存组编号定位槽位。所有条目共用模型加载时确定的组布局，其中记录组类型、SWA 窗口长度或 KDA 快照间隔。使用不同窗口的两组 SWA 各占一个槽位。
 
-`PrefixKey{hash, group_id}` 定位一个槽。槽内的 `PrefixResource` 记录缓存组、从序列起点计数的页末位置 `end` 和物理页列表 `pages`。每项由实例内的池号 `pool_id` 和池内页号 `page_id` 定位。同一个逻辑页或状态快照可以在多个 rank 上有分片，也可以在一个池里占用多页。槽位持有整份列表，原请求结束后仍可读取。[键与资源定义](../../../csrc/kv_manager/prefix_manager/prefix_resource.h) · [物理池与 rank](kv-allocator.md#物理池与-rank)
-
-单整数入口将原设备标识保存在可选字段 `handle` 中，`pages` 为空。只提供物理位置时填写 `pages`，`handle` 留空。
+`PrefixKey{hash, group_id}` 定位一个槽。槽内的 `PrefixResource` 记录缓存组、从序列起点计数的页末位置 `end` 和非空的物理页列表 `pages`。每项由实例内的池号 `pool_id` 和池内页号 `page_id` 定位。同一个逻辑页或状态快照可以在多个 rank 上有分片，也可以在一个池里占用多页。槽位持有整份列表，原请求结束后仍可读取。[键与资源定义](../../../csrc/kv_manager/prefix_manager/prefix_resource.h) · [物理池与 rank](kv-allocator.md#物理池与-rank)
 
 设页末位置为 `n`，SWA 组恢复所需的窗口长度为 `W`。
 
@@ -41,8 +39,7 @@
 | 操作 | 完成后的结果 |
 | --- | --- |
 | `can_publish(end, group_id)` | 按实例布局检查边界。组号有效且 `end` 为正的整页边界时，Full 和 SWA 组返回 `true`。KDA 组还要求 `end` 对齐快照间隔。其余情况返回 `false`。 |
-| `publish(chain, end, group_id, handle)` | 从链中取出页末的哈希，首次登记槽位时接收引用并返回 `true`。边界无效、超出哈希链或重复发布时返回 `false`，重复发布保留原句柄。组号越界抛出 `std::out_of_range`。 |
-| `publish(chain, resource)` | 按相同的页末和组号登记整份资源，包括调用方提供的物理页列表。 |
+| `publish(chain, resource)` | 从链中取出页末的哈希，首次登记槽位时接收非空的物理页列表并返回 `true`。边界无效、物理页为空、超出哈希链或重复发布时返回 `false`，重复发布保留原资源。组号越界抛出 `std::out_of_range`。 |
 | `match_and_pin(chain)` | 在一次本地原子操作中确定恢复位置并保护所需资源。未命中时返回长度 0 和空 pin。刷新匹配时先取得新 pin，再归还旧 pin。 |
 | `pin_ready(key)` | 返回只保护指定槽位的 `PrefixPin`。组号越界或槽位缺失时返回空 pin。例如 Full 页已到位置 8、KDA 快照仍在生成时，可以单独保护这张 Full 页。 |
 | `publish_and_pin(key, resource, parent)` | 在同一把索引锁内发布并保护槽位，返回 `PrefixPublishResult{accepted, pin}`。首次发布时索引接收新引用，`accepted` 为 `true`；对需要保护父页的缓存组（如 Full），传入父页哈希可建立父子保护。重复发布时为 `false`，pin 保护已登记的资源，新提交的引用仍归提交者。键与资源的组号不一致或未通过 `can_publish` 时，返回 `false` 和空 pin。 |

@@ -9,7 +9,6 @@
 #include <mutex>
 #include <optional>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 namespace laoyao::infer {
@@ -39,6 +38,7 @@ public:
         PrefixPin pin;  // Ready 时保护这一个槽位。
         std::vector<std::shared_ptr<const Segment>> inputs;  // 生产期间持有前置段，收尾时归还。
         std::optional<BlockHash> parent{};  // 前一逻辑页的哈希，首页为空。
+        std::vector<std::weak_ptr<Segment>> dependents;  // 依赖本段的在途下游段，失败时级联关闭。
 
         // 所有前置段都已发布时，这段计算具备所需的 KV 输入。
         bool inputs_ready() const;
@@ -63,9 +63,8 @@ private:
         std::uint64_t revision = 0;  // 登记或移除生产者时递增，供整批查询核对。
         // 首次读取记录版本。本次忙或版本已变化时返回未持有的锁。
         std::unique_lock<std::mutex> try_read(std::optional<std::uint64_t>& version) const;
-        // 检查一项生产及其原始依赖，按生产编号复用本批已经查过的结果。
-        std::optional<bool> try_viable(const PrefixKey& key, std::optional<std::uint64_t>& version,
-                                       std::unordered_map<std::uint64_t, bool>& known) const;
+        // 查询该槽位是否仍有可完成的在途生产（失败段已级联移除）。
+        std::optional<bool> try_contains(const PrefixKey& key, std::optional<std::uint64_t>& version) const;
     };
     // 交付就绪 pin 或结束失败的生产，同时归还输入和生产登记。
     static void finish(Segment& segment, Producers* producers, PrefixPin pin = {});

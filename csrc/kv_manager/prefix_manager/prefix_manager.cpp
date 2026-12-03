@@ -149,15 +149,10 @@ bool PrefixManager::can_publish(std::size_t end, std::size_t group_id) const {
     return group_id < index.groups.size() && index.valid_end(end, index.groups[group_id]);
 }
 
-// 单整数入口保留调用方给出的设备标识。
-bool PrefixManager::publish(const BlockHashChain& chain, std::size_t end, std::size_t group_id, std::uint64_t handle) {
-    return publish(chain, {group_id, end, handle});
-}
-
 // 将整份资源登记在指定页末的组槽中。
 bool PrefixManager::publish(const BlockHashChain& chain, PrefixResource resource) {
     auto& index = *index_;
-    if (!index.valid_end(resource.end, index.groups.at(resource.group_id))) return false;
+    if (!index.valid_end(resource.end, index.groups.at(resource.group_id)) || resource.pages.empty()) return false;
     const auto page_count = resource.end / index.page_size;
     if (page_count > chain.pages().size()) return false;
 

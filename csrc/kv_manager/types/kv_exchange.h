@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -33,17 +32,17 @@ struct Grant {
     std::shared_ptr<const PendingKV> pending;  // 有显式目标时，按申请顺序给出每一段。
 };
 
-// 生产方用原租约和目标下标交回一段 KV 的结果。
+// 生产方用原租约和目标下标交回一段 KV 的结果，pages 为空表示生产已停止或撤销。
 struct Completion {
     std::shared_ptr<const PendingKV> lease;
     std::size_t segment;  // 目标在这份租约中的下标，从 0 开始。
-    std::optional<std::uint64_t> handle;  // 已写完的设备句柄，空表示生产已停止或撤销。
+    std::vector<PhysicalPage> pages{};  // 已写完的物理页列表，空表示生产失败或撤销。
 };
 
 // exchange() 返回的整批申请结果和完成回执。
 struct BatchResult {
     std::vector<Grant> grants;    // 与请求顺序一致。
-    std::vector<bool> accepted;  // 与回报顺序一致，未接收的句柄仍归提交方。
+    std::vector<bool> accepted;  // 与回报顺序一致，未接收的物理页仍归提交方。
 };
 
 }  // namespace laoyao::infer::kv

@@ -14,16 +14,42 @@ PendingKV::~PendingKV() {
     }
 }
 
-// 只有已经取得 pin 的结果可以转为 Ready。失败和撤销共用同一归还路径。
+// 只有已经取得 pin 的结果可以转为 Ready。失败时级联关闭所有依赖它的在途下游段。
 void PendingKV::finish(Segment& segment, Producers* producers, PrefixPin pin) {
+    std::vector<std::shared_ptr<Segment>> owned;
     std::unique_lock<std::mutex> lock;
     if (producers) lock = std::unique_lock(producers->mutex);
-    segment.state = pin.size() ? State::Ready : State::Failed;
-    segment.pin = std::move(pin);
-    segment.inputs.clear();
-    if (producers) {
-        producers->by_key.erase(segment.key);
-        ++producers->revision;
+    if (segment.state != State::Pending) return;
+    if (pin.size()) {
+        segment.state = State::Ready;
+        segment.pin = std::move(pin);
+        segment.inputs.clear();
+        segment.dependents.clear();
+        if (producers) {
+            producers->by_key.erase(segment.key);
+            ++producers->revision;
+        }
+        return;
+    }
+
+    std::vector<Segment*> failed{&segment};
+    while (!failed.empty()) {
+        auto* current = failed.back();
+        failed.pop_back();
+        if (current->state != State::Pending) continue;
+        current->state = State::Failed;
+        current->inputs.clear();
+        if (producers) {
+            producers->by_key.erase(current->key);
+            ++producers->revision;
+        }
+        auto deps = std::move(current->dependents);
+        for (const auto& weak : deps) {
+            if (auto dep = weak.lock(); dep && dep->state == State::Pending) {
+                failed.push_back(dep.get());
+                owned.push_back(std::move(dep));
+            }
+        }
     }
 }
 
@@ -40,52 +66,12 @@ std::unique_lock<std::mutex> PendingKV::Producers::try_read(std::optional<std::u
     return lock;
 }
 
-// 只在所查槽位缺失时回溯原生产记录。每次持锁最多读取一条依赖。
-std::optional<bool> PendingKV::Producers::try_viable(const PrefixKey& key, std::optional<std::uint64_t>& version,
-                                                    std::unordered_map<std::uint64_t, bool>& known) const {
-    std::uint64_t id;
-    {
-        const auto lock = try_read(version);
-        if (!lock) return std::nullopt;
-        const auto it = by_key.find(key);
-        if (it == by_key.end()) return false;
-        if (it->second->inputs.empty()) return true;
-        id = it->second->production_id;
-    }
-    if (auto it = known.find(id); it != known.end()) return it->second;
-
-    struct Frame {
-        PrefixKey key;
-        std::uint64_t id;
-        std::size_t next_input = 0;
-    };
-    std::vector<Frame> path{{key, id}};
-    while (!path.empty()) {
-        auto& current = path.back();
-        std::optional<Frame> parent;
-        {
-            const auto lock = try_read(version);
-            if (!lock) return std::nullopt;
-            const auto& inputs = by_key.at(current.key)->inputs;
-            if (current.next_input < inputs.size()) {
-                const auto& input = *inputs[current.next_input++];
-                if (input.state == State::Ready) continue;
-                if (input.state == State::Failed) break;
-                parent.emplace(input.key, input.production_id);
-            }
-        }
-        if (!parent) {
-            known.emplace(current.id, true);
-            path.pop_back();
-        } else if (auto it = known.find(parent->id); it == known.end()) {
-            path.push_back(*parent);
-        } else if (!it->second) {
-            break;
-        }
-    }
-    // 遇到失败的前置生产时，当前路径上的每一段都依赖它。
-    for (const auto& frame : path) known.emplace(frame.id, false);
-    return path.empty();
+// 失败段及其下游都已级联摘除，表内保留的均为仍可完成的生产。
+std::optional<bool> PendingKV::Producers::try_contains(const PrefixKey& key,
+                                                       std::optional<std::uint64_t>& version) const {
+    const auto lock = try_read(version);
+    if (!lock) return std::nullopt;
+    return by_key.contains(key);
 }
 
 }  // namespace laoyao::infer
