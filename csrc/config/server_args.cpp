@@ -1,0 +1,42 @@
+#include "config/server_args.h"
+#include "config/options.h"
+
+#include <stdexcept>
+
+namespace YAML {
+
+template <>
+struct convert<laoyao::infer::InstanceRole> {
+    static bool decode(const Node& node, laoyao::infer::InstanceRole& value) {
+        using Role = laoyao::infer::InstanceRole;
+        if (!node.IsScalar()) return false;
+        if (node.Scalar() == "prefill") {
+            value = Role::Prefill;
+        } else if (node.Scalar() == "decode") {
+            value = Role::Decode;
+        } else {
+            return false;
+        }
+        return true;
+    }
+};
+
+}  // namespace YAML
+
+namespace laoyao::infer {
+
+ServerArgs ServerArgs::parse(int argc, const char* const argv[]) {
+    ServerArgs args;
+    Options options;
+    // 旧 YAML 的 request_io.listen 也写入同一个实例字段。
+    options.add_arg("listen", args.listen_address, {"request_io"});
+    options.add_arg("role", args.role);
+    register_scheduler_args(options, args.scheduler);
+    options.parse(argc, argv);
+    if (args.listen_address.empty()) {
+        throw std::invalid_argument("listen must not be empty");
+    }
+    return args;
+}
+
+}  // namespace laoyao::infer

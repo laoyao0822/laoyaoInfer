@@ -1,0 +1,43 @@
+#pragma once
+
+#include "kv_manager/pending_kv.h"
+#include "kv_manager/prefix_pin.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace laoyao::infer::kv {
+
+// Scheduler 交给 exchange() 的一条前缀申请，两个 span 在这次调用期间有效。
+struct Request {
+    std::string request_id;
+    std::span<const std::int32_t> token_ids;
+    std::span<const PendingKV::Target> targets{};  // 留空时只匹配可恢复前缀。
+};
+
+// 一条 Request 的匹配结果，Scheduler 可以跨 step 持有返回的租约。
+struct Grant {
+    std::size_t matched_tokens = 0;
+    std::shared_ptr<const PrefixPin> pin;      // 命中长度为零时为空。
+    std::shared_ptr<const PendingKV> pending;  // 有显式目标时，按申请顺序给出每一段。
+};
+
+// 生产方用原租约和目标下标交回一段 KV 的结果。
+struct Completion {
+    std::shared_ptr<const PendingKV> lease;
+    std::size_t segment;  // 目标在这份租约中的下标，从 0 开始。
+    std::optional<std::uint64_t> handle;  // 已写完的设备句柄，空表示生产已停止或撤销。
+};
+
+// exchange() 返回的整批申请结果和完成回执。
+struct BatchResult {
+    std::vector<Grant> grants;    // 与请求顺序一致。
+    std::vector<bool> accepted;  // 与回报顺序一致，未接收的句柄仍归提交方。
+};
+
+}  // namespace laoyao::infer::kv

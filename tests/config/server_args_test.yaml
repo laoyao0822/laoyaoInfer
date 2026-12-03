@@ -1,0 +1,4 @@
+listen: '127.0.0.1:0'
+role: decode
+scheduler:
+  schedule_policy: fcfs-maxbatch

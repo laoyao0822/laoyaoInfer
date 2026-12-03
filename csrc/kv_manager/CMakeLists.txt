@@ -1,0 +1,20 @@
+add_subdirectory(prefix_manager)
+
+add_library(laoyao_kv_manager STATIC
+    kv_manager.cpp
+    pending_kv.cpp
+    kv_allocator/kv_allocator.cpp
+    kv_allocator/gpu_allocator.cpp
+)
+target_link_libraries(laoyao_kv_manager PUBLIC laoyao_prefix_manager)
+set_target_properties(laoyao_kv_manager PROPERTIES CXX_EXTENSIONS OFF)
+
+if(BUILD_TESTING)
+    add_executable(kv_allocator_test "${PROJECT_SOURCE_DIR}/tests/kv_manager/kv_allocator_test.cpp")
+    target_link_libraries(kv_allocator_test PRIVATE laoyao_kv_manager)
+    add_test(NAME kv_manager.allocator COMMAND kv_allocator_test)
+
+    add_executable(kv_manager_test "${PROJECT_SOURCE_DIR}/tests/kv_manager/kv_manager_test.cpp")
+    target_link_libraries(kv_manager_test PRIVATE laoyao_kv_manager)
+    add_test(NAME kv_manager.requests COMMAND kv_manager_test)
+endif()
