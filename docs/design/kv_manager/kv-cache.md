@@ -22,27 +22,29 @@ flowchart TD
 
 `PrefixManager` 维护 `BlockHash → PrefixEntry` 索引。同一个页前缀下，Full Attention、SWA 的页和 KDA 快照分别登记在各自的缓存组。`PrefixManager` 计算所有必需组都能恢复的最长前缀，由 `KVManager` 将命中长度和 `PrefixPin` 返回给 Scheduler。设备读取期间，租约持续保护用到的资源。[前缀条目与匹配规则](prefix-manager.md)
 
-`KVManager` 在每条请求的 `RequestKV` 中维护块表，登记命中的页号和新分配的页号。它通过 `KVAllocator` 预留各池容量、分配物理页和归还引用。需要回收时，`PrefixManager` 按各组组件的淘汰资格与独立的 `EvictionPolicy` 移除可淘汰缓存，`GPUAllocator` 在最后一份物理引用归还后复用该页。[容量预留与物理页分配](kv-allocator.md)
+`KVManager` 在每条请求的 `RequestKV` 中按组件维护块表与状态槽，统一登记命中页、就绪异步段和新分配页，并对外提供请求级入口。内部通过 `KVAllocator` 跨池原子预留与领页、通过 `PrefixManager` 按组件规则发布与淘汰。[请求账本与组件状态](request-kv.md) · [容量预留与物理页分配](kv-allocator.md)
 
 ## 结构和调用关系总图
 
-下图对应当前 C++ 实现。实线从持有者指向成员或引用的对象，虚线表示函数调用或返回。`exchange()` 当前由 KV 单元测试调用，Scheduler 的接入仍待完成。[KVManager 接口](../../../csrc/kv_manager/kv_manager.h) · [租约与页记录](../../../csrc/kv_manager/kv_lease/pending_kv.h) · [请求记录](../../../csrc/kv_manager/request_kv.h)
+下图对应当前 C++ 实现。实线从持有者指向成员或引用的对象，虚线表示函数调用或返回。`KVManager` 对外仅暴露请求级与查询接口（`capacities`、`search`、`exchange`、`prepare`、`confirm`、`find_request`），物理池编号与预留细节全部封装在内部。[KVManager 接口](../../../csrc/kv_manager/kv_manager.h) · [租约与页记录](../../../csrc/kv_manager/kv_lease/pending_kv.h) · [请求账本](../../../csrc/kv_manager/request_kv.h)
 
 ```mermaid
 flowchart TB
-    C["调用方<br/>提交申请、完成结果、归还的请求 ID"]
+    C["调用方（Scheduler / Engine）"]
     K["实例的 KV 管理入口<br/>KVManager"]
-    C -.->|"批量交接 exchange / 直接发布 publish_ready"| K
-    C -.->|"选批前查询 search"| K
+    C -.->|"批量交接 exchange / 备齐槽位 prepare / 确认 confirm"| K
+    C -.->|"选批前查询 search / capacities / 只读查表 find_request"| K
     K -.->|"按请求顺序返回前缀长度"| Q["SearchResult · ready_tokens / potential_tokens"]
     K -.->|"exchange 返回"| O["整批调用的返回值 · BatchResult<br/>grants 是申请结果列表<br/>accepted 是完成回报的接收结果"]
 
-    K -->|"requests_ 表，按请求 ID 保存"| R["一条请求的 KV 记录 · RequestKV<br/>chain 是完整页的哈希链<br/>grant 是当前申请结果"]
+    K -->|"requests_ 表，按请求 ID 保存"| R["一条请求的 KV 账本 · RequestKV<br/>哈希链 / 租约 / 已确认进度 / 各组块表"]
+    R -->|"按缓存组编号"| GKV["组件请求态 · GroupKV<br/>Full / SWA / KDA 各自管理槽位"]
     R -->|"grant 字段按值保存"| G["一条申请的结果 · Grant<br/>matched_tokens / pin / pending"]
     O -->|"grants 数组保存 Grant 的值拷贝"| G
 
     K -->|"producers_ 表，按页哈希和缓存组查找"| W["正在生产的页表<br/>每个键保存一个共享页记录"]
     K -->|"prefixes_ 成员"| P["管理已就绪页 · PrefixManager<br/>匹配 / 查询 / 发布 / 淘汰"]
+    K -->|"allocator_ 成员"| A["物理池与引用计数 · KVAllocator"]
 
     G -->|"pending 共享引用"| L["一次申请的目标列表 · PendingKV<br/>parts_ 按申请顺序保存各项"]
     L -->|"parts_ 数组中的一个元素"| T["本次申请中的一项 · Part<br/>segment 指向页记录<br/>produces 表示本项有权交回结果"]
@@ -82,6 +84,11 @@ flowchart TB
 
 ## 实现范围
 
-`KVManager::exchange` 支持批量申请、按段交回计算或传输结果、归还请求引用。调用方和管理器共享前缀 pin 与待发布租约，`PrefixManager` 负责查询、发布和淘汰。[批量交接与租约](pending-kv.md)
+`KVManager` 对外收敛为 6 个请求级与查询接口（物理池、页号与预留机制全部封装在内部）：
 
-`KVManager` 持有实例的 `KVAllocator`，构造时通过 `KVLayout` 接收前缀组布局、各池容量以及缓存组到物理池的映射 `group_pools`（由 `KVPoolMap` 校验并生成正反向表），控制线程通过 `capacities()` 读取各池容量，通过 `try_reserve()` / `evict()` / `cancel_reservation()` / `acquire_pages()` / `release_pages()` 管理预留、淘汰回收和物理页引用。配置了物理池时，首次发布进 `PrefixManager` 的槽位会自动增加一份索引物理引用；`evict(pool, target_pages)` 按该池关联的缓存组逐槽调用 `PrefixManager::evict()` 并归还索引物理引用，返回实际新腾出的空闲页数；`try_reserve()` 在余量不足时调用 `evict()` 补足缺口再重试预留。Worker 上报物理池布局、按请求维护 `RequestKV` 块表，以及 Scheduler 与 Engine、传输回报的对接，属于后续集成。[物理池与 rank](kv-allocator.md#物理池与-rank)
+- `capacities()` / `search()` / `find_request()`：只读查询各池容量、近似前缀命中长度与单条请求的真实块表（Engine 据此按 rank 生成块表增量）。
+- `exchange()`：每轮调度边界批量结算异步/共享 `PendingKV` 回报、释放退出请求的全部物理页引用，并为新请求匹配前缀自动入表及登记生产目标。[批量交接与租约](pending-kv.md)
+- `prepare()`：同步该请求已就绪的 `PendingKV` 段，按组件计算到目标位置的净缺口（含尾页），内部通过 `KVAllocator` 跨池原子预留（不足自动淘汰可淘汰前缀缓存）并领页写入 `RequestKV`；显存不足时返回 `false` 且原状态不变。[请求账本](request-kv.md)
+- `confirm()`：GPU `StepResult` 回报后，按组件规则自动将新写满整页（Full/SWA）发布进 `PrefixManager`，再推进已确认进度并裁剪释放 SWA 出窗老页与 KDA 只读初态快照。
+
+Worker 上报物理池布局、Scheduler 与 Engine 主循环对接，以及 `TransferManager` 跨节点搬运接入，属于后续集成。[物理池与 rank](kv-allocator.md#物理池与-rank)

@@ -8,7 +8,7 @@
 
 `BlockHashChain` 对外提供只追加的哈希链。`KVManager` 先核对目标边界和依赖，办理申请时调用 `extend`，仅计算新增完整页的哈希。[哈希链接口](../../../csrc/kv_manager/prefix_manager/block_hash.h)
 
-`PrefixManager` 索引本实例的设备缓存。DRAM 缓存由外部实例管理。传入的 KV 在本地设备就绪并发布后参与匹配。`KVManager` 将命中页的页号记入 `RequestKV` 的块表，并通过 `KVAllocator` 为新增页预留容量。`TransferManager` 负责搬运。全局路由可读取前缀元数据的近似视图。[容量预留与物理页分配](kv-allocator.md) · [单步调度](../scheduler/scheduler-step.md#怎样组-batch)
+`PrefixManager` 索引本实例的设备缓存。DRAM 缓存由外部实例管理。传入的 KV 在本地设备就绪并发布后参与匹配。`KVManager` 在 `RequestKV` 中按组件记录命中页与新分配页，并在内部通过 `KVAllocator` 跨池原子预留与领页。`TransferManager` 负责搬运。全局路由可读取前缀元数据的近似视图。[请求账本与组件状态](request-kv.md) · [容量预留与物理页分配](kv-allocator.md) · [单步调度](../scheduler/scheduler-step.md#怎样组-batch)
 
 ## PrefixEntry 的布局
 
@@ -24,7 +24,7 @@
 | SWA | 本页在该窗口组的 SWA KV 页引用 | 连续覆盖 `[max(0, n - W), n)` 的 SWA 页 |
 | KDA | 处理完前 `n` 个 token 后的只读状态快照引用，仅在保存快照的边界登记 | 位置 `n` 的这一份快照，包含该组各层续算所需的递推状态和卷积历史 |
 
-请求从 KDA 快照恢复时，执行侧先将快照复制到请求自己的可写状态槽，后续 step 更新该槽。
+请求从 KDA 快照恢复时，执行侧首步直接以只读快照为初态输入、结果直接写入请求独占的可写状态槽（无需额外拷贝），后续 step 原地更新该可写槽；首步确认完成后释放只读快照引用。[请求账本](request-kv.md)
 
 ## 匹配边界
 
@@ -50,15 +50,17 @@
 
 ## 代码组织与共享示例
 
-`PrefixPin` 位于 `csrc/kv_manager/kv_lease/`，缓存组组件位于 `csrc/kv_manager/components/`，前缀索引、匹配和淘汰策略位于 `csrc/kv_manager/prefix_manager/`。
+`PrefixPin` 位于 `csrc/kv_manager/kv_lease/`，缓存组组件位于 `csrc/kv_manager/components/`，前缀索引、匹配和淘汰策略位于 `csrc/kv_manager/prefix_manager/`。[请求账本](request-kv.md)
 
 ```mermaid
 flowchart TD
     S["Scheduler"] --> K["KVManager"]
+    K --> R["RequestKV<br/>request_kv.h"]
     K --> P["PrefixManager<br/>prefix_manager.{h,cpp}"]
-    K --> A["KVAllocator<br/>容量预留与物理页分配"]
+    K --> A["KVAllocator<br/>跨池原子预留与物理页分配"]
+    R --> C["components/<br/>各组件的恢复、淘汰、发布与请求槽状态"]
     P --> H["block_hash.{h,cpp}<br/>计算链式块哈希"]
-    P --> C["components/<br/>各组件的恢复条件、保护范围与淘汰资格"]
+    P --> C
     P --> E["eviction_policy/<br/>每组独立策略，内部维护可淘汰集合与元数据"]
 ```
 

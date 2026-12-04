@@ -1,0 +1,28 @@
+# RequestKV 请求账本
+
+每条活跃请求在本地实例对应一份 `RequestKV`，由 `KVManager` 按 `request_id` 持有和更新，对外仅通过 `find_request()` 只读可见。各缓存组（Full / SWA / KDA）的块表形态、复用方式和裁剪规则统一由 `components/` 下的组件各自承担，`RequestKV` 与 `KVManager` 不做类型分支。[RequestKV 接口](../../../csrc/kv_manager/request_kv.h) · [组件定义](../../../csrc/kv_manager/components/cache_group.h)
+
+## 三类缓存组的运行态规则
+
+| 缓存组 | 槽位推进方式 | 命中前缀复用 | 确认推进后的发布与回收 |
+| --- | --- | --- | --- |
+| **Full** | 按逻辑页持续向后扩展（含未满尾页） | 直接共享命中页（零拷贝） | 新写满整页自动发布进 `PrefixManager`；请求结束前不裁剪 |
+| **SWA** | 按逻辑页向后扩展，只保留滑动窗口内存活页 | 直接共享窗口内命中页；忽略已过窗的迟到页 | 先将新写满整页发布进 `PrefixManager`，再裁剪滑出窗口的老页并归还物理引用 |
+| **KDA** | 持有 1 份运行期独占可写状态槽，不随长度增页 | 不占可写槽，只读快照作首步初态输入，kernel 直读写出（零额外拷贝）；忽略落后于已确认进度的旧快照 | 可写槽持续原地更新，不在确认时发布；首步确认跨过快照位置后释放对只读快照的引用 |
+
+## 核心原则
+
+- **请求侧独立引用**：进入 `RequestKV` 的每份物理页（共享命中页、新分配尾页、KDA 可写槽及未消费的初态快照）均独立持有 1 份物理引用，裁剪或请求退出时由 `KVManager` 统一归还，不依赖 `PrefixPin` 续命。
+- **流水线安全**：GPU 执行第 `N` 步时，CPU 可为第 `N+1` 步调用 `prepare()` 扩展块表；未确认的窗口页和 KDA 初态快照保持存活，直到 GPU 回报 `confirm()` 推进已确认进度后才裁剪释放。
+- **增量归属 Engine**：`RequestKV` 只维护当前真实块表（纯只读查询）。各 rank Worker 的块表增量由 Engine 结合本 rank 已下发进度自行计算，不把跨进程同步状态耦合进 `KVManager`。[KV 总体设计](kv-cache.md)
+
+## 单步闭环
+
+```mermaid
+flowchart LR
+    C["1. confirm<br/>发布新写满整页 · 推进进度并裁剪旧页"] --> E["2. exchange<br/>收异步回报 · 释放退出请求 · 前缀命中入表"]
+    E --> P["3. prepare<br/>同步就绪异步段 · 跨池原子补齐缺页"]
+    P --> F["4. find_request<br/>Engine 读取真实块表，按 rank 算增量"]
+```
+
+Prefill、Decode 以及 Decode 兼部分 Prefill 走同一条路径：已有命中页或先前已分配的页自动沿用，`prepare()` 仅补齐缺口；请求结束或取消经 `exchange(..., released)` 一次性归还全部物理引用。[容量预留与物理页分配](kv-allocator.md) · [单步调度](../scheduler/scheduler-step.md)

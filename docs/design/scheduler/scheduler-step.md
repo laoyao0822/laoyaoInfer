@@ -27,13 +27,13 @@ Scheduler 将本轮可执行的请求、各自可计算的 token 区间，以及
 - **Prefill** 已完成 chunk 的 KV 可供续块使用。下一段可执行时，请求沿用原收件时间，与其他就绪请求共同参与本轮选批。
 - **Decode** 常规解码在本轮预算内为每条入选请求安排一个 token 位置。
 
-两种 step 都由 Scheduler 通过 `KVManager` 确认已有 KV 的可用范围和本步所需的本地容量。已有预留可以沿用，补足缺口后请求即可入批。某条请求本轮暂时拿不到资源时，Scheduler 继续选择其他请求。
+两种 step 都由 Scheduler 通过 `KVManager::prepare()` 备齐本步所需的本地 KV 槽位：已有命中页或先前已分配页自动沿用，仅补足缺口；本轮显存不足时跳过该请求，继续选择其他候选。Engine 通过 `KVManager::find_request()` 读取块表并按 rank 生成增量打包进 `StepPlan`。
 
 ## 提交与结果确认
 
 Engine 接收 `StepPlan` 后，计划固定，Scheduler 登记各请求已提交的计算范围。之后就绪的请求可以竞争下一份尚未提交的计划。
 
-`StepResult` 返回后，Scheduler 按每条请求的提交顺序确认实际输入的 KV 终点。有新增 token 或结束原因时，将 `RequestOutput` 交给 `RequestIO`。达到停止条件的请求进入收尾，等相关的在途计算和传输完成后释放资源。P 交接成功后结束本地请求，D 继续生成。[请求进度与 KV 范围](request/request.md#进度归属)
+`StepResult` 返回后，Scheduler 按每条请求的提交顺序确认实际输入的 KV 终点，并调用 `KVManager::confirm()` 自动发布新写满整页、裁剪过期槽位。有新增 token 或结束原因时，将 `RequestOutput` 交给 `RequestIO`。达到停止条件的请求进入收尾，等相关的在途计算和传输完成后经 `KVManager::exchange(..., released)` 释放资源。P 交接成功后结束本地请求，D 继续生成。[请求进度与 KV 范围](request/request.md#进度归属)
 
 ## 两条请求的时序
 
