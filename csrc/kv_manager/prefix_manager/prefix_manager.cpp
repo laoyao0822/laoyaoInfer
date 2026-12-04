@@ -136,6 +136,9 @@ void PrefixManager::read_page(const BlockHash& hash, std::span<std::uint8_t> rea
 // 返回本实例配置的缓存组数。
 std::size_t PrefixManager::group_count() const { return index_->groups.size(); }
 
+// 返回本实例不可变的缓存组配置视图。
+std::span<const CacheGroup> PrefixManager::groups() const { return index_->groups; }
+
 // 按固定的组布局检查发布边界。
 bool PrefixManager::can_publish(std::size_t end, std::size_t group_id) const {
     const auto& index = *index_;

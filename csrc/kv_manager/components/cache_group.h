@@ -11,7 +11,7 @@
 
 namespace laoyao::infer {
 
-// 单条请求在单个缓存组上的 KV 槽位账本，由对应组件负责前缀绑定、缺口计算、裁剪与增量。
+// 单条请求在单个缓存组上的 KV 槽位账本，由对应组件负责前缀绑定、缺口计算、裁剪与回收。
 class GroupKV {
 public:
     // 登记已就绪的前缀或异步生产资源，返回是否接管及需释放的旧快照。
@@ -20,13 +20,11 @@ public:
     // 统计从 confirmed_tokens 推进到 target_tokens 仍需新分配的槽位数。
     [[nodiscard]] std::size_t missing_slots(std::size_t confirmed_tokens, std::size_t target_tokens,
                                             std::size_t page_size) const;
-    // 将新分配的独占物理页按序填入当前缺口槽位并记入增量。
+    // 将新分配的独占物理页按序填入当前缺口槽位。
     void fill_missing(std::size_t confirmed_tokens, std::size_t target_tokens, std::size_t page_size,
                       std::span<SlotPages> allocated);
     // 在确认进度推进到 confirmed_tokens 后裁剪不再需要的物理页并返回待释放列表。
     [[nodiscard]] SlotPages trim(std::size_t confirmed_tokens, std::size_t page_size);
-    // 取出并清空自上次同步以来的槽位与裁剪增量。
-    [[nodiscard]] GroupDelta take_delta();
     // 交出并清空本组持有的全部物理页，用于请求结束或取消时统一归还。
     [[nodiscard]] SlotPages take_all_pages();
 
@@ -59,6 +57,10 @@ public:
     // 判断发布子页时是否需要阻止直接父页被提前淘汰。
     bool protects_parent() const {
         return std::visit([](const auto& rule) { return rule.protects_parent; }, rule_);
+    }
+    // 判断整页写满确认后是否可直接原地发布请求工作槽（Full/SWA 可直接发布，KDA 可写槽不原地发布）。
+    bool publishes_working_slot() const {
+        return std::visit([](const auto& rule) { return rule.publishes_working_slot; }, rule_);
     }
     // 检查候选页末是否符合本组的发布规则。
     bool can_publish(std::size_t end) const;

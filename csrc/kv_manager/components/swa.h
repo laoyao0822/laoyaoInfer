@@ -21,6 +21,7 @@ public:
 
     static constexpr bool needs_full_prefix = false;
     static constexpr bool protects_parent = false;
+    static constexpr bool publishes_working_slot = true;
 
     std::size_t window_tokens() const { return window_tokens_; }
 
@@ -61,7 +62,6 @@ public:
             if (offset >= pages_.size()) pages_.resize(offset + 1);
             pages_[offset].assign(pages.begin(), pages.end());
         }
-        deltas_.push_back({idx, pages_[idx - base_page_]});
         return {.retained = true};
     }
 
@@ -76,7 +76,7 @@ public:
         return missing;
     }
 
-    // 将新分配的物理页按逻辑页号顺序填入当前窗口内的空槽并记录增量。
+    // 将新分配的物理页按逻辑页号顺序填入当前窗口内的空槽。
     void fill_missing(std::size_t confirmed_tokens, std::size_t target_tokens, std::size_t page_size,
                       std::span<SlotPages> allocated) {
         if (allocated.size() != missing_slots(confirmed_tokens, target_tokens, page_size)) {
@@ -103,16 +103,14 @@ public:
             auto& entry = pages_[idx - base_page_];
             if (!entry.empty()) continue;
             entry = std::move(allocated[next++]);
-            deltas_.push_back({idx, entry});
         }
     }
 
-    // 裁剪已滑出确认窗口的旧页并返回待释放物理页，同时过滤未发送的过期增量。
+    // 裁剪已滑出确认窗口的旧页并返回待释放物理页。
     SlotPages trim(std::size_t confirmed_tokens, std::size_t page_size) {
         const auto next_floor = first_live_page(confirmed_tokens, page_size);
         if (next_floor <= trimmed_before_) return {};
         trimmed_before_ = next_floor;
-        trim_dirty_ = true;
         SlotPages freed;
         while (!pages_.empty() && base_page_ < trimmed_before_) {
             const auto& front = pages_.front();
@@ -121,19 +119,7 @@ public:
             ++base_page_;
         }
         if (pages_.empty()) base_page_ = trimmed_before_;
-        std::erase_if(deltas_, [this](const SlotBinding& binding) { return binding.slot_index < trimmed_before_; });
         return freed;
-    }
-
-    // 取出并清空新增块表项及窗口裁剪推进标记。
-    GroupDelta take_delta() {
-        GroupDelta out{.added = std::move(deltas_)};
-        deltas_.clear();
-        if (trim_dirty_) {
-            out.trimmed_before = trimmed_before_;
-            trim_dirty_ = false;
-        }
-        return out;
     }
 
     // 交出并清空当前窗口内全部存活物理页。
@@ -141,8 +127,6 @@ public:
         SlotPages out;
         for (const auto& entry : pages_) out.insert(out.end(), entry.begin(), entry.end());
         pages_.clear();
-        deltas_.clear();
-        trim_dirty_ = false;
         base_page_ = trimmed_before_;
         return out;
     }
@@ -167,8 +151,6 @@ private:
     std::size_t base_page_ = 0;
     std::size_t trimmed_before_ = 0;
     std::deque<SlotPages> pages_;
-    std::vector<SlotBinding> deltas_;
-    bool trim_dirty_ = false;
 };
 
 }  // namespace laoyao::infer::detail

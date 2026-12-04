@@ -14,6 +14,7 @@ namespace laoyao::infer::detail {
 struct FullGroup {
     static constexpr bool needs_full_prefix = true;
     static constexpr bool protects_parent = true;
+    static constexpr bool publishes_working_slot = true;
 
     // Full KV 可在每个完整页末发布。
     bool can_publish(std::size_t) const { return true; }
@@ -23,7 +24,7 @@ struct FullGroup {
     bool can_evict(std::size_t pins, std::size_t children) const { return pins == 0 && children == 0; }
 };
 
-// Full Attention 组在单条请求上的逻辑块表与增量状态。
+// Full Attention 组在单条请求上的逻辑块表。
 class FullRequestKV {
 public:
     // 绑定命中的不可变前缀页，已存在该槽时幂等忽略。
@@ -33,7 +34,6 @@ public:
         if (idx < pages_.size() && !pages_[idx].empty()) return {};
         if (idx >= pages_.size()) pages_.resize(idx + 1);
         pages_[idx].assign(pages.begin(), pages.end());
-        deltas_.push_back({idx, pages_[idx]});
         return {.retained = true};
     }
 
@@ -47,7 +47,7 @@ public:
         return missing;
     }
 
-    // 将新分配的物理页按逻辑页号顺序填入空槽并记录增量。
+    // 将新分配的物理页按逻辑页号顺序填入空槽。
     void fill_missing(std::size_t confirmed_tokens, std::size_t target_tokens, std::size_t page_size,
                       std::span<SlotPages> allocated) {
         if (allocated.size() != missing_slots(confirmed_tokens, target_tokens, page_size)) {
@@ -63,26 +63,17 @@ public:
         for (std::size_t i = 0; i < target_pages; ++i) {
             if (!pages_[i].empty()) continue;
             pages_[i] = std::move(allocated[next++]);
-            deltas_.push_back({i, pages_[i]});
         }
     }
 
     // Full Attention 保留全部历史页，请求结束前不裁剪。
     SlotPages trim(std::size_t, std::size_t) { return {}; }
 
-    // 取出并清空自上次同步以来的新增块表项。
-    GroupDelta take_delta() {
-        GroupDelta out{.added = std::move(deltas_)};
-        deltas_.clear();
-        return out;
-    }
-
     // 交出并清空本组持有的全部物理页。
     SlotPages take_all_pages() {
         SlotPages out;
         for (const auto& slot : pages_) out.insert(out.end(), slot.begin(), slot.end());
         pages_.clear();
-        deltas_.clear();
         return out;
     }
 
@@ -96,7 +87,6 @@ public:
 
 private:
     std::vector<SlotPages> pages_;
-    std::vector<SlotBinding> deltas_;
 };
 
 }  // namespace laoyao::infer::detail

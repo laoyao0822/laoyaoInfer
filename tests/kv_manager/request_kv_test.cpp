@@ -11,7 +11,7 @@ namespace {
 
 SlotPages make_slot(PoolId pool, PageId page) { return {{pool, page}}; }
 
-void full_group_prefix_tail_delta_and_release() {
+void full_group_prefix_tail_and_release() {
     auto group = CacheGroup::full().make_request_kv();
     constexpr std::size_t page_size = 4;
 
@@ -59,11 +59,6 @@ void full_group_prefix_tail_delta_and_release() {
     CHECK(group.missing_slots(14, 16, page_size) == 0);
     CHECK(group.trim(16, page_size).empty());
 
-    const auto delta = group.take_delta();
-    CHECK(!delta.trimmed_before && delta.restore_from.empty());
-    CHECK(delta.added == (std::vector<SlotBinding>{{2, p2}, {0, p0}, {1, p1}, {3, p3}}));
-    CHECK(group.take_delta().empty());
-
     const auto released = group.take_all_pages();
     CHECK(released.size() == 8);
     CHECK(group.slot_count() == 0 && group.take_all_pages().empty());
@@ -81,12 +76,8 @@ void swa_group_window_prefix_pipeline_trim_and_late_drop() {
     CHECK(swa.slot_base() == 2 && swa.slot_count() == 2);
     CHECK(std::ranges::equal(swa.slot(2), p2) && std::ranges::equal(swa.slot(3), p3));
 
-    // 确认到 16：窗口下界推进到 2，不弹出页 2、3，增量带 trimmed_before = 2。
+    // 确认到 16：窗口下界推进到 2，不弹出页 2、3。
     CHECK(swa.trim(16, page_size).empty());
-    const auto d0 = swa.take_delta();
-    CHECK(d0.trimmed_before == std::optional<std::size_t>{2});
-    CHECK(d0.added == (std::vector<SlotBinding>{{3, p3}, {2, p2}}));
-
     // 迟到的过期前缀（页 1 < trimmed_before = 2）直接忽略，不复活旧页。
     CHECK(!swa.apply_prefix(8, make_slot(0, 1), page_size).retained);
     CHECK(swa.slot(1).empty() && swa.slot_base() == 2);
@@ -99,25 +90,18 @@ void swa_group_window_prefix_pipeline_trim_and_late_drop() {
     std::vector<SlotPages> alloc5{make_slot(0, 5)};
     swa.fill_missing(16, 21, page_size, alloc5);
     CHECK(swa.slot_base() == 2 && swa.slot_count() == 4);
-    CHECK(!swa.take_delta().trimmed_before);
 
     // 第 1 步确认到 20 后，页 2 滑出窗口 [12, 20) 被裁剪归还。
-    const auto freed = swa.trim(20, page_size);
-    CHECK(freed == p2);
+    CHECK(swa.trim(20, page_size) == p2);
     CHECK(swa.slot_base() == 3 && swa.slot_count() == 3 && swa.slot(2).empty());
-    const auto d_trim = swa.take_delta();
-    CHECK(d_trim.added.empty() && d_trim.trimmed_before == std::optional<std::size_t>{3});
 
-    // 2. 非整页窗口（window = 6）与裁剪同步过滤未发送增量。
+    // 2. 非整页窗口（window = 6）裁剪边界。
     auto swa_unaligned = CacheGroup::swa(6).make_request_kv();
     std::vector<SlotPages> init{make_slot(0, 10), make_slot(0, 11), make_slot(0, 12)};
     swa_unaligned.fill_missing(0, 10, page_size, init);
     CHECK(swa_unaligned.trim(8, page_size).empty());  // (8 - 6) / 4 = 0，尚不能裁剪页 0。
-    // 未调用 take_delta 前就确认到 10，(10 - 6) / 4 = 1 弹出页 0，同时从待发增量中剔除页 0。
     CHECK(swa_unaligned.trim(10, page_size) == make_slot(0, 10));
-    const auto filtered = swa_unaligned.take_delta();
-    CHECK(filtered.trimmed_before == std::optional<std::size_t>{1});
-    CHECK(filtered.added == (std::vector<SlotBinding>{{1, make_slot(0, 11)}, {2, make_slot(0, 12)}}));
+    CHECK(swa_unaligned.slot_base() == 1 && swa_unaligned.slot_count() == 2);
 
     // 3. 大跨度跳窗清空全部旧页后继续分配。
     CHECK(swa_unaligned.trim(40, page_size) == (SlotPages{{0, 11}, {0, 12}}));
@@ -148,27 +132,21 @@ void linear_state_group_zero_copy_restore_replace_and_trim() {
     const SlotPages snap8 = make_slot(2, 8);
     const SlotPages snap16 = make_slot(2, 16);
     CHECK(kda.apply_prefix(8, snap8, page_size) == PrefixApplyResult{.retained = true});
-    CHECK(!kda.apply_prefix(8, snap8, page_size).retained);               // 相同快照幂等。
-    CHECK(!kda.apply_prefix(4, make_slot(2, 4), page_size).retained);     // 更旧快照忽略。
+    CHECK(!kda.apply_prefix(8, snap8, page_size).retained);
+    CHECK(!kda.apply_prefix(4, make_slot(2, 4), page_size).retained);
     CHECK(kda.apply_prefix(16, snap16, page_size) == (PrefixApplyResult{.retained = true, .replaced = snap8}));
     CHECK(std::ranges::equal(kda.restore_from(), snap16));
-    // 可写工作槽仍缺 1 份，供首步直接以 restore_from 为初态输入并写出到可写槽。
     CHECK(kda.missing_slots(16, 18, page_size) == 1);
     const SlotPages writable = make_slot(2, 99);
     std::vector<SlotPages> writable_alloc{writable};
     kda.fill_missing(16, 18, page_size, writable_alloc);
-
-    const auto d0 = kda.take_delta();
-    CHECK(d0.added == (std::vector<SlotBinding>{{0, writable}}));
-    CHECK(d0.restore_from == snap16 && !d0.trimmed_before);
-    CHECK(kda.take_delta().empty());
 
     // 确认进度仍在快照位置（16）时不提前释放 restore_from；跨过（17）后归还。
     CHECK(kda.trim(16, page_size).empty());
     CHECK(std::ranges::equal(kda.restore_from(), snap16));
     CHECK(kda.trim(17, page_size) == snap16);
     CHECK(kda.restore_from().empty() && std::ranges::equal(kda.slot(0), writable));
-    // 迟到的旧快照（<= 已确认进度 17）必须被拦截，不得覆盖已推进的状态；更新的快照（20 > 17）可正常接收。
+    // 迟到的旧快照（<= 已确认进度 17）被拦截，更新的快照（20 > 17）可正常接收。
     CHECK(!kda.apply_prefix(8, snap8, page_size).retained);
     CHECK(!kda.apply_prefix(16, snap16, page_size).retained);
     CHECK(kda.restore_from().empty());
@@ -176,16 +154,11 @@ void linear_state_group_zero_copy_restore_replace_and_trim() {
     CHECK(kda.apply_prefix(20, snap20, page_size).retained);
     CHECK(std::ranges::equal(kda.restore_from(), snap20));
 
-    // 冷启动已确认到 8 后，同样拒绝 <= 8 的回环快照。
+    // 冷启动确认到 8 后，同样拒绝 <= 8 的回环快照。
     CHECK(cold.trim(8, page_size).empty());
     CHECK(!cold.apply_prefix(8, snap8, page_size).retained);
 
-    // 3. 未下发前就被 trim 清掉的 restore_from 不得出现在后续增量中；退出时一并交出未消费快照。
-    auto kda_release = CacheGroup::kda(8).make_request_kv();
-    CHECK(kda_release.apply_prefix(8, snap8, page_size).retained);
-    CHECK(kda_release.trim(9, page_size) == snap8);
-    CHECK(kda_release.take_delta().empty());
-
+    // 3. 退出时一并交出可写槽与未消费快照。
     auto kda_unconsumed = CacheGroup::kda(8).make_request_kv();
     CHECK(kda_unconsumed.apply_prefix(8, snap8, page_size).retained);
     std::vector<SlotPages> w2{writable};
@@ -198,6 +171,8 @@ void linear_state_group_zero_copy_restore_replace_and_trim() {
 void hybrid_request_kv_end_to_end_ledger() {
     constexpr std::size_t page_size = 4;
     const std::array layout{CacheGroup::full(), CacheGroup::swa(8), CacheGroup::kda(8)};
+    CHECK(layout[0].publishes_working_slot() && layout[1].publishes_working_slot() &&
+          !layout[2].publishes_working_slot());
     RequestKV req(BlockHashChain(page_size, "hybrid"), layout);
     CHECK(req.page_size() == page_size && req.groups.size() == 3 && req.confirmed_tokens == 0);
 
@@ -222,28 +197,19 @@ void hybrid_request_kv_end_to_end_ledger() {
     req.groups[1].fill_missing(req.confirmed_tokens, 10, page_size, s_alloc);
     req.groups[2].fill_missing(req.confirmed_tokens, 10, page_size, k_alloc);
 
-    const auto step1_deltas = req.take_deltas();
-    CHECK(step1_deltas.size() == 3);
-    CHECK(step1_deltas[0].added.size() == 3 && step1_deltas[1].added.size() == 3);
-    CHECK(step1_deltas[2].added == (std::vector<SlotBinding>{{0, make_slot(3, 2)}}));
-    CHECK(step1_deltas[2].restore_from == make_slot(3, 1));
-
     // 确认到 10：KDA 释放只读初态，SWA 窗口 [2, 10) 仍保留页 0。
     req.confirmed_tokens = 10;
     CHECK(req.groups[0].trim(req.confirmed_tokens, page_size).empty());
     CHECK(req.groups[1].trim(req.confirmed_tokens, page_size).empty());
     CHECK(req.groups[2].trim(req.confirmed_tokens, page_size) == make_slot(3, 1));
 
-    // Decode 到 12（仍在页 2 内）：全组 0 缺口、全组空增量。
+    // Decode 到 12（仍在页 2 内）：全组 0 缺口。
     for (const auto& g : req.groups) CHECK(g.missing_slots(req.confirmed_tokens, 12, page_size) == 0);
-    for (const auto& d : req.take_deltas()) CHECK(d.empty());
 
     // 确认到 12：SWA 裁剪页 0。
     req.confirmed_tokens = 12;
     CHECK(req.groups[1].trim(req.confirmed_tokens, page_size) == make_slot(2, 1));
-    const auto trim_deltas = req.take_deltas();
-    CHECK(trim_deltas[0].empty() && trim_deltas[2].empty());
-    CHECK(trim_deltas[1].trimmed_before == std::optional<std::size_t>{1} && trim_deltas[1].added.empty());
+    CHECK(req.groups[1].slot_base() == 1 && req.groups[1].slot_count() == 2);
 
     // 退出清场：Full 3 页（6 分片） + SWA 2 页 + KDA 1 槽 = 9 物理页。
     const auto all_pages = req.take_all_pages();
@@ -254,7 +220,7 @@ void hybrid_request_kv_end_to_end_ledger() {
 }  // namespace
 
 int main() {
-    full_group_prefix_tail_delta_and_release();
+    full_group_prefix_tail_and_release();
     swa_group_window_prefix_pipeline_trim_and_late_drop();
     linear_state_group_zero_copy_restore_replace_and_trim();
     hybrid_request_kv_end_to_end_ledger();

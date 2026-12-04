@@ -29,35 +29,24 @@ public:
     explicit KVManager(KVLayout layout);
     // 控制线程读取容量快照，数组下标即 PoolId。
     [[nodiscard]] std::vector<PoolCapacity> capacities() const { return allocator_.capacities(); }
-    // 跨池原子预留。某池余量不足时调用 evict() 回收关联缓存并归还物理引用，再重试预留。
-    [[nodiscard]] std::optional<ReservationId> try_reserve(std::span<const std::size_t> counts);
-    // 为指定物理池淘汰关联缓存组并归还索引物理引用，返回实际新腾出的空闲页数。
-    [[nodiscard]] std::size_t evict(PoolId pool, std::size_t target_pages);
-    // 撤销这笔预留尚未领取的部分。
-    void cancel_reservation(ReservationId reservation) { allocator_.cancel(reservation); }
-    // 在指定池分次领用预留，每个返回的页号自带 1 份引用。
-    [[nodiscard]] std::vector<PageId> acquire_pages(PoolId pool, ReservationId reservation, std::size_t count) {
-        return allocator_.acquire(pool, reservation, count);
-    }
-    // 为已持有的物理页增加 1 份引用，供共享读方或在途任务独立持有。
-    void acquire_pages(PoolId pool, std::span<const PageId> pages) { allocator_.acquire(pool, pages); }
-    // 归还物理页的 1 份引用，引用归零时回到空闲池。
-    void release_pages(PoolId pool, std::span<const PageId> pages) { allocator_.release(pool, pages); }
     // 按输入顺序返回近似前缀长度。可由控制线程或外部路由线程并发调用，不阻塞主流程。
     [[nodiscard]] std::vector<kv::SearchResult> search(std::span<const Request> requests,
                                                        bool include_potential = false) const;
-    // 先按依赖顺序收回报，再归还请求引用，最后成批匹配和登记新增目标。
+    // 先按依赖顺序收回报，再释放退出请求并归还物理页，最后成批匹配前缀入表和登记新增目标。
     [[nodiscard]] BatchResult exchange(std::span<const Request> requests = {},
                                        std::span<const Completion> completions = {},
                                        std::span<const std::string> released = {});
-    // 直接发布实际输入已确认的本地资源。有在途生产的槽位由对应租约交接。
-    [[nodiscard]] bool publish_ready(const std::string& request_id, std::span<const std::int32_t> confirmed_inputs,
-                                     PrefixResource resource);
+    // 为请求备齐到 target_tokens 所需的全部槽位（含未满尾页）；不足自动淘汰可淘汰前缀，仍不足返回 false 且不改账本。
+    [[nodiscard]] bool prepare(const std::string& request_id, std::size_t target_tokens);
+    // 确认 GPU 已完成计算到 confirmed_inputs：自动发布新写满整页并裁剪过期槽位，归还不再需要的物理引用。
+    void confirm(const std::string& request_id, std::span<const std::int32_t> confirmed_inputs);
+    // 只读查看活跃请求的 KV 账本，不存在返回空指针。
+    [[nodiscard]] const RequestKV* find_request(const std::string& request_id) const;
 
 private:
     // 在接收任何回报前核对本批输入，包含同一请求的连续追加与释放后重用。
     void validate_requests(std::span<const Request> requests, std::span<const std::string> released) const;
-    // 匹配整段前缀，并为显式申请的各槽位分配或复用生产权。
+    // 匹配整段前缀并写入请求账本，为显式申请的各槽位分配或复用生产权。
     Grant acquire(const Request& request);
     // 已就绪的槽位取得 pin，其他槽位登记唯一生产者。
     std::shared_ptr<const PendingKV> claim(const Request& request, const RequestKV& local);
@@ -66,8 +55,14 @@ private:
 
     bool has_pools() const { return !pool_map_.empty(); }
     bool can_evict_shortfalls(std::span<const std::size_t> counts) const;
-    void acquire_index_pages(std::span<const PhysicalPage> pages);
-    void release_index_pages(std::span<const PhysicalPage> pages);
+    std::size_t evict(PoolId pool, std::size_t target_pages);
+    std::optional<ReservationId> try_reserve(std::span<const std::size_t> counts);
+    void acquire_physical_pages(std::span<const PhysicalPage> pages);
+    void release_physical_pages(std::span<const PhysicalPage> pages);
+    void apply_prefix_resource(RequestKV& req, const PrefixResource& resource);
+    void sync_pending_ready(RequestKV& req);
+    void trim_request(RequestKV& req, std::size_t confirmed_tokens);
+    void release_request(const std::string& request_id);
 
     const BlockHashChain empty_chain_;
     KVAllocator allocator_;

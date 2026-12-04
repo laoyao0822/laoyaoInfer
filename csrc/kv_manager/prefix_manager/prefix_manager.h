@@ -41,6 +41,8 @@ public:
 
     // 返回本实例配置的缓存组数。
     [[nodiscard]] std::size_t group_count() const;
+    // 返回本实例不可变的缓存组配置视图。
+    [[nodiscard]] std::span<const CacheGroup> groups() const;
     // 检查缓存组和页末是否符合本实例的发布规则。
     [[nodiscard]] bool can_publish(std::size_t end, std::size_t group_id) const;
     // 直接登记完整资源（至少包含一页物理位置），pin 与淘汰都可取回同一份物理位置。

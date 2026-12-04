@@ -19,6 +19,7 @@ public:
 
     static constexpr bool needs_full_prefix = false;
     static constexpr bool protects_parent = false;
+    static constexpr bool publishes_working_slot = false;
 
     // 页末还要对齐快照间隔，才能发布该位置的状态。
     bool can_publish(std::size_t end) const { return end % checkpoint_interval_ == 0; }
@@ -43,7 +44,6 @@ public:
         SlotPages replaced = std::move(restore_from_);
         restore_from_.assign(pages.begin(), pages.end());
         restore_end_ = end;
-        restore_dirty_ = true;
         return {.retained = true, .replaced = std::move(replaced)};
     }
 
@@ -61,7 +61,6 @@ public:
         if (allocated.empty()) return;
         if (allocated[0].empty()) throw std::invalid_argument("allocated slot pages cannot be empty");
         slot_ = std::move(allocated[0]);
-        slot_dirty_ = true;
     }
 
     // 推进已确认进度；严格跨过快照位置后，首步已读完只读初态，归还 restore_from_ 物理引用。
@@ -71,22 +70,7 @@ public:
         SlotPages freed = std::move(restore_from_);
         restore_from_.clear();
         restore_end_ = 0;
-        restore_dirty_ = false;
         return freed;
-    }
-
-    // 仅在工作槽或初态源新绑定时输出增量，后续原地更新步返回空增量。
-    GroupDelta take_delta() {
-        GroupDelta out;
-        if (slot_dirty_ && !slot_.empty()) {
-            out.added.push_back({0, slot_});
-            slot_dirty_ = false;
-        }
-        if (restore_dirty_ && !restore_from_.empty()) {
-            out.restore_from = restore_from_;
-            restore_dirty_ = false;
-        }
-        return out;
     }
 
     // 交出可写工作槽及尚未释放的只读初态源并清空自身。
@@ -96,8 +80,6 @@ public:
         slot_.clear();
         restore_from_.clear();
         restore_end_ = 0;
-        slot_dirty_ = false;
-        restore_dirty_ = false;
         return out;
     }
 
@@ -113,8 +95,6 @@ private:
     SlotPages restore_from_;
     std::size_t restore_end_ = 0;
     std::size_t confirmed_end_ = 0;
-    bool slot_dirty_ = false;
-    bool restore_dirty_ = false;
 };
 
 }  // namespace laoyao::infer::detail

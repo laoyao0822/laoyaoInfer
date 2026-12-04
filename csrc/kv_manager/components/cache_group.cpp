@@ -23,10 +23,6 @@ SlotPages GroupKV::trim(std::size_t confirmed_tokens, std::size_t page_size) {
     return std::visit([&](auto& state) { return state.trim(confirmed_tokens, page_size); }, state_);
 }
 
-GroupDelta GroupKV::take_delta() {
-    return std::visit([](auto& state) { return state.take_delta(); }, state_);
-}
-
 SlotPages GroupKV::take_all_pages() {
     return std::visit([](auto& state) { return state.take_all_pages(); }, state_);
 }

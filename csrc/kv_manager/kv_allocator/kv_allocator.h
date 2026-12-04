@@ -26,6 +26,7 @@ public:
     KVAllocator(const KVAllocator&) = delete;
     KVAllocator& operator=(const KVAllocator&) = delete;
 
+    [[nodiscard]] std::size_t pool_count() const { return pools_.size(); }
     [[nodiscard]] PoolCapacity capacity(PoolId pool) const;
     // 按 PoolId 返回各池的容量快照，可直接预留的数量为 free - reserved。
     [[nodiscard]] std::vector<PoolCapacity> capacities() const;
