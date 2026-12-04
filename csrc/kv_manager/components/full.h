@@ -1,6 +1,13 @@
 #pragma once
 
+#include "kv_manager/components/slot_types.h"
+
+#include <algorithm>
 #include <cstddef>
+#include <span>
+#include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace laoyao::infer::detail {
 
@@ -14,6 +21,82 @@ struct FullGroup {
     std::size_t required_pages(std::size_t prefix_pages, std::size_t) const { return prefix_pages; }
     // Full 页仅在未被 pin 且没有在缓存子页时具备淘汰资格。
     bool can_evict(std::size_t pins, std::size_t children) const { return pins == 0 && children == 0; }
+};
+
+// Full Attention 组在单条请求上的逻辑块表与增量状态。
+class FullRequestKV {
+public:
+    // 绑定命中的不可变前缀页，已存在该槽时幂等忽略。
+    PrefixApplyResult apply_prefix(std::size_t end, std::span<const PhysicalPage> pages, std::size_t page_size) {
+        if (end == 0 || end % page_size != 0 || pages.empty()) return {};
+        const auto idx = end / page_size - 1;
+        if (idx < pages_.size() && !pages_[idx].empty()) return {};
+        if (idx >= pages_.size()) pages_.resize(idx + 1);
+        pages_[idx].assign(pages.begin(), pages.end());
+        deltas_.push_back({idx, pages_[idx]});
+        return {.retained = true};
+    }
+
+    // 统计覆盖 [0, target_tokens) 仍缺失的逻辑页数。
+    std::size_t missing_slots(std::size_t, std::size_t target_tokens, std::size_t page_size) const {
+        const auto target_pages = pages_for_tokens(target_tokens, page_size);
+        std::size_t missing = 0;
+        for (std::size_t i = 0; i < target_pages; ++i) {
+            if (i >= pages_.size() || pages_[i].empty()) ++missing;
+        }
+        return missing;
+    }
+
+    // 将新分配的物理页按逻辑页号顺序填入空槽并记录增量。
+    void fill_missing(std::size_t confirmed_tokens, std::size_t target_tokens, std::size_t page_size,
+                      std::span<SlotPages> allocated) {
+        if (allocated.size() != missing_slots(confirmed_tokens, target_tokens, page_size)) {
+            throw std::invalid_argument("allocated slot count does not match Full missing slots");
+        }
+        if (std::ranges::any_of(allocated, [](const auto& slot) { return slot.empty(); })) {
+            throw std::invalid_argument("allocated slot pages cannot be empty");
+        }
+        if (allocated.empty()) return;
+        const auto target_pages = pages_for_tokens(target_tokens, page_size);
+        if (pages_.size() < target_pages) pages_.resize(target_pages);
+        std::size_t next = 0;
+        for (std::size_t i = 0; i < target_pages; ++i) {
+            if (!pages_[i].empty()) continue;
+            pages_[i] = std::move(allocated[next++]);
+            deltas_.push_back({i, pages_[i]});
+        }
+    }
+
+    // Full Attention 保留全部历史页，请求结束前不裁剪。
+    SlotPages trim(std::size_t, std::size_t) { return {}; }
+
+    // 取出并清空自上次同步以来的新增块表项。
+    GroupDelta take_delta() {
+        GroupDelta out{.added = std::move(deltas_)};
+        deltas_.clear();
+        return out;
+    }
+
+    // 交出并清空本组持有的全部物理页。
+    SlotPages take_all_pages() {
+        SlotPages out;
+        for (const auto& slot : pages_) out.insert(out.end(), slot.begin(), slot.end());
+        pages_.clear();
+        deltas_.clear();
+        return out;
+    }
+
+    std::size_t slot_base() const { return 0; }
+    std::size_t slot_count() const { return pages_.size(); }
+    std::span<const PhysicalPage> slot(std::size_t logical_idx) const {
+        return logical_idx < pages_.size() ? std::span<const PhysicalPage>(pages_[logical_idx])
+                                           : std::span<const PhysicalPage>{};
+    }
+    std::span<const PhysicalPage> restore_from() const { return {}; }
+
+private:
+    std::vector<SlotPages> pages_;
+    std::vector<SlotBinding> deltas_;
 };
 
 }  // namespace laoyao::infer::detail

@@ -1,6 +1,51 @@
 #include "kv_manager/components/cache_group.h"
 
+#include <type_traits>
+
 namespace laoyao::infer {
+
+PrefixApplyResult GroupKV::apply_prefix(std::size_t end, std::span<const PhysicalPage> pages, std::size_t page_size) {
+    return std::visit([&](auto& state) { return state.apply_prefix(end, pages, page_size); }, state_);
+}
+
+std::size_t GroupKV::missing_slots(std::size_t confirmed_tokens, std::size_t target_tokens,
+                                   std::size_t page_size) const {
+    return std::visit([&](const auto& state) { return state.missing_slots(confirmed_tokens, target_tokens, page_size); },
+                      state_);
+}
+
+void GroupKV::fill_missing(std::size_t confirmed_tokens, std::size_t target_tokens, std::size_t page_size,
+                           std::span<SlotPages> allocated) {
+    std::visit([&](auto& state) { state.fill_missing(confirmed_tokens, target_tokens, page_size, allocated); }, state_);
+}
+
+SlotPages GroupKV::trim(std::size_t confirmed_tokens, std::size_t page_size) {
+    return std::visit([&](auto& state) { return state.trim(confirmed_tokens, page_size); }, state_);
+}
+
+GroupDelta GroupKV::take_delta() {
+    return std::visit([](auto& state) { return state.take_delta(); }, state_);
+}
+
+SlotPages GroupKV::take_all_pages() {
+    return std::visit([](auto& state) { return state.take_all_pages(); }, state_);
+}
+
+std::size_t GroupKV::slot_base() const {
+    return std::visit([](const auto& state) { return state.slot_base(); }, state_);
+}
+
+std::size_t GroupKV::slot_count() const {
+    return std::visit([](const auto& state) { return state.slot_count(); }, state_);
+}
+
+std::span<const PhysicalPage> GroupKV::slot(std::size_t logical_idx) const {
+    return std::visit([logical_idx](const auto& state) { return state.slot(logical_idx); }, state_);
+}
+
+std::span<const PhysicalPage> GroupKV::restore_from() const {
+    return std::visit([](const auto& state) { return state.restore_from(); }, state_);
+}
 
 // 创建要求整个历史前缀连续就绪的缓存组。
 CacheGroup CacheGroup::full() { return CacheGroup{detail::FullGroup{}}; }
@@ -30,6 +75,23 @@ std::size_t CacheGroup::required_pages(std::size_t prefix_pages, std::size_t pag
 // 由本组的规则判断槽位当前是否具备淘汰资格。
 bool CacheGroup::can_evict(std::size_t pins, std::size_t children) const {
     return std::visit([pins, children](const auto& rule) { return rule.can_evict(pins, children); }, rule_);
+}
+
+// 按组类型创建单条请求的槽位账本。
+GroupKV CacheGroup::make_request_kv() const {
+    return std::visit(
+        [](const auto& rule) -> GroupKV {
+            using T = std::decay_t<decltype(rule)>;
+            if constexpr (std::is_same_v<T, detail::FullGroup>) {
+                return GroupKV{detail::FullRequestKV{}};
+            } else if constexpr (std::is_same_v<T, detail::SwaGroup>) {
+                return GroupKV{detail::SwaRequestKV{rule.window_tokens()}};
+            } else {
+                static_assert(std::is_same_v<T, detail::LinearStateGroup>);
+                return GroupKV{detail::LinearStateRequestKV{}};
+            }
+        },
+        rule_);
 }
 
 }  // namespace laoyao::infer
