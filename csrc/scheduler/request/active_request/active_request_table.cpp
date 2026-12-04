@@ -15,6 +15,11 @@ ActiveRequest* ActiveRequestTable::find(const std::string& request_id) {
     return entry == requests_.end() ? nullptr : &entry->second;
 }
 
+const ActiveRequest* ActiveRequestTable::find(const std::string& request_id) const {
+    const auto entry = requests_.find(request_id);
+    return entry == requests_.end() ? nullptr : &entry->second;
+}
+
 bool ActiveRequestTable::erase_finished(const std::string& request_id) {
     auto entry = requests_.find(request_id);
     if (entry == requests_.end() || entry->second.state() != RequestState::Finished) {

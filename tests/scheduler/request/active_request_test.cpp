@@ -87,9 +87,19 @@ void terminal_messages_without_tokens() {
 
 void cancellation_drains_before_table_erasure() {
     ActiveRequestTable table;
+    CHECK(table.empty() && table.size() == 0);
     auto* first = table.insert({"A", {1, 2}, 4, {}});
     auto* other = table.insert({"B", {2}, 4, {}});
-    CHECK(first && other && table.find("A") == first && table.find("B") == other);
+    CHECK(first && other && table.size() == 2 && !table.empty());
+    const ActiveRequestTable& const_table = table;
+    CHECK(const_table.find("A") == first && const_table.find("missing") == nullptr);
+    std::size_t visited = 0;
+    for (const auto& [id, req] : const_table) {
+        CHECK(id == req.input().request_id);
+        ++visited;
+    }
+    CHECK(visited == 2);
+    CHECK(table.find("A") == first && table.find("B") == other);
     CHECK(first->admit(2).accepted && first->begin_decode(std::array<TokenId, 1>{10}));
 
     GatewayRequest duplicate{"A", {9}, 1, {}};

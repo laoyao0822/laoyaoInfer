@@ -2,3 +2,7 @@ listen: '127.0.0.1:0'
 role: decode
 scheduler:
   schedule_policy: fcfs-maxbatch
+  max_batch_size: 64
+  max_batch_tokens: 4096
+  chunked_prefill_size: 2048
+  max_in_flight_steps: 1

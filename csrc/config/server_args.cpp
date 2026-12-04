@@ -36,6 +36,7 @@ ServerArgs ServerArgs::parse(int argc, const char* const argv[]) {
     if (args.listen_address.empty()) {
         throw std::invalid_argument("listen must not be empty");
     }
+    validate_scheduler_args(args.scheduler);
     return args;
 }
 

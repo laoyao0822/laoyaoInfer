@@ -30,17 +30,32 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(defaults.listen_address == "127.0.0.1:50051");
     CHECK(defaults.role == InstanceRole::Prefill);
     CHECK(defaults.scheduler.schedule_policy == SchedulePolicyKind::Fcfs);
+    CHECK(defaults.scheduler.max_batch_size == 128);
+    CHECK(defaults.scheduler.max_batch_tokens == 16384);
+    CHECK(defaults.scheduler.chunked_prefill_size == 16384);
+    CHECK(defaults.scheduler.max_in_flight_steps == 2);
     const auto configured = parse({"infer", "--config", config_path});
     CHECK(configured.listen_address == "127.0.0.1:0");
     CHECK(configured.role == InstanceRole::Decode);
     CHECK(configured.scheduler.schedule_policy == SchedulePolicyKind::FcfsMaxBatch);
+    CHECK(configured.scheduler.max_batch_size == 64);
+    CHECK(configured.scheduler.max_batch_tokens == 4096);
+    CHECK(configured.scheduler.chunked_prefill_size == 2048);
+    CHECK(configured.scheduler.max_in_flight_steps == 1);
     CHECK(parse({"infer", "--config", grouped_path}).listen_address == "127.0.0.1:7001");
     const auto overridden = parse({"infer", "--listen", "[::1]:9001", "--role", "prefill",
-                                   "--schedule_policy=fcfs", "--config", config_path});
+                                   "--schedule_policy=fcfs", "--max_batch_size=32", "--max_in_flight_steps=3",
+                                   "--config", config_path});
     CHECK(overridden.listen_address == "[::1]:9001");
     CHECK(overridden.role == InstanceRole::Prefill);
     CHECK(overridden.scheduler.schedule_policy == SchedulePolicyKind::Fcfs);
+    CHECK(overridden.scheduler.max_batch_size == 32);
+    CHECK(overridden.scheduler.max_in_flight_steps == 3);
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "other"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--max_batch_size", "0"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--max_batch_tokens", "0"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--chunked_prefill_size", "0"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--max_in_flight_steps", "0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role", "other"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--listen="}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--unknown", "value"}); }));

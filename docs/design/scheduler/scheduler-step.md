@@ -31,7 +31,7 @@ Scheduler 将本轮可执行的请求、各自可计算的 token 区间，以及
 
 ## 提交与结果确认
 
-Engine 接收 `StepPlan` 后，计划固定，Scheduler 登记各请求已提交的计算范围。之后就绪的请求可以竞争下一份尚未提交的计划。
+Engine 接收 `StepPlan` 后，计划固定，Scheduler 登记各请求已提交的计算范围。之后就绪的请求可以竞争下一份尚未提交的计划。[逻辑计划与在途追踪](step-plan.md)
 
 `StepResult` 返回后，Scheduler 按每条请求的提交顺序确认实际输入的 KV 终点，并调用 `KVManager::confirm()` 自动发布新写满整页、裁剪过期槽位。有新增 token 或结束原因时，将 `RequestOutput` 交给 `RequestIO`。达到停止条件的请求进入收尾，等相关的在途计算和传输完成后经 `KVManager::exchange(..., released)` 释放资源。P 交接成功后结束本地请求，D 继续生成。[请求进度与 KV 范围](request/request.md#进度归属)
 
