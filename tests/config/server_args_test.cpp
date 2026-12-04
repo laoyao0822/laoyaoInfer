@@ -37,7 +37,7 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     const auto configured = parse({"infer", "--config", config_path});
     CHECK(configured.listen_address == "127.0.0.1:0");
     CHECK(configured.role == InstanceRole::Decode);
-    CHECK(configured.scheduler.schedule_policy == SchedulePolicyKind::FcfsMaxBatch);
+    CHECK(configured.scheduler.schedule_policy == SchedulePolicyKind::Fcfs);
     CHECK(configured.scheduler.max_batch_size == 64);
     CHECK(configured.scheduler.max_batch_tokens == 4096);
     CHECK(configured.scheduler.chunked_prefill_size == 2048);
@@ -52,6 +52,7 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(overridden.scheduler.max_batch_size == 32);
     CHECK(overridden.scheduler.max_in_flight_steps == 3);
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "other"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "fcfs-maxbatch"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--max_batch_size", "0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--max_batch_tokens", "0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--chunked_prefill_size", "0"}); }));

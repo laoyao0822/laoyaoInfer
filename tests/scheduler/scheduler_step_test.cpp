@@ -1,0 +1,273 @@
+#include "check.h"
+#include "kv_manager/kv_manager.h"
+#include "scheduler/request/request_io/request_io.h"
+#include "scheduler/scheduler.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <vector>
+
+using namespace laoyao::infer;
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using Stage = GatewayRequest::Stage;
+
+GatewayRequest make_request(std::string id, std::vector<TokenId> prompt, std::size_t max_new,
+                            std::vector<TokenId> eos = {}, Stage stage = Stage::Prefill, int offset_sec = 0) {
+    return {std::move(id), std::move(prompt), max_new, std::move(eos), stage,
+            Clock::time_point{} + std::chrono::seconds(offset_sec)};
+}
+
+// 用一条种子请求在 KVManager 中预热前缀缓存并释放请求引用。
+void seed_prefix(KVManager& kv, std::string id, std::span<const TokenId> prompt) {
+    const std::array reqs{KVManager::Request{id, prompt}};
+    (void)kv.exchange(reqs);
+    CHECK(kv.prepare(id, prompt.size()));
+    kv.confirm(id, prompt);
+    (void)kv.exchange({}, {}, std::array{id});
+}
+
+void chunked_prefill_publish_and_handoff_lifecycle() {
+    KVManager kv({.page_size = 4, .cache_namespace = "prefill", .groups = {CacheGroup::full()}, .pool_sizes = {4}});
+    RequestIO io;
+    SchedulerArgs args{.max_batch_size = 4, .max_batch_tokens = 8, .chunked_prefill_size = 4, .max_in_flight_steps = 1};
+    Scheduler scheduler(io, args, InstanceRole::Prefill, &kv);
+
+    CHECK(io.try_submit(make_request("A", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 4)));
+
+    // Chunk 1: [0, 4)，中间块不采样，领 1 页。
+    const auto p1 = scheduler.step();
+    CHECK(p1 && p1->kind == StepKind::Prefill && p1->items.size() == 1);
+    CHECK(p1->items[0] == (ScheduledItem{"A", 0, 4, false}));
+    CHECK(kv.capacities()[0].free == 3);
+    scheduler.apply_result({p1->step_id, {{"A", 4, {}, false}}});
+    CHECK(io.take_outputs().empty());
+    CHECK(kv.search(std::array{KVManager::Request{"q", std::array<TokenId, 4>{1, 2, 3, 4}}})[0].ready_tokens == 4);
+
+    // Chunk 2: [4, 8)，中间块不采样，再领 1 页。
+    const auto p2 = scheduler.step();
+    CHECK(p2 && p2->items.size() == 1 && p2->items[0] == (ScheduledItem{"A", 4, 8, false}));
+    CHECK(kv.capacities()[0].free == 2);
+    scheduler.apply_result({p2->step_id, {{"A", 8, {}, false}}});
+    CHECK(io.take_outputs().empty());
+
+    // Chunk 3: [8, 10)，末块采样首 token，再领 1 张半页尾页。
+    const auto p3 = scheduler.step();
+    CHECK(p3 && p3->items.size() == 1 && p3->items[0] == (ScheduledItem{"A", 8, 10, true}));
+    CHECK(kv.capacities()[0].free == 1);
+    scheduler.apply_result({p3->step_id, {{"A", 10, {20}, false}}});
+    const auto first = io.take_outputs();
+    CHECK(first.size() == 1 && first[0].request_id == "A" && first[0].new_token_ids == std::vector<TokenId>{20} &&
+          !first[0].finish_reason && !first[0].handoff_complete);
+
+    // 下一轮完成 P 侧交接并释放请求：未发布尾页立刻回到 free（共 2 页空闲，2 页在前缀缓存）。
+    CHECK(!scheduler.step().has_value());
+    const auto handoff = io.take_outputs();
+    CHECK(handoff.size() == 1 && handoff[0].request_id == "A" && handoff[0].handoff_complete &&
+          !handoff[0].finish_reason);
+    CHECK(kv.find_request("A") == nullptr && kv.capacities()[0].free == 2);
+}
+
+// 验证 max_batch_tokens 只计 uncached token，且后续请求动态截短吃满预算并跨非页对齐续块发布。
+void dynamic_chunking_fills_uncached_token_budget() {
+    KVManager kv({.page_size = 4, .cache_namespace = "dyn", .groups = {CacheGroup::full()}, .pool_sizes = {6}});
+    seed_prefix(kv, "seed", std::array<TokenId, 4>{1, 2, 3, 4});
+    CHECK(kv.capacities()[0].free == 5);
+
+    RequestIO io;
+    SchedulerArgs args{.max_batch_size = 4, .max_batch_tokens = 6, .chunked_prefill_size = 6, .max_in_flight_steps = 1};
+    Scheduler scheduler(io, args, InstanceRole::Prefill, &kv);
+
+    // A 命中前 4 个 token，只剩 3 个 uncached token [4, 7)；B 有 6 个 uncached token [0, 6)。
+    CHECK(io.try_submit(make_request("A", {1, 2, 3, 4, 5, 6, 7}, 4, {}, Stage::Prefill, 0)));
+    CHECK(io.try_submit(make_request("B", {10, 11, 12, 13, 14, 15}, 4, {}, Stage::Prefill, 1)));
+
+    // Step 1 预算 6：A 占 [4, 7) 末块采样，B 动态截短为 [0, 3) 中间块不采样，各领 1 页。
+    const auto p1 = scheduler.step();
+    CHECK(p1 && p1->items.size() == 2);
+    CHECK(p1->items[0] == (ScheduledItem{"A", 4, 7, true}));
+    CHECK(p1->items[1] == (ScheduledItem{"B", 0, 3, false}));
+    CHECK(kv.capacities()[0].free == 3);
+    scheduler.apply_result({p1->step_id, {{"A", 7, {99}, false}, {"B", 3, {}, false}}});
+    const auto out1 = io.take_outputs();
+    CHECK(out1.size() == 1 && out1[0].request_id == "A" && out1[0].new_token_ids == std::vector<TokenId>{99});
+    CHECK(kv.search(std::array{KVManager::Request{"q", std::array<TokenId, 4>{10, 11, 12, 13}}})[0].ready_tokens == 0);
+
+    // Step 2：A 交接释放（回收 1 张未满尾页），B 从非页对齐位置续排 [3, 6)（复用页 0，新领页 1），末块采样。
+    const auto p2 = scheduler.step();
+    CHECK(kv.find_request("A") == nullptr && kv.capacities()[0].free == 3);
+    CHECK(p2 && p2->items.size() == 1 && p2->items[0] == (ScheduledItem{"B", 3, 6, true}));
+    scheduler.apply_result({p2->step_id, {{"B", 6, {88}, false}}});
+    const auto out2 = io.take_outputs();
+    CHECK(out2.size() == 2 && out2[0].request_id == "A" && out2[0].handoff_complete);
+    CHECK(out2[1].request_id == "B" && out2[1].new_token_ids == std::vector<TokenId>{88});
+    // B 跨过位置 4 后，页 0 [0, 4) 自动发布进前缀缓存。
+    CHECK(kv.search(std::array{KVManager::Request{"q", std::array<TokenId, 4>{10, 11, 12, 13}}})[0].ready_tokens == 4);
+}
+
+void prefill_full_prefix_hit_keeps_last_token_for_sampling() {
+    KVManager kv({.page_size = 4, .cache_namespace = "hit", .groups = {CacheGroup::full()}, .pool_sizes = {3}});
+    const std::vector<TokenId> prompt{1, 2, 3, 4, 5, 6, 7, 8};
+    seed_prefix(kv, "seed", prompt);
+    CHECK(kv.capacities()[0].free == 1);
+
+    RequestIO io;
+    Scheduler scheduler(io, {}, InstanceRole::Prefill, &kv);
+    CHECK(io.try_submit(make_request("B", prompt, 4)));
+
+    // 100% 命中前 8 个 token：保留末 token [7, 8) 采样首 token，零新页分配。
+    const auto plan = scheduler.step();
+    CHECK(plan && plan->items.size() == 1 && plan->items[0] == (ScheduledItem{"B", 7, 8, true}));
+    CHECK(kv.capacities()[0].free == 1);
+
+    scheduler.apply_result({plan->step_id, {{"B", 8, {30}, false}}});
+    const auto out = io.take_outputs();
+    CHECK(out.size() == 1 && out[0].new_token_ids == std::vector<TokenId>{30});
+
+    CHECK(!scheduler.step().has_value());
+    const auto done = io.take_outputs();
+    CHECK(done.size() == 1 && done[0].handoff_complete && kv.find_request("B") == nullptr);
+    CHECK(kv.capacities()[0].free == 1);
+}
+
+// 复现双步重叠 Decode：第 N 步 A 命中 EOS，第 N+1 步 A 多余输出被过滤、B 正常产出，在途归零后 A 释放显存。
+void pipelined_decode_overlap_and_eos_draining() {
+    KVManager kv({.page_size = 4, .cache_namespace = "decode", .groups = {CacheGroup::full()}, .pool_sizes = {6}});
+    const std::vector<TokenId> prompt_a{1, 2, 3, 4};
+    const std::vector<TokenId> prompt_b{5, 6, 7, 8};
+    seed_prefix(kv, "seed_a", prompt_a);
+    seed_prefix(kv, "seed_b", prompt_b);
+    CHECK(kv.capacities()[0].free == 4);
+
+    RequestIO io;
+    SchedulerArgs args{.max_batch_size = 4, .max_batch_tokens = 8, .chunked_prefill_size = 4, .max_in_flight_steps = 2};
+    Scheduler scheduler(io, args, InstanceRole::Decode, &kv);
+
+    CHECK(io.try_submit(make_request("A", prompt_a, 4, {99}, Stage::Decode, 0)));
+    const auto step1 = scheduler.step();
+    CHECK(step1 && step1->kind == StepKind::Decode && step1->items.size() == 1);
+    CHECK(step1->items[0] == (ScheduledItem{"A", 4, 5, true}));
+    CHECK(kv.capacities()[0].free == 3);  // A 新领第 2 页作为尾页。
+
+    // Step 1 仍在途时收到 B，双步流水线将 A [5, 6) 与 B [4, 5) 编入 Step 2。
+    CHECK(io.try_submit(make_request("B", prompt_b, 4, {99}, Stage::Decode, 1)));
+    const auto step2 = scheduler.step();
+    CHECK(step2 && step2->items.size() == 2);
+    CHECK(step2->items[0] == (ScheduledItem{"A", 5, 6, true}));
+    CHECK(step2->items[1] == (ScheduledItem{"B", 4, 5, true}));
+    CHECK(kv.capacities()[0].free == 2);  // A 留在页 1 不新分配，B 领页 1。
+
+    // 已达 max_in_flight_steps = 2，不继续超发。
+    CHECK(!scheduler.step().has_value());
+
+    // Step 1 回包：A 命中 EOS 99 并标记 draining；但 Step 2 仍在途，A 尚未释放。
+    scheduler.apply_result({step1->step_id, {{"A", 5, {99}, false}}});
+    const auto out1 = io.take_outputs();
+    CHECK(out1.size() == 1 && out1[0].request_id == "A" && out1[0].new_token_ids == std::vector<TokenId>{99} &&
+          out1[0].finish_reason == FinishReason::Eos);
+    CHECK(kv.find_request("A") != nullptr && kv.capacities()[0].free == 2);
+
+    // Step 2 回包：A 的额外输出 100 被丢弃，只交付 B 的输出 42。
+    scheduler.apply_result({step2->step_id, {{"A", 6, {100}, false}, {"B", 5, {42}, false}}});
+    const auto out2 = io.take_outputs();
+    CHECK(out2.size() == 1 && out2[0].request_id == "B" && out2[0].new_token_ids == std::vector<TokenId>{42} &&
+          !out2[0].finish_reason);
+
+    // 下一轮：A 在途已归零，释放 A 的尾页（free 回到 3）并继续调度 B [5, 6)。
+    const auto step3 = scheduler.step();
+    CHECK(kv.find_request("A") == nullptr && kv.capacities()[0].free == 3);
+    CHECK(step3 && step3->items.size() == 1 && step3->items[0] == (ScheduledItem{"B", 5, 6, true}));
+}
+
+void mid_flight_cancellation_waits_for_drain_before_releasing_kv() {
+    KVManager kv({.page_size = 4, .cache_namespace = "cancel", .groups = {CacheGroup::full()}, .pool_sizes = {4}});
+    RequestIO io;
+    SchedulerArgs args{.max_batch_size = 4, .max_batch_tokens = 8, .chunked_prefill_size = 4, .max_in_flight_steps = 2};
+    Scheduler scheduler(io, args, InstanceRole::Prefill, &kv);
+
+    CHECK(io.try_submit(make_request("A", {1, 2, 3, 4, 5, 6, 7, 8}, 4)));
+    const auto p1 = scheduler.step();
+    CHECK(p1 && p1->items[0] == (ScheduledItem{"A", 0, 4, false}));
+    CHECK(kv.capacities()[0].free == 3);
+
+    // 在途期间取消：不再排入 chunk 2，且在途步未归零前绝不释放 A 的物理页。
+    CHECK(io.try_cancel({"A"}));
+    CHECK(!scheduler.step().has_value());
+    CHECK(kv.find_request("A") != nullptr && kv.capacities()[0].free == 3);
+    CHECK(io.take_outputs().empty());
+
+    // Step 1 回包后在途归零：下一轮发 Cancelled 输出并释放请求。
+    scheduler.apply_result({p1->step_id, {{"A", 4, {}, false}}});
+    CHECK(!scheduler.step().has_value());
+    const auto out = io.take_outputs();
+    CHECK(out.size() == 1 && out[0].request_id == "A" && out[0].finish_reason == FinishReason::Cancelled);
+    CHECK(kv.find_request("A") == nullptr);
+}
+
+void oom_stops_batching_in_fcfs_order() {
+    // 总容量 2 页：A 占 1 页，B 需 2 页放不下，直接结束本轮选批，不越队选 C。
+    KVManager kv({.page_size = 4, .cache_namespace = "oom", .groups = {CacheGroup::full()}, .pool_sizes = {2}});
+    RequestIO io;
+    SchedulerArgs args{.max_batch_size = 4, .max_batch_tokens = 16, .chunked_prefill_size = 16, .max_in_flight_steps = 1};
+    Scheduler scheduler(io, args, InstanceRole::Prefill, &kv);
+    CHECK(io.try_submit(make_request("A", {1, 2, 3, 4}, 2, {}, Stage::Prefill, 0)));
+    CHECK(io.try_submit(make_request("B", {11, 12, 13, 14, 15, 16, 17, 18}, 2, {}, Stage::Prefill, 1)));
+    CHECK(io.try_submit(make_request("C", {21, 22, 23, 24}, 2, {}, Stage::Prefill, 2)));
+    const auto plan = scheduler.step();
+    CHECK(plan && plan->items.size() == 1 && plan->items[0].request_id == "A");
+    CHECK(kv.capacities()[0].free == 1);
+
+    // 队首显存不足时返回空批且不泄漏显存页。
+    KVManager tight({.page_size = 4, .cache_namespace = "tight", .groups = {CacheGroup::full()}, .pool_sizes = {1}});
+    RequestIO tight_io;
+    Scheduler tight_scheduler(tight_io, {}, InstanceRole::Prefill, &tight);
+    CHECK(tight_io.try_submit(make_request("Big", {1, 2, 3, 4, 5, 6, 7, 8}, 2, {}, Stage::Prefill, 0)));
+    CHECK(tight_io.try_submit(make_request("Small", {9, 10, 11, 12}, 2, {}, Stage::Prefill, 1)));
+    CHECK(!tight_scheduler.step().has_value());
+    CHECK(tight.capacities()[0].free == 1);
+}
+
+void partial_confirmation_drains_resumes_and_failure_cleans_up() {
+    KVManager kv({.page_size = 4, .cache_namespace = "partial", .groups = {CacheGroup::full()}, .pool_sizes = {4}});
+    RequestIO io;
+    SchedulerArgs args{.max_batch_size = 4, .max_batch_tokens = 8, .chunked_prefill_size = 4, .max_in_flight_steps = 2};
+    Scheduler scheduler(io, args, InstanceRole::Prefill, &kv);
+
+    CHECK(io.try_submit(make_request("A", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 4)));
+    const auto p1 = scheduler.step();
+    const auto p2 = scheduler.step();
+    CHECK(p1 && p1->items[0] == (ScheduledItem{"A", 0, 4, false}));
+    CHECK(p2 && p2->items[0] == (ScheduledItem{"A", 4, 8, false}));
+
+    // Step 1 只部分确认到 2（< 4）：Step 2 自动进入 draining，归零前不新排程。
+    scheduler.apply_result({p1->step_id, {{"A", 2, {}, false}}});
+    CHECK(!scheduler.step().has_value());
+    scheduler.apply_result({p2->step_id, {{"A", 8, {}, false}}});
+
+    // Step 2 丢弃归零后，从实际已确认位置 2 续排 [2, 6)。
+    const auto p3 = scheduler.step();
+    CHECK(p3 && p3->items.size() == 1 && p3->items[0] == (ScheduledItem{"A", 2, 6, false}));
+
+    // Step 3 执行失败：发出 Error 终态输出，下一轮释放全部物理页归零。
+    scheduler.apply_result({p3->step_id, {{"A", 2, {}, true}}});
+    const auto err = io.take_outputs();
+    CHECK(err.size() == 1 && err[0].request_id == "A" && err[0].finish_reason == FinishReason::Error);
+    CHECK(!scheduler.step().has_value());
+    CHECK(kv.find_request("A") == nullptr && kv.capacities()[0].free == 4);
+}
+
+}  // namespace
+
+int main() {
+    chunked_prefill_publish_and_handoff_lifecycle();
+    dynamic_chunking_fills_uncached_token_budget();
+    prefill_full_prefix_hit_keeps_last_token_for_sampling();
+    pipelined_decode_overlap_and_eos_draining();
+    mid_flight_cancellation_waits_for_drain_before_releasing_kv();
+    oom_stops_batching_in_fcfs_order();
+    partial_confirmation_drains_resumes_and_failure_cleans_up();
+    return 0;
+}

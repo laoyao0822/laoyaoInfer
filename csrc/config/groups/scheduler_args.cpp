@@ -10,8 +10,6 @@ struct convert<laoyao::infer::SchedulePolicyKind> {
         if (!node.IsScalar()) return false;
         if (node.Scalar() == "fcfs") {
             value = Kind::Fcfs;
-        } else if (node.Scalar() == "fcfs-maxbatch") {
-            value = Kind::FcfsMaxBatch;
         } else {
             return false;
         }

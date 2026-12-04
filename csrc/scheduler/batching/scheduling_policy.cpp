@@ -33,8 +33,6 @@ std::vector<BatchItem> SchedulingPolicy::select_batch(std::span<const Candidate>
     switch (kind_) {
     case SchedulePolicyKind::Fcfs:
         return select_fcfs(candidates, budget);
-    case SchedulePolicyKind::FcfsMaxBatch:
-        return select_fcfs_maxbatch(candidates, budget);
     }
     throw std::logic_error("unhandled scheduling policy");
 }
@@ -47,25 +45,13 @@ std::vector<BatchItem> SchedulingPolicy::select_fcfs(std::span<const Candidate> 
     return batch;
 }
 
-std::vector<BatchItem> SchedulingPolicy::select_fcfs_maxbatch(std::span<const Candidate> candidates,
-                                                             BatchBudget budget) const {
-    auto batch = make_batch(candidates.size(), budget);
-    for (const auto& candidate : candidates) {
-        if (batch.size() == budget.request_slots || budget.tokens == 0) break;
-        // 队首必须能放下，之后再跳过放不下的候选。
-        if (!try_append(candidate, budget.tokens, batch) && batch.empty()) break;
-    }
-    return batch;
-}
-
 bool SchedulingPolicy::try_append(const Candidate& candidate, std::size_t& remaining_tokens,
                                   std::vector<BatchItem>& batch) const {
-    if (candidate.begin >= candidate.limit) return false;
-    const auto end = role_ == InstanceRole::Decode ? candidate.begin + 1 : candidate.limit;
-    const auto tokens = end - candidate.begin;
-    if (tokens > remaining_tokens) return false;
+    if (candidate.begin >= candidate.limit || remaining_tokens == 0) return false;
+    const auto max_step = role_ == InstanceRole::Decode ? std::size_t{1} : (candidate.limit - candidate.begin);
+    const auto tokens = std::min(max_step, remaining_tokens);
 
-    batch.push_back({candidate.request, candidate.begin, end});
+    batch.push_back({candidate.request, candidate.begin, candidate.begin + tokens});
     remaining_tokens -= tokens;
     return true;
 }

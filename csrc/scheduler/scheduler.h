@@ -1,28 +1,46 @@
 #pragma once
 
+#include "config/groups/scheduler_args.h"
+#include "config/instance_role.h"
 #include "scheduler/batching/scheduling_policy.h"
+#include "scheduler/in_flight_steps.h"
+#include "scheduler/plan/step_plan.h"
 #include "scheduler/request/active_request/active_request_table.h"
 
 #include <cstdint>
-#include <string>
+#include <optional>
+#include <span>
+#include <vector>
 
 namespace laoyao::infer {
 
+class KVManager;
 class RequestIO;
 
 class Scheduler {
 public:
-    explicit Scheduler(RequestIO& request_io, SchedulerArgs args = {}, InstanceRole role = InstanceRole::Prefill);
+    explicit Scheduler(RequestIO& request_io, SchedulerArgs args = {}, InstanceRole role = InstanceRole::Prefill,
+                       KVManager* kv_manager = nullptr);
     void run();
+    // 执行一轮调度：取件、收尾释放、前缀准入，并在未满在途上限时选批备齐 KV 产出逻辑 StepPlan。
+    [[nodiscard]] std::optional<StepPlan> step();
+    // 按提交顺序消费 Engine 回报的 StepResult，更新请求进度、KV 缓存并交付增量输出。
+    void apply_result(StepResult result);
     [[nodiscard]] std::vector<BatchItem> select_batch(std::span<const Candidate> candidates, BatchBudget budget) const;
 
 private:
-    void step();
-    void cancel_request(const std::string& request_id);
+    void take_inbound(std::uint64_t step_id);
+    void retire_and_admit();
+    std::optional<StepPlan> build_step_plan(std::uint64_t step_id);
+    void confirm_kv(const ActiveRequest& request, std::size_t confirmed_end);
 
     RequestIO& request_io_;
+    SchedulerArgs args_;
+    InstanceRole role_;
+    KVManager* kv_manager_;
     SchedulingPolicy policy_;
     ActiveRequestTable active_requests_;
+    InFlightSteps in_flight_;
     std::uint64_t next_step_id_ = 0;
 };
 

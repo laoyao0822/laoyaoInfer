@@ -22,7 +22,7 @@ add_library(laoyao_scheduler STATIC
     csrc/scheduler/batching/scheduling_policy.cpp
     csrc/scheduler/in_flight_steps.cpp
 )
-target_link_libraries(laoyao_scheduler PUBLIC laoyao_request)
+target_link_libraries(laoyao_scheduler PUBLIC laoyao_request laoyao_kv_manager)
 set_target_properties(laoyao_scheduler PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(laoyao-infer csrc/main.cpp)
@@ -37,6 +37,10 @@ if(BUILD_TESTING)
     add_executable(in_flight_steps_test tests/scheduler/in_flight_steps_test.cpp)
     target_link_libraries(in_flight_steps_test PRIVATE laoyao_scheduler)
     add_test(NAME scheduler.in_flight_steps COMMAND in_flight_steps_test)
+
+    add_executable(scheduler_step_test tests/scheduler/scheduler_step_test.cpp)
+    target_link_libraries(scheduler_step_test PRIVATE laoyao_scheduler)
+    add_test(NAME scheduler.step COMMAND scheduler_step_test)
 
     add_executable(request_test tests/scheduler/request/active_request_test.cpp)
     target_link_libraries(request_test PRIVATE laoyao_request)

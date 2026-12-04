@@ -1,6 +1,6 @@
 # PrefixPin 持有的 KV 页与快照
 
-`PrefixPin` 是已就绪的 KV 页或状态快照的使用租约。`KVManager::exchange` 将前缀命中长度与 `std::shared_ptr<const PrefixPin>` 一起返回，命中长度为零时该指针为空。管理器按请求保存一份引用，Scheduler 为读方持有另一份，直到最后一次设备读取结束。
+`PrefixPin` 是已就绪的 KV 页或状态快照的使用租约。`KVManager::exchange` 在 `RequestKV` 中保存该租约并写入请求块表（同时随 `Grant` 返回只读引用，命中长度为零时为空）；资源由 `KVManager` 托管至裁剪或请求在途归零后经 `released` 退出，Scheduler 无需单独维护 `PrefixPin`。
 
 ## 当前 C++ 接口
 
@@ -17,4 +17,4 @@
 
 `PrefixPin()` 默认构造一个空 pin。对象只可移动。移动构造 `PrefixPin(PrefixPin&&)` 将持有权交给新对象，移动赋值 `operator=(PrefixPin&&)` 会先归还目标对象原来的引用，再接手新的引用。
 
-Scheduler 归还它持有的共享引用。最后一份引用释放时，`~PrefixPin()` 自动解锁资源。直接持有独占 pin 的索引调用方也可通过 `PrefixManager::unpin(pin)` 提前归还。若 A、B 各自持有页 42，A 归还后 B 仍可继续读取。最后一份 pin 归还后，该页才具备淘汰资格。[PrefixPin 实现](../../../csrc/kv_manager/kv_lease/prefix_pin.cpp)
+请求退出或槽位裁剪时，`KVManager` 释放对应的 `PrefixPin` 引用；最后一份引用释放时，`~PrefixPin()` 自动解锁资源。直接持有独占 pin 的索引调用方也可通过 `PrefixManager::unpin(pin)` 提前归还。若 A、B 各自持有页 42，A 释放后 B 仍可继续读取，直到最后一份 pin 归还后该页才具备淘汰资格。[PrefixPin 实现](../../../csrc/kv_manager/kv_lease/prefix_pin.cpp)

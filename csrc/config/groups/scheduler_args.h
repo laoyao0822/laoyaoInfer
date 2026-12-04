@@ -7,7 +7,7 @@ namespace laoyao::infer {
 
 class Options;
 
-enum class SchedulePolicyKind { Fcfs, FcfsMaxBatch };
+enum class SchedulePolicyKind { Fcfs };
 
 struct SchedulerArgs {
     SchedulePolicyKind schedule_policy = SchedulePolicyKind::Fcfs;

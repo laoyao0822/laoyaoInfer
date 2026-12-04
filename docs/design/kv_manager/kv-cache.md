@@ -7,10 +7,9 @@
 ```mermaid
 flowchart TD
     S["Scheduler"] -->|按 step 批量交接| K["KVManager"]
-    S -->|持有就绪资源租约| H["PrefixPin"]
-    S -->|持有待发布范围租约| W["PendingKV"]
+    S -->|异步生产任务持有| W["PendingKV"]
     K -->|匹配与发布| P["PrefixManager"]
-    K -->|持有租约并保护资源| H
+    K -->|持有租约并保护资源| H["PrefixPin"]
     K -->|持有租约并按段分配生产权| W
     K -->|预留与分配| A["KVAllocator（每实例一个）"]
     A -->|按物理池持有| D["GPUAllocator（每池一个）"]
@@ -18,9 +17,9 @@ flowchart TD
     P -->|选择淘汰目标| E["EvictionPolicy"]
 ```
 
-对于 `PrefixPin` 和 `PendingKV`，`KVManager` 和 Scheduler 各持同一次租约的一份引用。`KVManager` 维护资源保护和各段的生产登记，Scheduler 用自己持有的租约安排请求和在途任务。
+已就绪资源的 `PrefixPin` 由 `KVManager` 在 `RequestKV` 中托管，随请求裁剪或退出自动归还；仅在登记异步或共享生产目标（`targets`）时，外部在途任务另持一份 `PendingKV` 租约作为完成回报凭证。
 
-`PrefixManager` 维护 `BlockHash → PrefixEntry` 索引。同一个页前缀下，Full Attention、SWA 的页和 KDA 快照分别登记在各自的缓存组。`PrefixManager` 计算所有必需组都能恢复的最长前缀，由 `KVManager` 将命中长度和 `PrefixPin` 返回给 Scheduler。设备读取期间，租约持续保护用到的资源。[前缀条目与匹配规则](prefix-manager.md)
+`PrefixManager` 维护 `BlockHash → PrefixEntry` 索引。同一个页前缀下，Full Attention、SWA 的页和 KDA 快照分别登记在各自的缓存组。`PrefixManager` 计算所有必需组都能恢复的最长前缀，由 `KVManager` 将命中页写入 `RequestKV` 并以 `PrefixPin` 和请求侧物理引用持续保护，直到裁剪或请求经 `exchange(..., released)` 退出。[前缀条目与匹配规则](prefix-manager.md)
 
 `KVManager` 在每条请求的 `RequestKV` 中按组件维护块表与状态槽，统一登记命中页、就绪异步段和新分配页，并对外提供请求级入口。内部通过 `KVAllocator` 跨池原子预留与领页、通过 `PrefixManager` 按组件规则发布与淘汰。[请求账本与组件状态](request-kv.md) · [容量预留与物理页分配](kv-allocator.md)
 
