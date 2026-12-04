@@ -84,4 +84,4 @@ flowchart TB
 
 `KVManager::exchange` 支持批量申请、按段交回计算或传输结果、归还请求引用。调用方和管理器共享前缀 pin 与待发布租约，`PrefixManager` 负责查询、发布和淘汰。[批量交接与租约](pending-kv.md)
 
-`KVManager` 持有实例的 `KVAllocator`，构造时接收各池容量，控制线程通过 `capacities()` 按池读取分配器的计数。`KVAllocator` 已实现多池预留、页号分配、共享与归还物理引用。Worker 上报物理池布局、按请求预留和更新 `RequestKV` 块表，以及 Scheduler 与 Engine、传输回报的对接，属于后续集成。[物理池与 rank](kv-allocator.md#物理池与-rank)
+`KVManager` 持有实例的 `KVAllocator`，构造时通过 `KVLayout` 接收前缀组布局、各池容量以及缓存组到物理池的映射 `group_pools`（由 `KVPoolMap` 校验并生成正反向表），控制线程通过 `capacities()` 读取各池容量，通过 `try_reserve()` / `evict()` / `cancel_reservation()` / `acquire_pages()` / `release_pages()` 管理预留、淘汰回收和物理页引用。配置了物理池时，首次发布进 `PrefixManager` 的槽位会自动增加一份索引物理引用；`evict(pool, target_pages)` 按该池关联的缓存组逐槽调用 `PrefixManager::evict()` 并归还索引物理引用，返回实际新腾出的空闲页数；`try_reserve()` 在余量不足时调用 `evict()` 补足缺口再重试预留。Worker 上报物理池布局、按请求维护 `RequestKV` 块表，以及 Scheduler 与 Engine、传输回报的对接，属于后续集成。[物理池与 rank](kv-allocator.md#物理池与-rank)

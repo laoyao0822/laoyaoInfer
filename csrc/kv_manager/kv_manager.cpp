@@ -7,11 +7,66 @@
 namespace laoyao::infer {
 
 // 空链只计算一次根哈希，每个新请求从同一命名空间和页大小开始。
-KVManager::KVManager(std::size_t page_size, std::string_view cache_namespace, std::vector<CacheGroup> groups,
-                     EvictionPolicyFactory policy_factory, std::span<const std::size_t> pool_sizes)
-    : empty_chain_(page_size, cache_namespace),
-      allocator_(pool_sizes),
-      prefixes_(page_size, std::move(groups), std::move(policy_factory)) {}
+KVManager::KVManager(KVLayout layout)
+    : empty_chain_(layout.page_size, layout.cache_namespace),
+      allocator_(layout.pool_sizes),
+      prefixes_(layout.page_size, std::move(layout.groups), std::move(layout.policy_factory)),
+      pool_map_(detail::KVPoolMap::build(prefixes_.group_count(), layout.pool_sizes.size(),
+                                         std::move(layout.group_pools))) {}
+
+void KVManager::acquire_index_pages(std::span<const PhysicalPage> pages) {
+    for (const auto& page : pages) allocator_.acquire(page.pool_id, {&page.page_id, 1});
+}
+
+void KVManager::release_index_pages(std::span<const PhysicalPage> pages) {
+    for (const auto& page : pages) allocator_.release(page.pool_id, {&page.page_id, 1});
+}
+
+bool KVManager::can_evict_shortfalls(std::span<const std::size_t> counts) const {
+    for (PoolId pool = 0; pool < counts.size(); ++pool) {
+        const auto cap = allocator_.capacity(pool);
+        if (counts[pool] <= cap.free - cap.reserved) continue;
+        if (counts[pool] > cap.total - cap.reserved) return false;
+        if (std::ranges::none_of(pool_map_.groups_of(pool),
+                                 [this](std::size_t g) { return prefixes_.evictable_count(g) > 0; })) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 为指定物理池淘汰关联缓存组并归还索引物理引用，力争新腾出至少 target_pages 个空闲页。
+std::size_t KVManager::evict(PoolId pool, std::size_t target_pages) {
+    const auto groups = pool_map_.groups_of(pool);
+    if (target_pages == 0) return 0;
+    const auto initial_free = allocator_.capacity(pool).free;
+    while (allocator_.capacity(pool).free - initial_free < target_pages) {
+        bool progress = false;
+        for (const auto group_id : groups) {
+            auto evicted = prefixes_.evict(group_id, 1);
+            if (evicted.empty()) continue;
+            progress = true;
+            for (const auto& resource : evicted) release_index_pages(resource.pages);
+            if (allocator_.capacity(pool).free - initial_free >= target_pages) break;
+        }
+        if (!progress) break;
+    }
+    return allocator_.capacity(pool).free - initial_free;
+}
+
+// 先走快路径预留；余量不足时预检各缺口池可达性，再按池调用 evict() 腾出缺口并重试预留。
+std::optional<ReservationId> KVManager::try_reserve(std::span<const std::size_t> counts) {
+    if (auto reservation = allocator_.try_reserve(counts)) return reservation;
+    if (!can_evict_shortfalls(counts)) return std::nullopt;
+    for (PoolId pool = 0; pool < counts.size(); ++pool) {
+        const auto cap = allocator_.capacity(pool);
+        const auto available = cap.free - cap.reserved;
+        if (counts[pool] > available && evict(pool, counts[pool] - available) < counts[pool] - available) {
+            return std::nullopt;
+        }
+    }
+    return allocator_.try_reserve(counts);
+}
 
 // 两种长度共用已发布页的读数。启用预测时，另计仍在生产中的槽位。
 std::vector<kv::SearchResult> KVManager::search(std::span<const Request> requests, bool include_potential) const {
@@ -135,6 +190,7 @@ bool KVManager::settle(const Completion& completion) {
     if (!segment.inputs_ready()) return false;
     auto published =
         prefixes_.publish_and_pin(segment.key, {segment.key.group_id, segment.end, completion.pages}, segment.parent);
+    if (published.accepted && has_pools()) acquire_index_pages(completion.pages);
     PendingKV::finish(segment, producers_.get(), std::move(published.pin));
     return published.accepted;
 }
@@ -153,7 +209,10 @@ bool KVManager::publish_ready(const std::string& request_id, std::span<const std
     const auto overlap = std::min(confirmed.size(), known.size());
     if (overlap && confirmed[overlap - 1] != known[overlap - 1]) return false;
     if (producers_->by_key.contains({confirmed.back(), resource.group_id})) return false;
-    return prefixes_.publish(confirmed_chain, std::move(resource));
+    const auto pages = has_pools() ? resource.pages : std::vector<PhysicalPage>{};
+    if (!prefixes_.publish(confirmed_chain, std::move(resource))) return false;
+    if (has_pools()) acquire_index_pages(pages);
+    return true;
 }
 
 }  // namespace laoyao::infer

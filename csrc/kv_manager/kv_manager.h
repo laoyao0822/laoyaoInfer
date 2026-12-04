@@ -1,15 +1,16 @@
 #pragma once
 
 #include "kv_manager/kv_allocator/kv_allocator.h"
+#include "kv_manager/kv_layout.h"
 #include "kv_manager/pending_kv.h"
 #include "kv_manager/prefix_manager/prefix_manager.h"
 #include "kv_manager/types/kv_exchange.h"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -23,12 +24,24 @@ public:
     using Completion = kv::Completion;
     using BatchResult = kv::BatchResult;
 
-    // 建立实例的前缀布局，按 pool_sizes 的顺序初始化物理池。
-    KVManager(std::size_t page_size, std::string_view cache_namespace, std::vector<CacheGroup> groups,
-              EvictionPolicyFactory policy_factory = make_lru_eviction_policy,
-              std::span<const std::size_t> pool_sizes = {});
+    // 按实例 KV 布局初始化前缀索引、物理显存池及组-池映射。
+    explicit KVManager(KVLayout layout);
     // 控制线程读取容量快照，数组下标即 PoolId。
     [[nodiscard]] std::vector<PoolCapacity> capacities() const { return allocator_.capacities(); }
+    // 跨池原子预留。某池余量不足时调用 evict() 回收关联缓存并归还物理引用，再重试预留。
+    [[nodiscard]] std::optional<ReservationId> try_reserve(std::span<const std::size_t> counts);
+    // 为指定物理池淘汰关联缓存组并归还索引物理引用，返回实际新腾出的空闲页数。
+    [[nodiscard]] std::size_t evict(PoolId pool, std::size_t target_pages);
+    // 撤销这笔预留尚未领取的部分。
+    void cancel_reservation(ReservationId reservation) { allocator_.cancel(reservation); }
+    // 在指定池分次领用预留，每个返回的页号自带 1 份引用。
+    [[nodiscard]] std::vector<PageId> acquire_pages(PoolId pool, ReservationId reservation, std::size_t count) {
+        return allocator_.acquire(pool, reservation, count);
+    }
+    // 为已持有的物理页增加 1 份引用，供共享读方或在途任务独立持有。
+    void acquire_pages(PoolId pool, std::span<const PageId> pages) { allocator_.acquire(pool, pages); }
+    // 归还物理页的 1 份引用，引用归零时回到空闲池。
+    void release_pages(PoolId pool, std::span<const PageId> pages) { allocator_.release(pool, pages); }
     // 按输入顺序返回近似前缀长度。可由控制线程或外部路由线程并发调用，不阻塞主流程。
     [[nodiscard]] std::vector<kv::SearchResult> search(std::span<const Request> requests,
                                                        bool include_potential = false) const;
@@ -55,9 +68,15 @@ private:
     // 只接收原生产租约交回的结果，成功时在一次索引操作中发布并取得 pin。
     bool settle(const Completion& completion);
 
+    bool has_pools() const { return !pool_map_.empty(); }
+    bool can_evict_shortfalls(std::span<const std::size_t> counts) const;
+    void acquire_index_pages(std::span<const PhysicalPage> pages);
+    void release_index_pages(std::span<const PhysicalPage> pages);
+
     const BlockHashChain empty_chain_;
     KVAllocator allocator_;
     PrefixManager prefixes_;
+    detail::KVPoolMap pool_map_;
     std::unordered_map<std::string, RequestKV> requests_;
     std::shared_ptr<PendingKV::Producers> producers_ = std::make_shared<PendingKV::Producers>();
     std::uint64_t next_production_id_ = 1;

@@ -133,6 +133,9 @@ void PrefixManager::read_page(const BlockHash& hash, std::span<std::uint8_t> rea
     }
 }
 
+// 返回本实例配置的缓存组数。
+std::size_t PrefixManager::group_count() const { return index_->groups.size(); }
+
 // 按固定的组布局检查发布边界。
 bool PrefixManager::can_publish(std::size_t end, std::size_t group_id) const {
     const auto& index = *index_;
@@ -194,6 +197,13 @@ PrefixPublishResult PrefixManager::publish_and_pin(const PrefixKey& key, PrefixR
     pin.slots_.push_back(slot);
     pin.acquire(index_);
     return {accepted, std::move(pin)};
+}
+
+// 返回指定缓存组策略当前可直接淘汰的槽位数。
+std::size_t PrefixManager::evictable_count(std::size_t group_id) const {
+    auto& index = *index_;
+    std::lock_guard lock(index.mutex);
+    return index.policies.at(group_id)->evictable_count();
 }
 
 // 每次移除一个完整的组槽，将其物理页列表一并交回调用方。

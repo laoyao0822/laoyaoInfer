@@ -38,7 +38,7 @@
 跨 rank 的请求将各参与池的新增需求放入同一次 `try_reserve(counts)`。若每段 KV 在每个参与池各需一页，可新增的段数取这些池可预留页数的最小值。若各池每页容纳的 token 数不同，则按本步的 token 范围和各池已有的页分别计算新增页数。
 
 1. **计算需求。** `KVManager` 先匹配并 pin 本批命中的本地页，只为新增的计算页、传输接收页或可写状态槽申请空间。登记 `PendingKV` 时即可确定生产者和依赖。多个请求等待同一缓存组的同一目标页时，由生产任务统一预留和分配一次。[待发布租约](pending-kv.md)
-2. **办理预留。** `KVManager` 调用 `try_reserve(counts)`。若某个池余量不足，它请 `PrefixManager` 按淘汰策略移除未被 pin 的缓存，通过 `release(pool, pages)` 归还索引持有的物理引用，再按实际回到空闲列表的页数判断能否预留。[前缀淘汰](prefix-manager.md#操作语义)
+2. **办理预留。** 控制线程调用 `KVManager::try_reserve(counts)`。快路径直接由 `KVAllocator::try_reserve(counts)` 办理；若某池余量不足，先预检各缺口池均未超出 `total - reserved` 且至少有一个关联缓存组存在可淘汰叶槽，再按池调用 `KVManager::evict(pool, shortfall)`（由其逐槽调用 `PrefixManager::evict(group_id, 1)` 并通过 `release(pool, pages)` 归还索引持有的物理引用），待各池实际回到空闲列表的页数满足需求后再重试预留。[前缀淘汰](prefix-manager.md#操作语义)
 3. **领取页号。** 计算或传输准备提交时，`KVManager` 凭预留编号调用 `acquire(pool, reservation, count)`，将返回的页号记入请求块表或交给生产任务。放弃尚未领取的额度时调用 `cancel(reservation)`。
 
 ## 物理页的归还

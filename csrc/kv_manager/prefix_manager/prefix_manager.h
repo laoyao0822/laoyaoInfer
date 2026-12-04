@@ -39,6 +39,8 @@ public:
     // 禁用复制赋值，保留管理器与实例索引的绑定。
     PrefixManager& operator=(const PrefixManager&) = delete;
 
+    // 返回本实例配置的缓存组数。
+    [[nodiscard]] std::size_t group_count() const;
     // 检查缓存组和页末是否符合本实例的发布规则。
     [[nodiscard]] bool can_publish(std::size_t end, std::size_t group_id) const;
     // 直接登记完整资源（至少包含一页物理位置），pin 与淘汰都可取回同一份物理位置。
@@ -52,6 +54,8 @@ public:
                                                       std::optional<BlockHash> parent = std::nullopt);
     // 提前归还本凭据持有的引用，其他持有者仍可使用相同资源。
     static void unpin(PrefixPin& pin) noexcept { pin.release(); }
+    // 返回该组策略当前可直接淘汰的槽位数。
+    [[nodiscard]] std::size_t evictable_count(std::size_t group_id) const;
     // 返回撤销的索引引用，由 KVAllocator 判断物理资源何时可复用。
     [[nodiscard]] std::vector<PrefixResource> evict(std::size_t group_id, std::size_t count);
 
