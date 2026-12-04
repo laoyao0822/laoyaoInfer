@@ -26,7 +26,7 @@ flowchart TD
 
 ## 结构和调用关系总图
 
-下图对应当前 C++ 实现。实线从持有者指向成员或引用的对象，虚线表示函数调用或返回。`exchange()` 当前由 KV 单元测试调用，Scheduler 的接入仍待完成。[KVManager 接口](../../../csrc/kv_manager/kv_manager.h) · [租约与页记录](../../../csrc/kv_manager/pending_kv.h)
+下图对应当前 C++ 实现。实线从持有者指向成员或引用的对象，虚线表示函数调用或返回。`exchange()` 当前由 KV 单元测试调用，Scheduler 的接入仍待完成。[KVManager 接口](../../../csrc/kv_manager/kv_manager.h) · [租约与页记录](../../../csrc/kv_manager/kv_lease/pending_kv.h) · [请求记录](../../../csrc/kv_manager/request_kv.h)
 
 ```mermaid
 flowchart TB

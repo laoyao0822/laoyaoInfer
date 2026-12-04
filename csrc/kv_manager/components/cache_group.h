@@ -1,8 +1,8 @@
 #pragma once
 
-#include "kv_manager/prefix_manager/components/full.h"
-#include "kv_manager/prefix_manager/components/linear_state.h"
-#include "kv_manager/prefix_manager/components/swa.h"
+#include "kv_manager/components/full.h"
+#include "kv_manager/components/linear_state.h"
+#include "kv_manager/components/swa.h"
 
 #include <cstddef>
 #include <variant>

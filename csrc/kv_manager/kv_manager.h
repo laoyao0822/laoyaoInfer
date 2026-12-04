@@ -2,8 +2,9 @@
 
 #include "kv_manager/kv_allocator/kv_allocator.h"
 #include "kv_manager/kv_layout.h"
-#include "kv_manager/pending_kv.h"
+#include "kv_manager/kv_lease/pending_kv.h"
 #include "kv_manager/prefix_manager/prefix_manager.h"
+#include "kv_manager/request_kv.h"
 #include "kv_manager/types/kv_exchange.h"
 
 #include <cstdint>
@@ -54,11 +55,6 @@ public:
                                      PrefixResource resource);
 
 private:
-    struct RequestKV {
-        BlockHashChain chain;
-        Grant grant{};
-    };
-
     // 在接收任何回报前核对本批输入，包含同一请求的连续追加与释放后重用。
     void validate_requests(std::span<const Request> requests, std::span<const std::string> released) const;
     // 匹配整段前缀，并为显式申请的各槽位分配或复用生产权。

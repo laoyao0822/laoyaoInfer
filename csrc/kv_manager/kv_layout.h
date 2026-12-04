@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kv_manager/prefix_manager/components/cache_group.h"
+#include "kv_manager/components/cache_group.h"
 #include "kv_manager/prefix_manager/eviction_policy/eviction_policy.h"
 #include "kv_manager/types/physical_page.h"
 

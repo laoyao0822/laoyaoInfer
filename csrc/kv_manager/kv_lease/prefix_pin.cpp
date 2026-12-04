@@ -1,4 +1,4 @@
-#include "kv_manager/prefix_pin.h"
+#include "kv_manager/kv_lease/prefix_pin.h"
 
 #include "kv_manager/prefix_manager/detail/prefix_index.h"
 

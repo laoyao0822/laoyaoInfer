@@ -1,7 +1,7 @@
 #pragma once
 
-#include "kv_manager/pending_kv.h"
-#include "kv_manager/prefix_pin.h"
+#include "kv_manager/kv_lease/pending_kv.h"
+#include "kv_manager/kv_lease/prefix_pin.h"
 
 #include <cstddef>
 #include <cstdint>

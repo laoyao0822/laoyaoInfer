@@ -1,4 +1,4 @@
-#include "kv_manager/prefix_manager/components/cache_group.h"
+#include "kv_manager/components/cache_group.h"
 
 namespace laoyao::infer {
 

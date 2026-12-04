@@ -6,7 +6,7 @@
 
 每条申请带请求 ID 和从起点计数、只追加的 token 序列。`matched_tokens` 是所有必需缓存组均可恢复的前缀长度，命中时 `pin` 保护这段前缀。申请还可以列出需要的目标页或状态快照，每项指定缓存组和页末。`after` 指出本次列表中哪些较早的目标是这项生产的输入。独立传输可以留空。
 
-有显式目标时，`pending` 按申请顺序提供每一段。通过 `(*pending)[i]` 读取状态，通过 `pending->produces(i)` 判断本租约是否取得这一段的生产权。[PendingKV 接口](../../../csrc/kv_manager/pending_kv.h)
+有显式目标时，`pending` 按申请顺序提供每一段。通过 `(*pending)[i]` 读取状态，通过 `pending->produces(i)` 判断本租约是否取得这一段的生产权。[PendingKV 接口](../../../csrc/kv_manager/kv_lease/pending_kv.h)
 
 | 目标情况 | 申请结果 |
 | --- | --- |

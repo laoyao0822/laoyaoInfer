@@ -50,7 +50,7 @@
 
 ## 代码组织与共享示例
 
-`PrefixPin` 的声明和实现位于 `csrc/kv_manager/`。前缀索引、匹配规则和淘汰策略位于 `csrc/kv_manager/prefix_manager/`。
+`PrefixPin` 位于 `csrc/kv_manager/kv_lease/`，缓存组组件位于 `csrc/kv_manager/components/`，前缀索引、匹配和淘汰策略位于 `csrc/kv_manager/prefix_manager/`。
 
 ```mermaid
 flowchart TD

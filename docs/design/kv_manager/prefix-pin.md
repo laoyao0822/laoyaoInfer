@@ -4,7 +4,7 @@
 
 ## 当前 C++ 接口
 
-`PrefixPin` 提供两个只读方法。下面以只有一个 Full Attention 组、每页 4 个 token、命中前两页为例。[公开声明](../../../csrc/kv_manager/prefix_pin.h)
+`PrefixPin` 提供两个只读方法。下面以只有一个 Full Attention 组、每页 4 个 token、命中前两页为例。[公开声明](../../../csrc/kv_manager/kv_lease/prefix_pin.h)
 
 | 公开成员函数 | 返回什么 | 例子 |
 | --- | --- | --- |
@@ -17,4 +17,4 @@
 
 `PrefixPin()` 默认构造一个空 pin。对象只可移动。移动构造 `PrefixPin(PrefixPin&&)` 将持有权交给新对象，移动赋值 `operator=(PrefixPin&&)` 会先归还目标对象原来的引用，再接手新的引用。
 
-Scheduler 归还它持有的共享引用。最后一份引用释放时，`~PrefixPin()` 自动解锁资源。直接持有独占 pin 的索引调用方也可通过 `PrefixManager::unpin(pin)` 提前归还。若 A、B 各自持有页 42，A 归还后 B 仍可继续读取。最后一份 pin 归还后，该页才具备淘汰资格。[PrefixPin 实现](../../../csrc/kv_manager/prefix_pin.cpp)
+Scheduler 归还它持有的共享引用。最后一份引用释放时，`~PrefixPin()` 自动解锁资源。直接持有独占 pin 的索引调用方也可通过 `PrefixManager::unpin(pin)` 提前归还。若 A、B 各自持有页 42，A 归还后 B 仍可继续读取。最后一份 pin 归还后，该页才具备淘汰资格。[PrefixPin 实现](../../../csrc/kv_manager/kv_lease/prefix_pin.cpp)
