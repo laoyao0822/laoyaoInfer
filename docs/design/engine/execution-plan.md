@@ -1,0 +1,36 @@
+# ExecutionPlan 与 WorkerChannel
+
+> **这篇文档讲什么**：`Engine` 与各 rank Python Worker 之间的握手/增量执行协议、按 rank 块表差量翻译规则，以及跨进程通道边界。  
+> **核心设计**：首次入场发全量初态、续步只发新增物理页增量、退场发排序后的清理列表，避免每步重复拷贝完整块表；传输层通过 `WorkerChannel` 抽象隔离单测内存通道、单机 SHM/UDS 与跨机 TCP。
+
+## 协议消息（`csrc/engine/plan/`）
+
+`plan/` 仅保存无状态 DTO，分为启动握手与运行期两类消息：[Engine 总览](engine.md)
+
+| 阶段 | 方向 | 消息 | 核心字段 |
+| --- | --- | --- | --- |
+| **启动握手** | Worker → Engine | `WorkerSpec` | `rank`、本 rank 缓存组规格（Full / SWA / KDA 及页长）、各本地池可用容量 |
+| | Engine → Worker | `KVInitPlan` | 各本地池最终分配的物理块数/槽数与实例 `cache_namespace` |
+| **单步执行** | Engine → Worker | `ExecutionPlan` | `step_id`、类型（Prefill / Decode / Dummy）、`new_requests`（首次全量）、`cached_requests`（续步增量）、`finished_request_ids`（排序清理列表） |
+| | Worker → Engine | `WorkerOutput` | `step_id`、每条请求实际确认终点 `confirmed_end`、本步采样/MTP 接受的新 token 列表、失败标记 |
+
+## 按 rank 块表增量（`BlockTableDiff`）
+
+`KVManager` 仅在 `RequestKV` 中维护权威当前块表，不跟踪各 rank 同步进度；由 `csrc/engine/block_table/` 维护每条请求在各 rank 上已下发的槽位游标，收到 `StepPlan` 后只读查询 `KVManager::find_request()` 生成差量：[请求账本](../kv_manager/request-kv.md) · [StepPlan 与在途追踪](../scheduler/step-plan.md)
+
+1. **首次入场（`new_requests`）**：该 rank 尚未见过该 `request_id`，下发完整初态（`prompt_token_ids`、生成与采样参数、本 rank 所属池的完整初始本地页号列表及 `[begin, end)` / `sample`）。
+2. **续步增量（`cached_requests`）**：仅对比上次游标提取新增部分：
+   - **Full**：仅追加新分配的本地页号 delta；
+   - **SWA**：追加新页号 delta 并同步裁剪后的窗口起点 `slot_base`；
+   - **KDA**：仅在可写槽首次分配或只读初态快照状态变化（绑定/消费释放）时下发变更。
+3. **退场清理（`finished_request_ids`）**：将 `Scheduler` 本轮释放的请求 ID 统一排序后下发全部参与 rank（排序确保各 TP rank 回收本地槽位编号严格一致），同时清除本地游标。
+
+## Worker 通道与生命周期（`WorkerChannel`）
+
+`csrc/engine/worker_channel/` 将进程管理与字节传输从 `Engine` 核心逻辑中剥离：
+
+- **统一抽象**：向上提供 `send(rank, payload)`、异步回包接收（落入结果队列并触发 `WakeupSignal::notify()`）与 Worker 异常退出回调。
+- **分级实现**：
+  - **内存通道（单测）**：进程内直连 Mock Worker，毫秒级覆盖握手、多 rank 增量 diff、双步流水线与崩溃容错；
+  - **单机通道（首版生产）**：拉起并监管本机 Python Worker 子进程，热路径采用 **POSIX SHM RingBuffer + UDS 通知**（或 UDS 二进制帧演进至 SHM），零 gRPC 拷贝开销；
+  - **多机扩展**：主节点本地 rank 走 SHM/UDS，从节点由节点守护进程（`laoyaoDaemon`）拉起 Worker 并经 **TCP / ZMQ** 连回主节点 `Engine`，上层 `Engine` 代码零改动。

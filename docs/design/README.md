@@ -9,7 +9,7 @@ flowchart TD
     RT --> IO["scheduler/request · RequestIO / ActiveRequest"]
     RT --> SCH["scheduler · 单步调度 / StepPlan / InFlightSteps"]
     SCH --> KV["kv_manager · RequestKV / PrefixManager / KVAllocator"]
-    RT --> ENG["engine（待接入）· 执行计划与 Worker 调度"]
+    RT --> ENG["engine · Engine / ExecutionPlan / WorkerChannel"]
     ENG -.只读块表.-> KV
     RT --> XFER["kv_transfer（待接入）· 跨节点 KV 搬运"]
 ```
@@ -25,6 +25,8 @@ flowchart TD
 | | [step-plan.md](scheduler/step-plan.md) | 逻辑 `StepPlan`/`StepResult` 与 `InFlightSteps` 在途追踪 |
 | | [request.md](scheduler/request/request.md) | `ActiveRequest` 生命周期状态机与进度归属 |
 | | [request-io.md](scheduler/request/request-io.md) | gRPC `RequestServer` 与 `RequestIO` 双向收发队列 |
+| **engine** | [engine.md](engine/engine.md) | 多卡执行协调、两阶段 `KVLayout` 握手、拓扑分区与 MTP 回包规整 |
+| | [execution-plan.md](engine/execution-plan.md) | 握手/增量 `ExecutionPlan` 协议、按 rank 块表 diff 与 `WorkerChannel` 边界 |
 | **kv_manager** | [kv-cache.md](kv_manager/kv-cache.md) | 本地 KV Cache 总体分层、对外 6 个接口与主链路 |
 | | [request-kv.md](kv_manager/request-kv.md) | 每条请求的 `RequestKV` 账本与 Full/SWA/KDA 组件规则 |
 | | [prefix-manager.md](kv_manager/prefix-manager.md) | 链式 SHA-256 前缀索引、跨组件匹配与按组淘汰 |
