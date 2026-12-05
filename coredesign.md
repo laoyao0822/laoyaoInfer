@@ -111,3 +111,9 @@ P/D 交接时，Gateway 维持客户端连接，并用同一 request_id 向 D �
 laoyaoGateway 是集群的统一入口，负责客户端连接与流式响应、实例注册与发现、健康状态、负载均衡和流量控制。Gateway 将请求路由到由到具体推理实例”，并按 request_id 转发取消和返回结果。
 
 21 一个 Prefill chunk 成功完成，表示该请求已经算好这一段的 KV，下一段可以接着使用
+
+22 控制与执行职责划分与部署粒度（每 DP 推理实例 = 1 个 InstanceRuntime 进程；跨机单实例如 TP16/PP2 仅在主节点部署 1 套控制进程，从节点只跑 Worker；多机 DP 则每 DP 副本各部署 1 套）：
+- InstanceRuntime（C++，每实例 1 个）：负责模块装配、控制线程事件循环与空闲唤醒、串联 Scheduler 与 Engine，以及信号优雅停机。
+- Scheduler（C++，每实例 1 个）：只负责逻辑调度——决定“算谁、算哪段 [begin, end)”，产出硬件无关的 StepPlan 并消费 StepResult，不感知并行拓扑、物理页号与 GPU 执行。
+- Engine（C++，每实例 1 个）：负责多卡全局执行协调——启动时汇总各卡显存规划 KVLayout，运行时按并行拓扑（TP/PP/CP/EP）结合只读块表将 StepPlan 翻译为 per-rank 增量 ExecutionPlan，跨本地/远端通道调度并监控全部 Worker，汇总回包与 MTP 结果交回 StepResult，不碰权重、CUDA 与算子。
+- Worker（Python，每张 GPU 1 个）：负责单卡执行——加载权重与分配本卡 GPU KV/State Tensor，按增量更新本地块表，执行前向计算、NCCL 通信与采样并返回结果，不管全局排队与前缀淘汰。
