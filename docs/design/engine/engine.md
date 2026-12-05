@@ -11,9 +11,9 @@
 csrc/engine/
 ├── engine.{h,cpp}               # 对外总控：启动握手、异步派发、回包/MTP 规整与停机
 ├── types/                       # 共享值类型 DTO（worker_handshake.h / kv_delta.h）
-├── plan/                        # 单步执行计划与回包（execution_plan.h）
+├── plan/                        # 单步执行计划、规划草稿与回包（execution_plan.h / step_plan_draft.h）
 ├── topology/                    # 并行拓扑（TP/PP/CP/EP 坐标与 output_rank）与启动期 KVPoolBuilder
-├── block_table/                 # 运行期按 rank 块表增量翻译（BlockTableDiff）
+├── planner/                     # 运行期 per-step 规划流水线（StepPlanPipeline / StepPlanner / KvDeltaPlanner）
 └── worker_channel/              # Worker 进程管理、异步 IPC/TCP 传输与死亡监控
 ```
 
@@ -21,7 +21,7 @@ csrc/engine/
 flowchart TD
     RT["InstanceRuntime<br/>控制循环 + WakeupSignal"] -->|"start() → KVLayout<br/>submit(StepPlan) / poll_result()"| ENG["Engine"]
     ENG --> TOPO["topology/<br/>并行坐标与 KVLayout 规划"]
-    ENG --> BT["block_table/<br/>只读查 RequestKV 生成 per-rank 增量"]
+    ENG --> PL["planner/<br/>StepPlanPipeline + KvDeltaPlanner 等按需挂载 Planner"]
     ENG --> CH["worker_channel/<br/>异步收发与死亡监控"]
     CH --> W["Python Worker (Rank 0..N-1)<br/>GPU Forward / NCCL / Verify+Draft / Sampler"]
     W -.异步回包 + wakeup.notify().-> CH

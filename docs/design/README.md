@@ -27,7 +27,7 @@ flowchart TD
 | | [request-io.md](scheduler/request/request-io.md) | gRPC `RequestServer` 与 `RequestIO` 双向收发队列 |
 | **engine** | [engine.md](engine/engine.md) | 多卡执行协调、两阶段 `KVLayout` 握手、拓扑分区与 MTP 回包规整 |
 | | [execution-plan.md](engine/execution-plan.md) | 握手/增量 `ExecutionPlan` 协议与 `WorkerChannel` 边界 |
-| | [block-table-diff.md](engine/block-table-diff.md) | 按 rank 块表差量翻译、游标机制与 Full/SWA/KDA 增量规则 |
+| | [kv-delta-planner.md](engine/kv-delta-planner.md) | `StepPlanner` 流水线、`KvDeltaPlanner` 游标差量与 Full/SWA/KDA 增量规则 |
 | **kv_manager** | [kv-cache.md](kv_manager/kv-cache.md) | 本地 KV Cache 总体分层、对外 6 个接口与主链路 |
 | | [request-kv.md](kv_manager/request-kv.md) | 每条请求的 `RequestKV` 账本与 Full/SWA/KDA 组件规则 |
 | | [prefix-manager.md](kv_manager/prefix-manager.md) | 链式 SHA-256 前缀索引、跨组件匹配与按组淘汰 |

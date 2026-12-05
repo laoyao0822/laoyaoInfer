@@ -28,7 +28,8 @@ set_target_properties(laoyao_scheduler PROPERTIES CXX_EXTENSIONS OFF)
 add_library(laoyao_engine STATIC
     csrc/engine/topology/parallel_topology.cpp
     csrc/engine/topology/kv_pool_builder.cpp
-    csrc/engine/block_table/block_table_diff.cpp
+    csrc/engine/planner/kv_delta_planner.cpp
+    csrc/engine/planner/step_plan_pipeline.cpp
 )
 target_link_libraries(laoyao_engine PUBLIC laoyao_scheduler laoyao_kv_manager)
 set_target_properties(laoyao_engine PROPERTIES CXX_EXTENSIONS OFF)
@@ -65,9 +66,9 @@ if(BUILD_TESTING)
     target_link_libraries(kv_pool_builder_test PRIVATE laoyao_engine)
     add_test(NAME engine.kv_pool_builder COMMAND kv_pool_builder_test)
 
-    add_executable(block_table_diff_test tests/engine/block_table_diff_test.cpp)
-    target_link_libraries(block_table_diff_test PRIVATE laoyao_engine)
-    add_test(NAME engine.block_table_diff COMMAND block_table_diff_test)
+    add_executable(kv_delta_planner_test tests/engine/kv_delta_planner_test.cpp)
+    target_link_libraries(kv_delta_planner_test PRIVATE laoyao_engine)
+    add_test(NAME engine.kv_delta_planner COMMAND kv_delta_planner_test)
 
     add_executable(request_test tests/scheduler/request/active_request_test.cpp)
     target_link_libraries(request_test PRIVATE laoyao_request)

@@ -1,0 +1,338 @@
+#include "../scheduler/check.h"
+#include "engine/planner/kv_delta_planner.h"
+#include "engine/planner/step_plan_pipeline.h"
+#include "engine/topology/kv_pool_builder.h"
+#include "kv_manager/kv_manager.h"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <variant>
+#include <vector>
+
+using namespace laoyao::infer;
+
+namespace {
+
+template <class Error, class Operation>
+bool rejects(Operation operation) {
+    try {
+        operation();
+    } catch (const Error&) {
+        return true;
+    }
+    return false;
+}
+
+// 1. 验证 KvDeltaPlanner 底层 diff / erase：TP=2 下 Full + SWA + KDA 全量、增量、零增量及擦除重入。
+void tp_incremental_full_swa_kda_deltas_and_erase() {
+    const ParallelTopology topo({.tp_size = 2, .pp_size = 1});
+    const std::vector<CacheGroupSpec> groups{
+        {.kind = CacheGroupKind::Full},
+        {.kind = CacheGroupKind::Swa, .window_tokens = 4},
+        {.kind = CacheGroupKind::LinearState, .checkpoint_interval = 4},
+    };
+    const std::vector<WorkerSpec> specs{
+        {0, 4, groups, {{0, 12, {0}}, {1, 12, {1}}, {2, 8, {2}}}},
+        {1, 4, groups, {{0, 12, {0}}, {1, 12, {1}}, {2, 8, {2}}}},
+    };
+    const auto built = KVPoolBuilder::build(topo, "hybrid-tp", specs);
+    KVManager kv(built.kv_layout);
+    KvDeltaPlanner planner(built.bindings);
+
+    // 预热前缀 [1, 2, 3, 4]：发布全部 3 组（含 KDA 位置 4 的只读快照）。
+    const std::vector<std::int32_t> prefix{1, 2, 3, 4};
+    const std::array<PendingKV::Target, 3> seed_targets{{{0, 4, {}}, {1, 4, {}}, {2, 4, {}}}};
+    const auto seed_batch = kv.exchange(std::array{KVManager::Request{"seed", prefix, seed_targets}});
+    CHECK(kv.prepare("seed", 4));
+    const auto* seed_kv = kv.find_request("seed");
+    const auto full_p0 = seed_kv->groups[0].slot(0)[0];
+    const auto swa_p0 = seed_kv->groups[1].slot(0)[0];
+    const auto kda_snap = seed_kv->groups[2].slot(0)[0];
+    const std::array<KVManager::Completion, 3> comps{{
+        {seed_batch.grants[0].pending, 0, {full_p0}},
+        {seed_batch.grants[0].pending, 1, {swa_p0}},
+        {seed_batch.grants[0].pending, 2, {kda_snap}},
+    }};
+    (void)kv.exchange({}, comps, std::array<std::string, 1>{"seed"});
+
+    // 请求 A 命中前缀 4，新算 [4, 8)。
+    const std::vector<std::int32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    const auto admit = kv.exchange(std::array{KVManager::Request{"A", prompt}});
+    CHECK(admit.grants[0].matched_tokens == 4 && kv.prepare("A", 8));
+    const auto* a_kv = kv.find_request("A");
+
+    for (std::size_t r = 0; r < 2; ++r) {
+        CHECK(!planner.is_tracked(r, "A"));
+        const auto deltas = planner.diff(r, "A", *a_kv);
+        CHECK(planner.is_tracked(r, "A") && planner.tracked_request_count(r) == 1);
+        CHECK(deltas.size() == 3);
+
+        CHECK(deltas[0].local_group_id == 0 && deltas[0].local_pool_id == 0);
+        const auto& full_d = std::get<FullSlotDelta>(deltas[0].payload);
+        CHECK(full_d.appended_pages == (std::vector<PageId>{full_p0.page_id, a_kv->groups[0].slot(1)[0].page_id}));
+
+        CHECK(deltas[1].local_group_id == 1 && deltas[1].local_pool_id == 1);
+        const auto& swa_d = std::get<SwaSlotDelta>(deltas[1].payload);
+        CHECK(swa_d.slot_base == 0 && swa_d.appended_pages.size() == 2);
+
+        CHECK(deltas[2].local_group_id == 2 && deltas[2].local_pool_id == 2);
+        const auto& kda_d = std::get<LinearStateDelta>(deltas[2].payload);
+        CHECK(kda_d.working_slot == a_kv->groups[2].slot(0)[0].page_id &&
+              kda_d.restore_from == kda_snap.page_id && !kda_d.clear_restore_from);
+    }
+
+    // 确认 [0, 8)：SWA 裁剪页 0 (slot_base 0 -> 1)，KDA 释放只读快照 restore_from。
+    kv.confirm("A", std::span(prompt).first(8));
+    CHECK(kv.prepare("A", 10));
+    for (std::size_t r = 0; r < 2; ++r) {
+        const auto deltas = planner.diff(r, "A", *a_kv);
+        CHECK(deltas.size() == 3);
+
+        const auto& full_d = std::get<FullSlotDelta>(deltas[0].payload);
+        CHECK(full_d.appended_pages == (std::vector<PageId>{a_kv->groups[0].slot(2)[0].page_id}));
+
+        const auto& swa_d = std::get<SwaSlotDelta>(deltas[1].payload);
+        CHECK(swa_d.slot_base == 1 &&
+              swa_d.appended_pages == (std::vector<PageId>{a_kv->groups[1].slot(2)[0].page_id}));
+
+        const auto& kda_d = std::get<LinearStateDelta>(deltas[2].payload);
+        CHECK(!kda_d.working_slot && !kda_d.restore_from && kda_d.clear_restore_from);
+    }
+
+    // 留在同一尾页内推进（[10, 11) 仍在页 2）：0 块表增量。
+    kv.confirm("A", prompt);
+    CHECK(kv.prepare("A", 11));
+    for (std::size_t r = 0; r < 2; ++r) {
+        CHECK(planner.diff(r, "A", *a_kv).empty());
+    }
+
+    // 擦除游标后，同名请求再次 diff 重新走首次全量。
+    const std::array<std::string, 1> finished{"A"};
+    planner.erase(finished);
+    for (std::size_t r = 0; r < 2; ++r) {
+        CHECK(!planner.is_tracked(r, "A") && planner.tracked_request_count(r) == 0);
+        const auto fresh = planner.diff(r, "A", *a_kv);
+        CHECK(fresh.size() == 3);
+        CHECK(std::get<FullSlotDelta>(fresh[0].payload).appended_pages.size() == 3);
+    }
+}
+
+// 2. 验证 PP=2 × TP=2 下各 stage 只提取本 stage 绑定的本地池页号及越界保护。
+void pp_extracts_only_stage_local_pools() {
+    const ParallelTopology topo({.tp_size = 2, .pp_size = 2});
+    const std::vector<CacheGroupSpec> stage0_groups{{.kind = CacheGroupKind::Full}};
+    const std::vector<CacheGroupSpec> stage1_groups{
+        {.kind = CacheGroupKind::Full},
+        {.kind = CacheGroupKind::LinearState, .checkpoint_interval = 4},
+    };
+    const std::vector<WorkerSpec> specs{
+        {0, 4, stage0_groups, {{0, 10, {0}}}},
+        {1, 4, stage0_groups, {{0, 10, {0}}}},
+        {2, 4, stage1_groups, {{0, 10, {0}}, {1, 6, {1}}}},
+        {3, 4, stage1_groups, {{0, 10, {0}}, {1, 6, {1}}}},
+    };
+    const auto built = KVPoolBuilder::build(topo, "pp-diff", specs);
+    KVManager kv(built.kv_layout);
+    KvDeltaPlanner planner(built.bindings);
+
+    const std::vector<std::int32_t> prompt{11, 12, 13, 14};
+    (void)kv.exchange(std::array{KVManager::Request{"R1", prompt}});
+    CHECK(kv.prepare("R1", 4));
+    const auto* r1_kv = kv.find_request("R1");
+
+    for (std::size_t r : {0, 1}) {
+        const auto deltas = planner.diff(r, "R1", *r1_kv);
+        CHECK(deltas.size() == 1 && deltas[0].local_group_id == 0 && deltas[0].local_pool_id == 0);
+        CHECK(std::get<FullSlotDelta>(deltas[0].payload).appended_pages ==
+              (std::vector<PageId>{r1_kv->groups[0].slot(0)[0].page_id}));
+    }
+    for (std::size_t r : {2, 3}) {
+        const auto deltas = planner.diff(r, "R1", *r1_kv);
+        CHECK(deltas.size() == 2);
+        CHECK(deltas[0].local_group_id == 0 && deltas[0].local_pool_id == 0 &&
+              std::get<FullSlotDelta>(deltas[0].payload).appended_pages ==
+                  (std::vector<PageId>{r1_kv->groups[0].slot(0)[1].page_id}));
+        CHECK(deltas[1].local_group_id == 1 && deltas[1].local_pool_id == 1 &&
+              std::get<LinearStateDelta>(deltas[1].payload).working_slot == r1_kv->groups[1].slot(0)[0].page_id);
+    }
+
+    CHECK(rejects<std::out_of_range>([&] { (void)planner.diff(4, "R1", *r1_kv); }));
+}
+
+// 3. 验证 StepPlanPipeline + KvDeltaPlanner：首次入场、续步增量、同名重入、Cleanup 与 Dummy。
+void pipeline_runs_prefill_decode_reuse_cleanup_and_dummy() {
+    const ParallelTopology topo({.tp_size = 2});
+    const std::vector<CacheGroupSpec> groups{{.kind = CacheGroupKind::Full}};
+    const std::vector<WorkerSpec> specs{
+        {0, 4, groups, {{0, 16, {0}}}},
+        {1, 4, groups, {{0, 16, {0}}}},
+    };
+    const auto built = KVPoolBuilder::build(topo, "pipe-tp", specs);
+    KVManager kv(built.kv_layout);
+
+    auto kv_planner = std::make_unique<KvDeltaPlanner>(built.bindings);
+    const auto* kv_planner_ptr = kv_planner.get();
+    std::vector<std::unique_ptr<StepPlanner>> planners;
+    planners.push_back(std::move(kv_planner));
+    StepPlanPipeline pipeline(topo, std::move(planners));
+    CHECK(pipeline.planner_count() == 1);
+
+    const std::vector<TokenId> prompt{1, 2, 3, 4};
+    (void)kv.exchange(std::array{KVManager::Request{"A", prompt}});
+    CHECK(kv.prepare("A", 4));
+    const auto p0 = kv.find_request("A")->groups[0].slot(0)[0].page_id;
+
+    // Step 1: Prefill 首次入场 -> new_requests。
+    const StepPlan step1{
+        .step_id = 1,
+        .kind = StepKind::Prefill,
+        .items = {{"A", 0, 4, true}},
+        .new_requests = {{"A", prompt, 8, {99}}},
+    };
+    const auto exec1 = pipeline.plan_step(step1, kv);
+    CHECK(exec1.size() == 2);
+    for (std::size_t r = 0; r < 2; ++r) {
+        CHECK(exec1[r].step_id == 1 && exec1[r].rank == r && exec1[r].kind == ExecutionKind::Prefill);
+        CHECK(exec1[r].new_requests.size() == 1 && exec1[r].cached_requests.empty());
+        CHECK(exec1[r].new_requests[0].request_id == "A" && exec1[r].new_requests[0].prompt_token_ids == prompt &&
+              exec1[r].new_requests[0].max_new_tokens == 8 && exec1[r].new_requests[0].eos_token_ids == std::vector<TokenId>{99} &&
+              exec1[r].new_requests[0].begin == 0 && exec1[r].new_requests[0].end == 4 && exec1[r].new_requests[0].sample);
+        CHECK(exec1[r].new_requests[0].slots.size() == 1);
+        CHECK(std::get<FullSlotDelta>(exec1[r].new_requests[0].slots[0].payload).appended_pages == std::vector<PageId>{p0});
+    }
+
+    // Step 2: Decode 跨进页 1 -> cached_requests 只带增量页 1。
+    kv.confirm("A", prompt);
+    CHECK(kv.prepare("A", 5));
+    const auto p1 = kv.find_request("A")->groups[0].slot(1)[0].page_id;
+    const StepPlan step2{.step_id = 2, .kind = StepKind::Decode, .items = {{"A", 4, 5, true}}};
+    const auto exec2 = pipeline.plan_step(step2, kv);
+    for (std::size_t r = 0; r < 2; ++r) {
+        CHECK(exec2[r].kind == ExecutionKind::Decode && exec2[r].new_requests.empty() && exec2[r].cached_requests.size() == 1);
+        CHECK(exec2[r].cached_requests[0].begin == 4 && exec2[r].cached_requests[0].end == 5);
+        CHECK(exec2[r].cached_requests[0].slot_deltas.size() == 1);
+        CHECK(std::get<FullSlotDelta>(exec2[r].cached_requests[0].slot_deltas[0].payload).appended_pages == std::vector<PageId>{p1});
+    }
+
+    // Step 3: 同一步退场旧 A 并重入新 A（finished_request_ids 排序去重且先于 plan_step 清理游标）。
+    const std::vector<TokenId> prompt2{10, 20, 30, 40};
+    (void)kv.exchange(std::array{KVManager::Request{"A", prompt2}}, {}, std::array<std::string, 1>{"A"});
+    CHECK(kv.prepare("A", 4));
+    const StepPlan step3{
+        .step_id = 3,
+        .kind = StepKind::Prefill,
+        .items = {{"A", 0, 4, true}},
+        .new_requests = {{"A", prompt2, 2, {}}},
+        .finished_request_ids = {"Z", "A"},
+    };
+    const std::array<std::string, 1> extra_finished{"A"};
+    const auto exec3 = pipeline.plan_step(step3, kv, extra_finished);
+    for (std::size_t r = 0; r < 2; ++r) {
+        CHECK(exec3[r].finished_request_ids == (std::vector<std::string>{"A", "Z"}));
+        CHECK(exec3[r].new_requests.size() == 1 && exec3[r].cached_requests.empty());
+        CHECK(exec3[r].new_requests[0].prompt_token_ids == prompt2);
+    }
+
+    // Cleanup 清掉全部 rank 游标；Dummy 在无 KVManager 下安全执行。
+    const auto cleanup = pipeline.plan_cleanup(4, std::array<std::string, 2>{"B", "A"});
+    for (std::size_t r = 0; r < 2; ++r) {
+        CHECK(cleanup[r].step_id == 4 && cleanup[r].kind == ExecutionKind::Cleanup);
+        CHECK(cleanup[r].finished_request_ids == (std::vector<std::string>{"A", "B"}));
+        CHECK(kv_planner_ptr->tracked_request_count(r) == 0);
+    }
+    const auto dummy = pipeline.plan_dummy(5, std::array<std::string, 1>{"C"});
+    for (std::size_t r = 0; r < 2; ++r) {
+        CHECK(dummy[r].step_id == 5 && dummy[r].kind == ExecutionKind::Dummy &&
+              dummy[r].new_requests.empty() && dummy[r].cached_requests.empty() &&
+              dummy[r].finished_request_ids == (std::vector<std::string>{"C"}));
+    }
+}
+
+// 4. 验证可插拔前置/后置自定义 StepPlanner（模拟 Dynamic DP 路由与后置元数据观测）及异常安全。
+void custom_planners_compose_before_and_after_kv_delta_planner() {
+    class MockPlacementPlanner final : public StepPlanner {
+    public:
+        void plan_step(StepPlanDraft& draft) override {
+            // 仅保留 rank 0 的计算请求，rank 1 切为 Dummy（模拟 Dynamic DP 空闲卡）。
+            if (draft.ranks.size() > 1 && !draft.ranks[1].requests.empty()) {
+                draft.ranks[1].requests.clear();
+                draft.ranks[1].kind = ExecutionKind::Dummy;
+            }
+        }
+        void on_finish(std::span<const std::string> ids) override { finished_seen += ids.size(); }
+        std::size_t finished_seen = 0;
+    };
+
+    class MockPostObserverPlanner final : public StepPlanner {
+    public:
+        void plan_step(StepPlanDraft& draft) override {
+            observed_rank0_deltas = draft.ranks[0].requests.empty() ? 0 : draft.ranks[0].requests[0].slots.size();
+        }
+        std::size_t observed_rank0_deltas = 0;
+    };
+
+    const ParallelTopology topo({.tp_size = 2});
+    const std::vector<CacheGroupSpec> groups{{.kind = CacheGroupKind::Full}};
+    const std::vector<WorkerSpec> specs{
+        {0, 4, groups, {{0, 8, {0}}}},
+        {1, 4, groups, {{0, 8, {0}}}},
+    };
+    const auto built = KVPoolBuilder::build(topo, "plug", specs);
+    KVManager kv(built.kv_layout);
+
+    auto pre = std::make_unique<MockPlacementPlanner>();
+    auto mid = std::make_unique<KvDeltaPlanner>(built.bindings);
+    auto post = std::make_unique<MockPostObserverPlanner>();
+    const auto* pre_ptr = pre.get();
+    const auto* mid_ptr = mid.get();
+    const auto* post_ptr = post.get();
+
+    std::vector<std::unique_ptr<StepPlanner>> planners;
+    planners.push_back(std::move(pre));
+    planners.push_back(std::move(mid));
+    planners.push_back(std::move(post));
+    StepPlanPipeline pipeline(topo, std::move(planners));
+
+    const std::vector<TokenId> prompt{7, 8, 9, 10};
+    (void)kv.exchange(std::array{KVManager::Request{"A", prompt}});
+    CHECK(kv.prepare("A", 4));
+
+    const StepPlan step1{
+        .step_id = 10,
+        .kind = StepKind::Prefill,
+        .items = {{"A", 0, 4, true}},
+        .new_requests = {{"A", prompt, 4, {}}},
+    };
+    const auto exec = pipeline.plan_step(step1, kv);
+    // rank 0 正常收到新请求与 KV 增量；rank 1 为 Dummy 且未污染其 KV 游标；后置 Planner 能读到已填入的 slots。
+    CHECK(exec[0].kind == ExecutionKind::Prefill && exec[0].new_requests.size() == 1);
+    CHECK(exec[1].kind == ExecutionKind::Dummy && exec[1].new_requests.empty() && exec[1].cached_requests.empty());
+    CHECK(mid_ptr->is_tracked(0, "A") && !mid_ptr->is_tracked(1, "A"));
+    CHECK(post_ptr->observed_rank0_deltas == 1);
+
+    // 缺失请求抛异常且不破坏已有游标；空 Planner 指针被流水线拒绝。
+    const StepPlan bad_step{.step_id = 11, .kind = StepKind::Decode, .items = {{"MISSING", 0, 4, true}}};
+    CHECK(rejects<std::out_of_range>([&] { (void)pipeline.plan_step(bad_step, kv); }));
+    CHECK(mid_ptr->tracked_request_count(0) == 1 && mid_ptr->tracked_request_count(1) == 0);
+
+    (void)pipeline.plan_cleanup(12, std::array<std::string, 1>{"A"});
+    CHECK(pre_ptr->finished_seen == 1 && mid_ptr->tracked_request_count(0) == 0);
+
+    CHECK(rejects<std::invalid_argument>([&] {
+        std::vector<std::unique_ptr<StepPlanner>> bad_planners;
+        bad_planners.push_back(nullptr);
+        (void)StepPlanPipeline(topo, std::move(bad_planners));
+    }));
+}
+
+}  // namespace
+
+int main() {
+    tp_incremental_full_swa_kda_deltas_and_erase();
+    pp_extracts_only_stage_local_pools();
+    pipeline_runs_prefill_decode_reuse_cleanup_and_dummy();
+    custom_planners_compose_before_and_after_kv_delta_planner();
+    return 0;
+}

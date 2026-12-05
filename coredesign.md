@@ -120,5 +120,5 @@ laoyaoGateway 是集群的统一入口，负责客户端连接与流式响应、
 
 23 Engine 规划器按功能拆分与控制面预计算：
 - 启动期与运行期分离：启动期 KVPoolBuilder 按拓扑一次性构建静态物理显存池与绑定表（物理池静态、动态 CP/DP 槽位落点留给运行期）；运行期通过统一的 per-step 入口（StepPlanner 流水线）每步产出各 rank 的 ExecutionPlan。
-- 按特性独立拆分、按需挂载：PP、CP、Dynamic DP、EP、KV 增量（BlockTableDiff）、CUDA Graph 等各自独立为 Planner，仅在对应功能开启时挂入流水线，避免单一大类膨胀且未开启零开销。
+- 按特性独立拆分、按需挂载：PP、CP、Dynamic DP、EP、KV 增量（KvDeltaPlanner）、CUDA Graph 等各自独立为 Planner，仅在对应功能开启时挂入流水线，避免单一大类膨胀且未开启零开销。
 - 控制面预计算、减少 Worker 同步：跨卡路由、Dummy 步、CP 切分、PP/EP 对齐与 Graph bucket 等均在控制面提前算完，以 optional 元数据写入 ExecutionPlan，Worker 拿到直接执行，避免运行期临时同步。

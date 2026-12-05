@@ -1,7 +1,8 @@
 #pragma once
 
-#include "engine/types/kv_delta.h"
+#include "engine/planner/step_planner.h"
 #include "engine/topology/kv_pool_builder.h"
+#include "engine/types/kv_delta.h"
 
 #include <cstddef>
 #include <optional>
@@ -14,10 +15,15 @@ namespace laoyao::infer {
 
 struct RequestKV;
 
-// 维护各 rank 上已同步的块表游标，仅负责将权威 RequestKV 转换为单个 rank 的 KV 增量。
-class BlockTableDiff {
+// 按 rank 维护块表同步游标的 KV 增量规划器：仅负责将权威 RequestKV 转为各参与 rank 的类型安全 KV 增量。
+class KvDeltaPlanner final : public StepPlanner {
 public:
-    explicit BlockTableDiff(PoolBindingTable bindings);
+    explicit KvDeltaPlanner(PoolBindingTable bindings);
+
+    // StepPlanner 接口：为草稿中本步实际参与的 (rank, request) 填充首次全量或续步增量。
+    void plan_step(StepPlanDraft& draft) override;
+    // StepPlanner 接口：清除已退场请求在全部 rank 上的同步游标。
+    void on_finish(std::span<const std::string> finished_ids) override;
 
     // 针对指定 rank 和请求计算本次 KV 增量并推进游标：首次见到返回全量初始槽位，后续仅返回发生变化的组。
     [[nodiscard]] std::vector<GroupSlotDelta> diff(std::size_t rank, const std::string& request_id,

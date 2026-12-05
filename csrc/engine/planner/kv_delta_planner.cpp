@@ -1,5 +1,6 @@
-#include "engine/block_table/block_table_diff.h"
+#include "engine/planner/kv_delta_planner.h"
 
+#include "kv_manager/kv_manager.h"
 #include "kv_manager/request_kv.h"
 
 #include <algorithm>
@@ -32,22 +33,47 @@ std::vector<PageId> collect_slot_pages(const GroupKV& group_kv, PoolId pool_id, 
 
 }  // namespace
 
-BlockTableDiff::BlockTableDiff(PoolBindingTable bindings)
+KvDeltaPlanner::KvDeltaPlanner(PoolBindingTable bindings)
     : bindings_(std::move(bindings)), cursors_(bindings_.by_rank.size()) {}
 
-bool BlockTableDiff::is_tracked(std::size_t rank, const std::string& request_id) const {
+void KvDeltaPlanner::on_finish(std::span<const std::string> finished_ids) { erase(finished_ids); }
+
+void KvDeltaPlanner::plan_step(StepPlanDraft& draft) {
+    // 先完成跨 rank 只读校验并缓存指针，避免重复查找及中途抛异常破坏前序 rank 游标。
+    std::vector<const RequestKV*> resolved;
+    for (const auto& rank_draft : draft.ranks) {
+        if (rank_draft.requests.empty()) continue;
+        if (rank_draft.rank >= cursors_.size()) throw std::out_of_range("rank out of range in StepPlanDraft");
+        if (!draft.kv_manager) throw std::invalid_argument("StepPlanDraft requires non-null KVManager");
+        for (const auto& req : rank_draft.requests) {
+            const auto* kv = draft.kv_manager->find_request(req.request_id);
+            if (!kv) throw std::out_of_range("request not found in KVManager: " + req.request_id);
+            resolved.push_back(kv);
+        }
+    }
+
+    std::size_t idx = 0;
+    for (auto& rank_draft : draft.ranks) {
+        for (auto& req : rank_draft.requests) {
+            req.is_new = !is_tracked(rank_draft.rank, req.request_id);
+            req.slots = diff(rank_draft.rank, req.request_id, *resolved[idx++]);
+        }
+    }
+}
+
+bool KvDeltaPlanner::is_tracked(std::size_t rank, const std::string& request_id) const {
     return cursors_.at(rank).contains(request_id);
 }
 
-std::size_t BlockTableDiff::tracked_request_count(std::size_t rank) const { return cursors_.at(rank).size(); }
+std::size_t KvDeltaPlanner::tracked_request_count(std::size_t rank) const { return cursors_.at(rank).size(); }
 
-void BlockTableDiff::erase(std::span<const std::string> finished_ids) {
+void KvDeltaPlanner::erase(std::span<const std::string> finished_ids) {
     for (auto& rank_cursors : cursors_) {
         for (const auto& id : finished_ids) rank_cursors.erase(id);
     }
 }
 
-std::optional<GroupSlotDelta> BlockTableDiff::diff_group(const RankGroupBinding& binding, const GroupKV& group_kv,
+std::optional<GroupSlotDelta> KvDeltaPlanner::diff_group(const RankGroupBinding& binding, const GroupKV& group_kv,
                                                          GroupCursor& cursor, bool is_new) {
     const auto base = group_kv.slot_base();
     const auto end = base + group_kv.slot_count();
@@ -84,7 +110,7 @@ std::optional<GroupSlotDelta> BlockTableDiff::diff_group(const RankGroupBinding&
     throw std::logic_error("unhandled CacheGroupKind");
 }
 
-std::vector<GroupSlotDelta> BlockTableDiff::diff(std::size_t rank, const std::string& request_id,
+std::vector<GroupSlotDelta> KvDeltaPlanner::diff(std::size_t rank, const std::string& request_id,
                                                  const RequestKV& kv) {
     const auto& rank_bindings = bindings_.by_rank.at(rank);
     auto& rank_cursors = cursors_.at(rank);

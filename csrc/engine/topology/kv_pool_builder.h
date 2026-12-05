@@ -22,12 +22,12 @@ struct RankGroupBinding {
     bool operator==(const RankGroupBinding&) const = default;
 };
 
-// 按 rank 索引的池绑定表，供 BlockTableDiff 将全局 RequestKV 翻译为各 rank 本地页号增量。
+// 按 rank 索引的池绑定表，供 KvDeltaPlanner 将全局 RequestKV 翻译为各 rank 本地页号增量。
 struct PoolBindingTable {
     std::vector<std::vector<RankGroupBinding>> by_rank;  // rank -> 该 rank 参与的全部本地组绑定。
 };
 
-// 启动期显存池构建产物：一份静态池布局给 KVManager，N 份 KVInitPlan 给各 Worker，绑定表给 BlockTableDiff。
+// 启动期显存池构建产物：一份静态池布局给 KVManager，N 份 KVInitPlan 给各 Worker，绑定表给 KvDeltaPlanner。
 struct BuiltKVPools {
     KVLayout kv_layout;
     std::vector<KVInitPlan> worker_plans;
