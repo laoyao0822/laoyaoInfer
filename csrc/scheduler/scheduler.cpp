@@ -23,12 +23,6 @@ std::vector<BatchItem> Scheduler::select_batch(std::span<const Candidate> candid
     return policy_.select_batch(candidates, budget);
 }
 
-void Scheduler::run() {
-    for (;;) {
-        (void)step();
-    }
-}
-
 std::optional<StepPlan> Scheduler::step() {
     const auto step_id = next_step_id_++;
     take_inbound(step_id);

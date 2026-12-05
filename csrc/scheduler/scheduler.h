@@ -21,12 +21,15 @@ class Scheduler {
 public:
     explicit Scheduler(RequestIO& request_io, SchedulerArgs args = {}, InstanceRole role = InstanceRole::Prefill,
                        KVManager* kv_manager = nullptr);
-    void run();
     // 执行一轮调度：取件、收尾释放、前缀准入，并在未满在途上限时选批备齐 KV 产出逻辑 StepPlan。
     [[nodiscard]] std::optional<StepPlan> step();
     // 按提交顺序消费 Engine 回报的 StepResult，更新请求进度、KV 缓存并交付增量输出。
     void apply_result(StepResult result);
     [[nodiscard]] std::vector<BatchItem> select_batch(std::span<const Candidate> candidates, BatchBudget budget) const;
+
+    [[nodiscard]] std::size_t active_request_count() const { return active_requests_.size(); }
+    [[nodiscard]] std::size_t in_flight_step_count() const { return in_flight_.step_count(); }
+    [[nodiscard]] std::uint64_t step_count() const { return next_step_id_; }
 
 private:
     void take_inbound(std::uint64_t step_id);

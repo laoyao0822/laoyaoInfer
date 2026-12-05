@@ -30,4 +30,4 @@ flowchart LR
 
 1. **启动**：`start()` 启动 `RequestServer` 监听并挂接唤醒回调；`run()` 在主控线程进入事件循环。
 2. **停机**：信号线程通过 POSIX `sigwait` 捕获 `SIGINT`/`SIGTERM` 后只调用 `stop()` 唤醒控制循环，不跨线程操作 `RequestServer`。
-3. **收尾**：控制循环退出后，主控线程依次调用 `RequestServer::stop()`（结束在途 RPC 并补发断线取消）、补跑最后一轮 `Scheduler::step()` 排空取消收尾，随后干净退出进程。[单步调度](../scheduler/scheduler-step.md) · [请求收发](../scheduler/request/request-io.md)
+3. **收尾**：控制循环退出后，主控线程依次调用 `RequestServer::stop()`（结束在途 RPC 并补发断线取消）、补跑最后一轮 `Scheduler::step()` 排空取消收尾，随后干净退出进程。[唤醒信号](../../../csrc/runtime/wakeup_signal.h) · [运行时接口](../../../csrc/runtime/instance_runtime.h) · [单步调度](../scheduler/scheduler-step.md) · [请求收发](../scheduler/request/request-io.md)

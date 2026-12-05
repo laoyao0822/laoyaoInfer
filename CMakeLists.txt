@@ -25,8 +25,14 @@ add_library(laoyao_scheduler STATIC
 target_link_libraries(laoyao_scheduler PUBLIC laoyao_request laoyao_kv_manager)
 set_target_properties(laoyao_scheduler PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(laoyao_runtime STATIC
+    csrc/runtime/instance_runtime.cpp
+)
+target_link_libraries(laoyao_runtime PUBLIC laoyao_scheduler laoyao_request_server Threads::Threads)
+set_target_properties(laoyao_runtime PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(laoyao-infer csrc/main.cpp)
-target_link_libraries(laoyao-infer PRIVATE laoyao_config laoyao_request_server laoyao_scheduler)
+target_link_libraries(laoyao-infer PRIVATE laoyao_config laoyao_runtime)
 set_target_properties(laoyao-infer PROPERTIES CXX_EXTENSIONS OFF)
 
 if(BUILD_TESTING)
@@ -41,6 +47,11 @@ if(BUILD_TESTING)
     add_executable(scheduler_step_test tests/scheduler/scheduler_step_test.cpp)
     target_link_libraries(scheduler_step_test PRIVATE laoyao_scheduler)
     add_test(NAME scheduler.step COMMAND scheduler_step_test)
+
+    add_executable(runtime_test tests/runtime/runtime_test.cpp)
+    target_link_libraries(runtime_test PRIVATE laoyao_runtime)
+    add_test(NAME runtime.instance COMMAND runtime_test)
+    set_tests_properties(runtime.instance PROPERTIES TIMEOUT 30)
 
     add_executable(request_test tests/scheduler/request/active_request_test.cpp)
     target_link_libraries(request_test PRIVATE laoyao_request)
