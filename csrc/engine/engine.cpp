@@ -53,6 +53,7 @@ void Engine::submit(const StepPlan& plan, const KVManager& kv_manager) {
     record_channel_error();
     if (!fatal_error_) dispatch_safe(pipeline_->plan_step(plan, kv_manager));
     pending_steps_.push_back(std::move(pending));
+    in_flight_count_.store(pending_steps_.size(), std::memory_order_release);
 }
 
 void Engine::submit_cleanup(std::uint64_t step_id, std::span<const std::string> finished_ids) {
@@ -89,6 +90,7 @@ std::optional<StepResult> Engine::poll_result() {
     if (const auto it = ready_outputs_.find(next_step_id); it != ready_outputs_.end()) {
         auto pending = std::move(pending_steps_.front());
         pending_steps_.pop_front();
+        in_flight_count_.store(pending_steps_.size(), std::memory_order_release);
         auto out = std::move(it->second);
         ready_outputs_.erase(it);
         return normalize_output(pending, std::move(out));
@@ -97,6 +99,7 @@ std::optional<StepResult> Engine::poll_result() {
     if (fatal_error_) {
         auto pending = std::move(pending_steps_.front());
         pending_steps_.pop_front();
+        in_flight_count_.store(pending_steps_.size(), std::memory_order_release);
         return make_failed_result(pending);
     }
     return std::nullopt;

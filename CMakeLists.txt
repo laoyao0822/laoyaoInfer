@@ -32,8 +32,12 @@ add_library(laoyao_engine STATIC
     csrc/engine/planner/kv_delta_planner.cpp
     csrc/engine/planner/step_plan_pipeline.cpp
     csrc/engine/worker_channel/in_process_worker_channel.cpp
+    csrc/engine/worker_channel/wire_codec.cpp
 )
-target_link_libraries(laoyao_engine PUBLIC laoyao_scheduler laoyao_kv_manager)
+if(UNIX)
+    target_sources(laoyao_engine PRIVATE csrc/engine/worker_channel/ipc_worker_channel.cpp)
+endif()
+target_link_libraries(laoyao_engine PUBLIC laoyao_scheduler laoyao_kv_manager Threads::Threads)
 set_target_properties(laoyao_engine PROPERTIES CXX_EXTENSIONS OFF)
 
 add_library(laoyao_runtime STATIC
@@ -86,6 +90,13 @@ if(BUILD_TESTING)
     set_tests_properties(scheduler.request_io PROPERTIES TIMEOUT 30)
 
     if(UNIX)
+        add_executable(ipc_worker_channel_test tests/engine/ipc_worker_channel_test.cpp)
+        target_link_libraries(ipc_worker_channel_test PRIVATE laoyao_runtime laoyao_request_proto)
+        add_test(NAME engine.ipc_worker COMMAND ipc_worker_channel_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/python"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/fake_worker.py")
+        set_tests_properties(engine.ipc_worker PROPERTIES TIMEOUT 30)
+
         add_executable(scheduler_test tests/scheduler/scheduler_test.cpp)
         target_link_libraries(scheduler_test PRIVATE laoyao_request_proto)
         add_dependencies(scheduler_test laoyao-infer)

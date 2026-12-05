@@ -7,6 +7,7 @@
 #include "kv_manager/kv_layout.h"
 #include "scheduler/plan/step_plan.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -58,7 +59,7 @@ public:
     [[nodiscard]] bool started() const { return started_; }
     [[nodiscard]] bool healthy() const { return !error().has_value(); }
     [[nodiscard]] std::optional<std::string> error() const;
-    [[nodiscard]] std::size_t in_flight_count() const { return pending_steps_.size(); }
+    [[nodiscard]] std::size_t in_flight_count() const { return in_flight_count_.load(std::memory_order_acquire); }
 
 private:
     struct ExpectedItem {
@@ -82,6 +83,7 @@ private:
     PlannerFactory planner_factory_;
     std::optional<StepPlanPipeline> pipeline_;
     std::deque<PendingStep> pending_steps_;
+    std::atomic<std::size_t> in_flight_count_{0};
     std::unordered_map<std::uint64_t, WorkerOutput> ready_outputs_;
     std::optional<std::string> fatal_error_;
     bool started_ = false;

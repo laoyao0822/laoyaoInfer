@@ -1,0 +1,402 @@
+"""Compact little-endian binary wire codec matching csrc/engine/worker_channel/wire_codec.{h,cpp}."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import IntEnum
+import socket
+import struct
+from typing import Optional, Sequence, Union
+
+FRAME_HEADER_BYTES = 5
+MAX_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024
+
+
+class MsgType(IntEnum):
+    HANDSHAKE_PROBE = 1
+    INIT_KV = 2
+    INIT_ACK = 3
+    EXEC_PLAN = 4
+    EXEC_OUTPUT = 5
+    SHUTDOWN = 6
+
+
+class CacheGroupKind(IntEnum):
+    FULL = 0
+    SWA = 1
+    LINEAR_STATE = 2
+
+
+class ExecutionKind(IntEnum):
+    PREFILL = 0
+    DECODE = 1
+    CLEANUP = 2
+    DUMMY = 3
+
+
+@dataclass
+class CacheGroupSpec:
+    kind: CacheGroupKind = CacheGroupKind.FULL
+    window_tokens: int = 0
+    checkpoint_interval: int = 0
+
+
+@dataclass
+class LocalPoolSpec:
+    local_pool_id: int = 0
+    available_blocks: int = 0
+    group_indices: list[int] = field(default_factory=list)
+
+
+@dataclass
+class WorkerSpec:
+    rank: int = 0
+    page_size: int = 0
+    groups: list[CacheGroupSpec] = field(default_factory=list)
+    pools: list[LocalPoolSpec] = field(default_factory=list)
+
+
+@dataclass
+class LocalPoolAllocation:
+    local_pool_id: int = 0
+    num_blocks: int = 0
+
+
+@dataclass
+class KVInitPlan:
+    rank: int = 0
+    cache_namespace: str = ""
+    page_size: int = 0
+    pools: list[LocalPoolAllocation] = field(default_factory=list)
+
+
+@dataclass
+class InitAck:
+    ok: bool = True
+    error: str = ""
+
+
+@dataclass
+class FullSlotDelta:
+    appended_pages: list[int] = field(default_factory=list)
+
+
+@dataclass
+class SwaSlotDelta:
+    slot_base: int = 0
+    appended_pages: list[int] = field(default_factory=list)
+
+
+@dataclass
+class LinearStateDelta:
+    working_slot: Optional[int] = None
+    restore_from: Optional[int] = None
+    clear_restore_from: bool = False
+
+
+SlotDeltaPayload = Union[FullSlotDelta, SwaSlotDelta, LinearStateDelta]
+
+
+@dataclass
+class GroupSlotDelta:
+    local_group_id: int = 0
+    local_pool_id: int = 0
+    payload: SlotDeltaPayload = field(default_factory=FullSlotDelta)
+
+
+@dataclass
+class NewRequestExec:
+    request_id: str = ""
+    prompt_token_ids: list[int] = field(default_factory=list)
+    max_new_tokens: int = 0
+    eos_token_ids: list[int] = field(default_factory=list)
+    begin: int = 0
+    end: int = 0
+    sample: bool = False
+    slots: list[GroupSlotDelta] = field(default_factory=list)
+
+
+@dataclass
+class CachedRequestExec:
+    request_id: str = ""
+    begin: int = 0
+    end: int = 0
+    sample: bool = False
+    slot_deltas: list[GroupSlotDelta] = field(default_factory=list)
+
+
+@dataclass
+class ExecutionPlan:
+    step_id: int = 0
+    rank: int = 0
+    kind: ExecutionKind = ExecutionKind.PREFILL
+    new_requests: list[NewRequestExec] = field(default_factory=list)
+    cached_requests: list[CachedRequestExec] = field(default_factory=list)
+    finished_request_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class WorkerItemOutput:
+    request_id: str = ""
+    confirmed_end: int = 0
+    output_tokens: list[int] = field(default_factory=list)
+    failed: bool = False
+
+
+@dataclass
+class WorkerOutput:
+    step_id: int = 0
+    rank: int = 0
+    items: list[WorkerItemOutput] = field(default_factory=list)
+
+
+class _Writer:
+    def __init__(self, msg_type: MsgType) -> None:
+        self._msg_type = msg_type
+        self._chunks: list[bytes] = []
+
+    def u8(self, v: int) -> None:
+        self._chunks.append(struct.pack("<B", v))
+
+    def flag(self, v: bool) -> None:
+        self.u8(1 if v else 0)
+
+    def u32(self, v: int) -> None:
+        self._chunks.append(struct.pack("<I", v))
+
+    def u64(self, v: int) -> None:
+        self._chunks.append(struct.pack("<Q", v))
+
+    def s(self, v: str) -> None:
+        raw = v.encode("utf-8")
+        self.u32(len(raw))
+        if raw:
+            self._chunks.append(raw)
+
+    def i32_vec(self, vals: Sequence[int]) -> None:
+        n = len(vals)
+        self.u32(n)
+        if n:
+            self._chunks.append(struct.pack(f"<{n}i", *vals))
+
+    def u32_vec(self, vals: Sequence[int]) -> None:
+        n = len(vals)
+        self.u32(n)
+        if n:
+            self._chunks.append(struct.pack(f"<{n}I", *vals))
+
+    def finish(self) -> bytes:
+        payload = b"".join(self._chunks)
+        if len(payload) > MAX_FRAME_PAYLOAD_BYTES:
+            raise ValueError("wire frame exceeds maximum payload size")
+        return struct.pack("<IB", len(payload), int(self._msg_type)) + payload
+
+
+class _Reader:
+    def __init__(self, payload: bytes | memoryview) -> None:
+        self._buf = memoryview(payload)
+        self._pos = 0
+
+    def _require(self, n: int) -> None:
+        if n > len(self._buf) - self._pos:
+            raise ValueError("truncated wire frame")
+
+    def u8(self) -> int:
+        self._require(1)
+        val = self._buf[self._pos]
+        self._pos += 1
+        return val
+
+    def flag(self) -> bool:
+        val = self.u8()
+        if val > 1:
+            raise ValueError("invalid bool byte in wire frame")
+        return val == 1
+
+    def u32(self) -> int:
+        self._require(4)
+        (val,) = struct.unpack_from("<I", self._buf, self._pos)
+        self._pos += 4
+        return val
+
+    def u64(self) -> int:
+        self._require(8)
+        (val,) = struct.unpack_from("<Q", self._buf, self._pos)
+        self._pos += 8
+        return val
+
+    def opt_u64(self) -> Optional[int]:
+        return self.u64() if self.flag() else None
+
+    def s(self) -> str:
+        n = self.u32()
+        self._require(n)
+        raw = bytes(self._buf[self._pos : self._pos + n])
+        self._pos += n
+        return raw.decode("utf-8")
+
+    def i32_vec(self) -> list[int]:
+        n = self.u32()
+        self._require(n * 4)
+        vals = list(struct.unpack_from(f"<{n}i", self._buf, self._pos)) if n else []
+        self._pos += n * 4
+        return vals
+
+    def u64_vec(self) -> list[int]:
+        n = self.u32()
+        self._require(n * 8)
+        vals = list(struct.unpack_from(f"<{n}Q", self._buf, self._pos)) if n else []
+        self._pos += n * 8
+        return vals
+
+    def expect_eof(self) -> None:
+        if self._pos != len(self._buf):
+            raise ValueError("trailing bytes in wire frame")
+
+
+def _read_slot_deltas(r: _Reader) -> list[GroupSlotDelta]:
+    n = r.u32()
+    out: list[GroupSlotDelta] = []
+    for _ in range(n):
+        local_group_id = r.u32()
+        local_pool_id = r.u32()
+        tag = r.u8()
+        if tag == 0:
+            payload: SlotDeltaPayload = FullSlotDelta(r.u64_vec())
+        elif tag == 1:
+            payload = SwaSlotDelta(r.u64(), r.u64_vec())
+        elif tag == 2:
+            payload = LinearStateDelta(r.opt_u64(), r.opt_u64(), r.flag())
+        else:
+            raise ValueError(f"invalid GroupSlotDelta payload tag: {tag}")
+        out.append(GroupSlotDelta(local_group_id, local_pool_id, payload))
+    return out
+
+
+def encode_worker_spec(spec: WorkerSpec) -> bytes:
+    w = _Writer(MsgType.HANDSHAKE_PROBE)
+    w.u32(spec.rank)
+    w.u32(spec.page_size)
+    w.u32(len(spec.groups))
+    for g in spec.groups:
+        w.u8(int(g.kind))
+        w.u64(g.window_tokens)
+        w.u64(g.checkpoint_interval)
+    w.u32(len(spec.pools))
+    for p in spec.pools:
+        w.u32(p.local_pool_id)
+        w.u64(p.available_blocks)
+        w.u32_vec(p.group_indices)
+    return w.finish()
+
+
+def encode_init_ack(ack: InitAck) -> bytes:
+    w = _Writer(MsgType.INIT_ACK)
+    w.flag(ack.ok)
+    w.s(ack.error)
+    return w.finish()
+
+
+def encode_worker_output(output: WorkerOutput) -> bytes:
+    w = _Writer(MsgType.EXEC_OUTPUT)
+    w.u64(output.step_id)
+    w.u32(output.rank)
+    w.u32(len(output.items))
+    for item in output.items:
+        w.s(item.request_id)
+        w.u64(item.confirmed_end)
+        w.i32_vec(item.output_tokens)
+        w.flag(item.failed)
+    return w.finish()
+
+
+def decode_kv_init_plan(payload: bytes | memoryview) -> KVInitPlan:
+    r = _Reader(payload)
+    rank = r.u32()
+    cache_namespace = r.s()
+    page_size = r.u32()
+    n = r.u32()
+    pools = [LocalPoolAllocation(r.u32(), r.u64()) for _ in range(n)]
+    r.expect_eof()
+    return KVInitPlan(rank, cache_namespace, page_size, pools)
+
+
+def decode_execution_plan(payload: bytes | memoryview) -> ExecutionPlan:
+    r = _Reader(payload)
+    step_id = r.u64()
+    rank = r.u32()
+    kind = ExecutionKind(r.u8())
+
+    n_new = r.u32()
+    new_requests: list[NewRequestExec] = []
+    for _ in range(n_new):
+        new_requests.append(
+            NewRequestExec(
+                request_id=r.s(),
+                prompt_token_ids=r.i32_vec(),
+                max_new_tokens=r.u64(),
+                eos_token_ids=r.i32_vec(),
+                begin=r.u64(),
+                end=r.u64(),
+                sample=r.flag(),
+                slots=_read_slot_deltas(r),
+            )
+        )
+
+    n_cached = r.u32()
+    cached_requests: list[CachedRequestExec] = []
+    for _ in range(n_cached):
+        cached_requests.append(
+            CachedRequestExec(
+                request_id=r.s(),
+                begin=r.u64(),
+                end=r.u64(),
+                sample=r.flag(),
+                slot_deltas=_read_slot_deltas(r),
+            )
+        )
+
+    n_fin = r.u32()
+    finished_ids = [r.s() for _ in range(n_fin)]
+    r.expect_eof()
+    return ExecutionPlan(step_id, rank, kind, new_requests, cached_requests, finished_ids)
+
+
+class IpcSocket:
+    """Thin framed socket wrapper over the inherited AF_UNIX socketpair fd."""
+
+    def __init__(self, fd: int) -> None:
+        self._sock = socket.socket(fileno=fd)
+
+    def send_frame(self, frame: bytes) -> None:
+        self._sock.sendall(frame)
+
+    def _recv_exact(self, n: int) -> Optional[bytes]:
+        if n == 0:
+            return b""
+        buf = bytearray(n)
+        view = memoryview(buf)
+        got = 0
+        while got < n:
+            chunk = self._sock.recv_into(view[got:])
+            if chunk == 0:
+                if got == 0:
+                    return None
+                raise EOFError("unexpected EOF mid-frame")
+            got += chunk
+        return bytes(buf)
+
+    def recv_frame(self) -> Optional[tuple[MsgType, bytes]]:
+        hdr = self._recv_exact(FRAME_HEADER_BYTES)
+        if hdr is None:
+            return None
+        payload_len, msg_type_raw = struct.unpack("<IB", hdr)
+        if payload_len > MAX_FRAME_PAYLOAD_BYTES:
+            raise ValueError(f"frame payload exceeds limit: {payload_len}")
+        payload = self._recv_exact(payload_len)
+        if payload is None:
+            raise EOFError("unexpected EOF reading frame payload")
+        return MsgType(msg_type_raw), payload
+
+    def close(self) -> None:
+        self._sock.close()
