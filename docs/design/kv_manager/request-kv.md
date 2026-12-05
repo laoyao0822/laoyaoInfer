@@ -1,6 +1,9 @@
 # RequestKV 请求账本
 
-每条活跃请求在本地实例对应一份 `RequestKV`，由 `KVManager` 按 `request_id` 持有和更新，对外仅通过 `find_request()` 只读可见。各缓存组（Full / SWA / KDA）的块表形态、复用方式和裁剪规则统一由 `components/` 下的组件各自承担，`RequestKV` 与 `KVManager` 不做类型分支。[RequestKV 接口](../../../csrc/kv_manager/request_kv.h) · [组件定义](../../../csrc/kv_manager/components/cache_group.h)
+> **这篇文档讲什么**：每条活跃请求在本地实例上的 KV 块表结构，以及 Full / SWA / KDA 三类缓存组的运行态差异。  
+> **核心设计**：所有组件差异全部收敛在 `components/` 下，`RequestKV` 与 `KVManager` 不做类型分支；请求侧独立持有物理页引用，对外只读暴露给 Engine 按 rank 生成块表增量。
+
+每条活跃请求在本地实例对应一份 `RequestKV`，由 `KVManager` 按 `request_id` 持有和更新，对外仅通过 `find_request()` 只读可见。[RequestKV 接口](../../../csrc/kv_manager/request_kv.h) · [组件定义](../../../csrc/kv_manager/components/cache_group.h)
 
 ## 三类缓存组的运行态规则
 
@@ -12,9 +15,9 @@
 
 ## 核心原则
 
-- **请求侧独立引用**：进入 `RequestKV` 的每份物理页（共享命中页、新分配尾页、KDA 可写槽及未消费的初态快照）均独立持有 1 份物理引用，裁剪或请求退出时由 `KVManager` 统一归还，不依赖 `PrefixPin` 续命。
+- **请求侧独立引用**：进入 `RequestKV` 的每份物理页均独立持有 1 份物理引用，裁剪或请求退出时由 `KVManager` 统一归还，不依赖 `PrefixPin` 续命。
 - **流水线安全**：GPU 执行第 `N` 步时，CPU 可为第 `N+1` 步调用 `prepare()` 扩展块表；未确认的窗口页和 KDA 初态快照保持存活，直到 GPU 回报 `confirm()` 推进已确认进度后才裁剪释放。
-- **增量归属 Engine**：`RequestKV` 只维护当前真实块表（纯只读查询）。各 rank Worker 的块表增量由 Engine 结合本 rank 已下发进度自行计算，不把跨进程同步状态耦合进 `KVManager`。[KV 总体设计](kv-cache.md)
+- **增量归属 Engine**：`RequestKV` 只维护当前真实块表。各 rank Worker 的块表增量由 Engine 结合本 rank 已下发进度自行计算，不把跨进程同步状态耦合进 `KVManager`。[KV 总体设计](kv-cache.md)
 
 ## 单步闭环
 

@@ -1,23 +1,23 @@
 # PendingKV 待发布租约
 
-`KVManager::exchange(requests, completions, released)` 是 Scheduler 的批量交接入口。每轮先处理生产回报，再归还请求引用，最后办理新申请。返回的 `accepted` 与回报一一对应，`grants` 与申请一一对应。[KVManager 接口](../../../csrc/kv_manager/kv_manager.h)
+> **这篇文档讲什么**：异步 KV 传输或同批并发前缀去重时，如何协调唯一生产者、共享等待方与失败回滚。  
+> **核心设计**：通过 `KVManager::exchange()` 统一颁发 `PendingKV` 租约，同一页和缓存组只登记唯一生产者，完成凭原租约发布、失败或租约销毁自动级联撤销下游。
+
+`KVManager::exchange(requests, completions, released)` 是调度边界的批量交接入口：每轮先结算生产回报，再释放退出请求，最后办理新申请。[KVManager 接口](../../../csrc/kv_manager/kv_manager.h) · [PendingKV 接口](../../../csrc/kv_manager/kv_lease/pending_kv.h)
 
 ## 申请与生产权
 
-每条申请带请求 ID 和从起点计数、只追加的 token 序列。`matched_tokens` 是所有必需缓存组均可恢复的前缀长度，命中时 `pin` 保护这段前缀。申请还可以列出需要的目标页或状态快照，每项指定缓存组和页末。`after` 指出本次列表中哪些较早的目标是这项生产的输入。独立传输可以留空。
-
-有显式目标时，`pending` 按申请顺序提供每一段。通过 `(*pending)[i]` 读取状态，通过 `pending->produces(i)` 判断本租约是否取得这一段的生产权。[PendingKV 接口](../../../csrc/kv_manager/kv_lease/pending_kv.h)
+申请除了 `request_id` 和只追加的 `token_ids`，还可列出显式目标槽位（缓存组、页末及前置依赖下标 `after`）。每个目标按顺序对应 `PendingKV` 中的一段：
 
 | 目标情况 | 申请结果 |
 | --- | --- |
-| 已在本地发布 | 段为 `Ready`，持有这一槽位的 `PrefixPin`。即使其他组仍缺失，这一组的资源也可单独读取。 |
-| 同一页哈希和缓存组已有生产者 | 申请者引用同一段和同一个 `production_id`，可以看到它的进度。 |
-| 首次登记 | 当前租约取得该段生产权。`inputs` 引用已解析的前置段，生产期间持续保护它们。 |
+| 已在本地发布 | 段直接为 `Ready`，持有该槽位 `PrefixPin`，可单独读取 |
+| 同一页哈希和缓存组已有生产者 | 共享同一段与同一 `production_id`（`produces == false`），订阅其进度 |
+| 首次登记 | 当前租约取得唯一生产权（`produces == true`），并持续保护前置输入段 |
 
-例如 A、B 的前 12 个 token 相同，之后分叉。两者都可引用传入 `[8, 12)` 的任务 T。把该页列为两条分支的输入后，Scheduler 可以从两个租约看到相同的 T，以及各自负责的下一页。每段编号独立于 step，同一次传输可携带多个目标。
+例如 A、B 前 12 个 token 相同之后分叉，两者都可依赖传入 `[8, 12)` 的同一任务 T，并在各自租约里分别负责分叉后的下一页。
 
-## 回报与归还
+## 回报、失败与归还
 
-Scheduler 在实例控制线程持有租约，从登记任务起一直保留到计算或传输收尾。已入选且前置输入都就绪的段可以交给执行方。回报按依赖顺序提交，每项用**原生产租约、段下标、物理页列表**指定一个实际写完的槽位。`KVManager` 调用 `PrefixManager::publish_and_pin` 发布并取得 pin，共享该段的读方立即可见 `Ready`。回报被拒绝时，提交方保留物理页引用。
-
-生产失败或已确认停止时，用空物理页列表结束对应段。`KVManager` 会将直接或间接依赖该段的在途下游段一并转为 `Failed` 并撤销生产登记，避免新请求挂接到已失效的生产上。请求取消或本步不续期 `targets` 时只归还管理器侧引用，仍在途的任务保留自己的原生产租约。最后一份生产租约归还时，尚未交接的段转为 `Failed` 并级联撤销下游登记。所有租约的读取、更新和归还都在控制线程进行。[KV 总体设计](kv-cache.md)
+- **完成回报**：异步任务从发起起持有原 `PendingKV` 租约，完成后按依赖顺序提交 `Completion{lease, segment, pages}`。`KVManager` 校验原生产租约后调用 `publish_and_pin` 发布，共享读方立即可见 `Ready`；回报被拒绝时物理页引用仍归提交方。
+- **失败与级联撤销**：任务失败时提交空物理页列表，或最后一份生产租约归还析构时，未交接的段自动转为 `Failed` 并级联撤销所有下游在途依赖，避免新请求挂接到失效任务。所有租约读写均在实例控制线程进行。[KV 总体设计](kv-cache.md)

@@ -1,15 +1,18 @@
 # StepPlan 与在途步追踪
 
-Scheduler 生成硬件无关的逻辑 `StepPlan` 交给 Engine 异步执行，Engine 汇总各 rank 执行情况后以 `StepResult` 交回 Scheduler。物理块表与 rank 映射不包含在 `StepPlan` 中，由 Engine 通过 `KVManager::find_request()` 读取并按 rank 生成增量。[单步调度](scheduler-step.md) · [请求账本](../kv_manager/request-kv.md)
+> **这篇文档讲什么**：Scheduler 与 Engine 之间的逻辑计划/回包协议，以及异步流水线下的在途状态追踪。  
+> **核心设计**：`StepPlan` 与 `StepResult` 保持硬件无关（不含物理块表与 rank 映射）；`InFlightSteps` 按 FIFO 追踪在途步，提供续排起点、安全释放门禁与 Draining 自动过滤丢弃。
+
+Scheduler 生成硬件无关的逻辑 `StepPlan` 交给 Engine 异步执行，Engine 汇总各 rank 结果后以 `StepResult` 交回 Scheduler。物理块表与 rank 映射由 Engine 通过 `KVManager::find_request()` 读取并按 rank 生成增量。[单步调度](scheduler-step.md) · [请求账本](../kv_manager/request-kv.md)
 
 ## 逻辑计划与执行回包
 
-- **`StepPlan`**：描述单步调度的逻辑批次，包含递增的 `step_id`、本步类型（Prefill / Decode）及每条入选请求的计算区间 `[begin, end)` 与是否采样输出（Prefill 末块和 Decode 步采样，中间 chunk 不采样）。
+- **`StepPlan`**：描述单步逻辑批次，包含递增的 `step_id`、本步类型（Prefill / Decode）及每条入选请求的计算区间 `[begin, end)` 与是否采样输出（Prefill 末块和 Decode 步采样，中间 chunk 不采样）。
 - **`StepResult`**：按提交顺序返回对应 `step_id` 的执行结果，每条请求携带实际确认完成的 KV 终点 `confirmed_end`、采样出的新 token 列表和失败标记。
 
 ## 流水线与在途步追踪
 
-在 `max_in_flight_steps` 上限内，GPU 执行第 `N` 步期间 Scheduler 可提前提交第 `N+1` 步；`InFlightSteps` 负责维护所有尚未回报的在途计划与每条请求的在途状态：[计划接口](../../../csrc/scheduler/plan/step_plan.h) · [在途追踪](../../../csrc/scheduler/in_flight_steps.h)
+在 `max_in_flight_steps` 上限内，GPU 执行第 `N` 步期间 Scheduler 可提前提交第 `N+1` 步；`InFlightSteps` 维护所有未回报的在途计划与请求在途状态：[计划接口](../../../csrc/scheduler/plan/step_plan.h) · [在途追踪](../../../csrc/scheduler/in_flight_steps.h)
 
 ```mermaid
 flowchart LR
@@ -17,6 +20,6 @@ flowchart LR
     Q --> C["complete(StepResult)<br/>按序核对队首 · 归零后放行释放"]
 ```
 
-- **续排起点**：请求存在在途步时，下一份流水线计划从其已提交的最远终点衔接，避免重复排程。
-- **安全释放门禁**：取消、结束或失败的请求须等其全部在途步回报归零后，才能通知 `KVManager` 释放物理页并移出活跃表。
-- **收尾丢弃（Draining）**：第 `N` 步命中 EOS / 长度上限、出现失败或仅部分确认（`confirmed_end < end`）时，若该请求仍有第 `N+1` 步在途，标记其进入收尾态——暂停新排程，第 `N+1` 步回包自动过滤丢弃，待在途归零后再释放资源或从实际已确认位置续算。[请求进度与 KV 范围](request/request.md#进度归属)
+- **续排起点**：存在在途步时，下一份流水线计划从已提交最远终点衔接，避免重复排程。
+- **安全释放门禁**：取消、结束或失败的请求须等全部在途步归零后，才能通知 `KVManager` 释放物理页并移出活跃表。
+- **收尾丢弃（Draining）**：第 `N` 步命中 EOS / 长度上限、出现失败或仅部分确认（`confirmed_end < end`）时，若仍有第 `N+1` 步在途，标记收尾态——暂停新排程，第 `N+1` 步回包自动过滤丢弃，归零后再释放资源或从实际已确认位置续算。[请求进度与 KV 范围](request/request.md#进度归属)

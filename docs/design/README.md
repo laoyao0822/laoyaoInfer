@@ -1,0 +1,33 @@
+# laoyaoInfer 设计文档导航
+
+> **这篇文档讲什么**：全仓设计文档的模块分层与阅读入口。  
+> **核心设计**：按 `config → runtime → scheduler / kv_manager / engine / kv_transfer` 分层解耦，每个模块只暴露请求级或逻辑级边界，互不侵入内部实现。
+
+```mermaid
+flowchart TD
+    CFG["config · ServerArgs 启动配置"] --> RT["runtime · InstanceRuntime 实例运行时与事件循环"]
+    RT --> IO["scheduler/request · RequestIO / ActiveRequest"]
+    RT --> SCH["scheduler · 单步调度 / StepPlan / InFlightSteps"]
+    SCH --> KV["kv_manager · RequestKV / PrefixManager / KVAllocator"]
+    RT --> ENG["engine（待接入）· 执行计划与 Worker 调度"]
+    ENG -.只读块表.-> KV
+    RT --> XFER["kv_transfer（待接入）· 跨节点 KV 搬运"]
+```
+
+## 文档清单
+
+| 模块 | 文档 | 一句话说明 |
+| --- | --- | --- |
+| **config** | [server-args.md](config/server-args.md) | 启动参数分组定义、CLI/YAML/ENV 解析与兼容性校验 |
+| **runtime** | [instance-runtime.md](runtime/instance-runtime.md) | 实例模块装配、多源粘性唤醒循环与优雅停机顺序 |
+| **scheduler** | [scheduler-step.md](scheduler/scheduler-step.md) | 单步调度主流程、组批取页与双步重叠时序 |
+| | [scheduling-policy.md](scheduler/scheduling-policy.md) | 选批接口与动态截短 FCFS 策略 |
+| | [step-plan.md](scheduler/step-plan.md) | 逻辑 `StepPlan`/`StepResult` 与 `InFlightSteps` 在途追踪 |
+| | [request.md](scheduler/request/request.md) | `ActiveRequest` 生命周期状态机与进度归属 |
+| | [request-io.md](scheduler/request/request-io.md) | gRPC `RequestServer` 与 `RequestIO` 双向收发队列 |
+| **kv_manager** | [kv-cache.md](kv_manager/kv-cache.md) | 本地 KV Cache 总体分层、对外 6 个接口与主链路 |
+| | [request-kv.md](kv_manager/request-kv.md) | 每条请求的 `RequestKV` 账本与 Full/SWA/KDA 组件规则 |
+| | [prefix-manager.md](kv_manager/prefix-manager.md) | 链式 SHA-256 前缀索引、跨组件匹配与按组淘汰 |
+| | [kv-allocator.md](kv_manager/kv-allocator.md) | 多物理池原子预留、页号分配与引用计数归还 |
+| | [prefix-pin.md](kv_manager/prefix-pin.md) | `PrefixPin` 就绪前缀租约与托管释放规则 |
+| | [pending-kv.md](kv_manager/pending-kv.md) | `PendingKV` 异步/共享生产租约与级联失败撤销 |

@@ -1,0 +1,33 @@
+# InstanceRuntime 实例运行时
+
+> **这篇文档讲什么**：单个推理实例如何装配各子模块、用空闲唤醒驱动控制线程，并在收到停机信号时安全收尾。  
+> **核心设计**：由 `csrc/runtime/` 统一持有实例级组件与控制循环，`Scheduler` 与 `Engine` 彼此解耦；通过多源粘性 `WakeupSignal` 消除空转且杜绝丢唤醒竞态。
+
+## 模块装配
+
+`InstanceRuntime` 按无环依赖顺序持有实例组件：`WakeupSignal` → `RequestIO` → `RequestServer` → `Scheduler`（后续接入 `KVManager`、`Engine`、`TransferManager` 时直接在此装配，不侵入各子模块）。
+
+```mermaid
+flowchart LR
+    IO["RequestIO / RequestServer"] -.notify.-> W["WakeupSignal<br/>多源粘性唤醒"]
+    ENG["Engine / Transfer（后续）"] -.notify.-> W
+    SIG["SIGINT / SIGTERM"] -.stop.-> W
+    W --> LOOP["InstanceRuntime 控制线程循环"]
+    LOOP --> S["Scheduler<br/>apply_result() / step()"]
+```
+
+## 空闲等待与防丢唤醒
+
+控制线程采用**先清标记、再推进、无活才睡**的循环顺序：
+
+1. 调用 `clear()` 清空上一轮的唤醒标记；
+2. 消费已返回的 `StepResult`（接入 `Engine` 后），再调用 `Scheduler::step()`；
+3. 若产出新的 `StepPlan` 则异步提交并直接进入下一轮；否则调用 `wait()` 挂起，直到任意外部事件触发 `notify()` 或 `stop()`。
+
+只要外部线程在 `clear()` 之后调用 `notify()`，粘性标记会保证 `wait()` 立即返回，不会丢失唤醒；空闲期间控制线程挂起零空转。
+
+## 启停与优雅收尾
+
+1. **启动**：`start()` 启动 `RequestServer` 监听并挂接唤醒回调；`run()` 在主控线程进入事件循环。
+2. **停机**：信号线程通过 POSIX `sigwait` 捕获 `SIGINT`/`SIGTERM` 后只调用 `stop()` 唤醒控制循环，不跨线程操作 `RequestServer`。
+3. **收尾**：控制循环退出后，主控线程依次调用 `RequestServer::stop()`（结束在途 RPC 并补发断线取消）、补跑最后一轮 `Scheduler::step()` 排空取消收尾，随后干净退出进程。[单步调度](../scheduler/scheduler-step.md) · [请求收发](../scheduler/request/request-io.md)
