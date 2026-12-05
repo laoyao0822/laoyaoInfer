@@ -1,9 +1,17 @@
 #include "../scheduler/check.h"
+#include "engine/worker_channel/in_process_worker_channel.h"
+#include "request_service.grpc.pb.h"
 #include "runtime/instance_runtime.h"
 #include "runtime/wakeup_signal.h"
 
+#include <grpcpp/create_channel.h>
+#include <grpcpp/security/credentials.h>
+
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -13,11 +21,13 @@ namespace {
 
 using namespace std::chrono_literals;
 
-GatewayRequest make_request(std::string id, std::vector<TokenId> prompt) {
+GatewayRequest make_request(std::string id, std::vector<TokenId> prompt, std::size_t max_new_tokens = 4,
+                            std::vector<TokenId> eos = {}) {
     GatewayRequest req;
     req.request_id = std::move(id);
     req.prompt_token_ids = std::move(prompt);
-    req.max_new_tokens = 4;
+    req.max_new_tokens = max_new_tokens;
+    req.eos_token_ids = std::move(eos);
     return req;
 }
 
@@ -28,6 +38,24 @@ std::vector<RequestOutput> wait_for_outputs(RequestIO& io) {
         std::this_thread::sleep_for(2ms);
     }
     return {};
+}
+
+template <class Predicate>
+bool wait_until(Predicate&& pred) {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(2ms);
+    }
+    return pred();
+}
+
+std::vector<WorkerSpec> make_tp2_specs() {
+    const std::vector<CacheGroupSpec> groups{{.kind = CacheGroupKind::Full}};
+    return {
+        {0, 4, groups, {{0, 16, {0}}}},
+        {1, 4, groups, {{0, 16, {0}}}},
+    };
 }
 
 void wakeup_signal_preserves_sticky_notify_and_wakes_waiter() {
@@ -94,11 +122,224 @@ void runtime_drains_final_cancellation_on_stop() {
     CHECK(runtime.scheduler().step_count() == 1);
 }
 
+// 验证 Engine 接入 InstanceRuntime：两段 Chunked Prefill 采样交接并在空轮自动下发 Cleanup。
+void runtime_with_engine_runs_chunked_prefill_and_cleanup() {
+    ServerArgs args;
+    args.listen_address = "127.0.0.1:0";
+    args.role = InstanceRole::Prefill;
+    args.scheduler.chunked_prefill_size = 4;
+    args.scheduler.max_batch_tokens = 4;
+    args.parallel.tp_size = 2;
+
+    std::atomic<int> prefill_steps{0};
+    std::atomic<int> cleanup_steps{0};
+    std::mutex mu;
+    std::vector<std::string> cleaned_ids;
+
+    auto channel = std::make_unique<InProcessWorkerChannel>(make_tp2_specs());
+    auto* ch = channel.get();
+    ch->set_dispatch_handler([&](std::span<const ExecutionPlan> plans) {
+        CHECK(plans.size() == 2);
+        const auto& p0 = plans[0];
+        if (p0.kind == ExecutionKind::Cleanup) {
+            {
+                std::lock_guard lock(mu);
+                cleaned_ids = p0.finished_request_ids;
+            }
+            cleanup_steps.fetch_add(1, std::memory_order_release);
+            return;
+        }
+        prefill_steps.fetch_add(1, std::memory_order_release);
+        WorkerOutput out{.step_id = p0.step_id, .rank = 0};
+        for (const auto& req : p0.new_requests) {
+            out.items.push_back({req.request_id, req.end, req.sample ? std::vector<TokenId>{42} : std::vector<TokenId>{}, false});
+        }
+        for (const auto& req : p0.cached_requests) {
+            out.items.push_back({req.request_id, req.end, req.sample ? std::vector<TokenId>{42} : std::vector<TokenId>{}, false});
+        }
+        ch->push_output(std::move(out));
+    });
+
+    InstanceRuntime runtime(args, std::move(channel), "rt-prefill");
+    runtime.start_engine();
+    CHECK(runtime.kv_manager() != nullptr && runtime.engine() != nullptr && runtime.engine()->started());
+
+    std::thread loop([&] { runtime.run(); });
+    CHECK(runtime.io().try_submit(make_request("req-p", {1, 2, 3, 4, 5, 6, 7, 8}, 4)));
+
+    std::vector<RequestOutput> collected;
+    CHECK(wait_until([&] {
+        auto batch = runtime.io().take_outputs();
+        collected.insert(collected.end(), batch.begin(), batch.end());
+        return !collected.empty() && collected.back().handoff_complete;
+    }));
+    CHECK(wait_until([&] { return cleanup_steps.load(std::memory_order_acquire) >= 1; }));
+
+    runtime.stop();
+    loop.join();
+
+    CHECK(prefill_steps.load(std::memory_order_acquire) == 2);
+    CHECK(collected.size() == 2);
+    CHECK(collected[0].request_id == "req-p" && collected[0].new_token_ids == std::vector<TokenId>{42} &&
+          !collected[0].handoff_complete);
+    CHECK(collected[1].request_id == "req-p" && collected[1].new_token_ids.empty() && collected[1].handoff_complete);
+    CHECK(cleaned_ids == std::vector<std::string>{"req-p"});
+    CHECK(runtime.scheduler().active_request_count() == 0);
+    CHECK(ch->is_shutdown());
+}
+
+// 验证 Engine 接入 InstanceRuntime：多步 Decode 流水线流式吐 token 直到 EOS 并完成清理。
+void runtime_with_engine_streams_decode_until_eos() {
+    ServerArgs args;
+    args.listen_address = "127.0.0.1:0";
+    args.role = InstanceRole::Decode;
+    args.scheduler.max_in_flight_steps = 2;
+    args.parallel.tp_size = 2;
+
+    std::atomic<int> decode_idx{0};
+    std::atomic<int> cleanup_steps{0};
+    const std::array<TokenId, 3> scripted_tokens{10, 20, 99};
+
+    auto channel = std::make_unique<InProcessWorkerChannel>(make_tp2_specs());
+    auto* ch = channel.get();
+    ch->set_dispatch_handler([&](std::span<const ExecutionPlan> plans) {
+        const auto& p0 = plans[0];
+        if (p0.kind == ExecutionKind::Cleanup) {
+            cleanup_steps.fetch_add(1, std::memory_order_release);
+            return;
+        }
+        WorkerOutput out{.step_id = p0.step_id, .rank = 0};
+        const auto idx = static_cast<std::size_t>(decode_idx.fetch_add(1, std::memory_order_relaxed));
+        const TokenId tok = idx < scripted_tokens.size() ? scripted_tokens[idx] : 99;
+        for (const auto& req : p0.new_requests) out.items.push_back({req.request_id, req.end, {tok}, false});
+        for (const auto& req : p0.cached_requests) out.items.push_back({req.request_id, req.end, {tok}, false});
+        ch->push_output(std::move(out));
+    });
+
+    InstanceRuntime runtime(args, std::move(channel), "rt-decode");
+    runtime.start_engine();
+    std::thread loop([&] { runtime.run(); });
+
+    CHECK(runtime.io().try_submit(make_request("req-d", {}, 5, {99})));
+
+    std::vector<TokenId> streamed_tokens;
+    std::optional<FinishReason> finish_reason;
+    CHECK(wait_until([&] {
+        for (const auto& out : runtime.io().take_outputs()) {
+            streamed_tokens.insert(streamed_tokens.end(), out.new_token_ids.begin(), out.new_token_ids.end());
+            if (out.finish_reason) finish_reason = out.finish_reason;
+        }
+        return finish_reason.has_value();
+    }));
+    CHECK(wait_until([&] { return cleanup_steps.load(std::memory_order_acquire) >= 1; }));
+
+    runtime.stop();
+    loop.join();
+
+    CHECK(streamed_tokens == (std::vector<TokenId>{10, 20, 99}));
+    CHECK(finish_reason == FinishReason::Eos);
+    CHECK(runtime.scheduler().active_request_count() == 0);
+}
+
+// 验证在途期间 Worker 崩溃：自动失败并回报给客户端，InstanceRuntime 自行退出不卡死。
+void runtime_exits_cleanly_and_fails_requests_on_worker_crash() {
+    ServerArgs args;
+    args.listen_address = "127.0.0.1:0";
+    args.role = InstanceRole::Prefill;
+    args.parallel.tp_size = 2;
+
+    std::atomic<bool> dispatched{false};
+    auto channel = std::make_unique<InProcessWorkerChannel>(
+        make_tp2_specs(), [&](std::span<const ExecutionPlan>) { dispatched.store(true, std::memory_order_release); });
+    auto* ch = channel.get();
+
+    InstanceRuntime runtime(args, std::move(channel), "rt-crash");
+    runtime.start_engine();
+    std::thread loop([&] { runtime.run(); });
+
+    CHECK(runtime.io().try_submit(make_request("req-c", {1, 2, 3, 4}, 4)));
+    CHECK(wait_until([&] { return dispatched.load(std::memory_order_acquire); }));
+
+    ch->report_error("simulated cuda crash");
+    // 不手动调用 runtime.stop()，控制循环应检测到崩溃后自行排空失败并退出。
+    loop.join();
+
+    const auto outputs = runtime.io().take_outputs();
+    CHECK(outputs.size() == 1 && outputs[0].request_id == "req-c" && outputs[0].finish_reason == FinishReason::Error);
+    CHECK(!runtime.engine()->healthy());
+    CHECK(ch->is_shutdown());
+}
+
+// 真实 gRPC 端到端闭环：gRPC 客户端 -> RequestServer -> Scheduler -> KVManager -> Engine -> Mock Worker -> 流式返回。
+void runtime_with_engine_serves_real_grpc_stream() {
+    namespace wire = laoyao::infer::v1;
+
+    ServerArgs args;
+    args.listen_address = "127.0.0.1:0";
+    args.role = InstanceRole::Decode;
+    args.scheduler.max_in_flight_steps = 2;
+    args.parallel.tp_size = 2;
+
+    std::atomic<int> decode_idx{0};
+    const std::array<TokenId, 3> scripted_tokens{10, 20, 99};
+
+    auto channel = std::make_unique<InProcessWorkerChannel>(make_tp2_specs());
+    auto* ch = channel.get();
+    ch->set_dispatch_handler([&](std::span<const ExecutionPlan> plans) {
+        const auto& p0 = plans[0];
+        if (p0.kind == ExecutionKind::Cleanup) return;
+        WorkerOutput out{.step_id = p0.step_id, .rank = 0};
+        const auto idx = static_cast<std::size_t>(decode_idx.fetch_add(1, std::memory_order_relaxed));
+        const TokenId tok = idx < scripted_tokens.size() ? scripted_tokens[idx] : 99;
+        for (const auto& req : p0.new_requests) out.items.push_back({req.request_id, req.end, {tok}, false});
+        for (const auto& req : p0.cached_requests) out.items.push_back({req.request_id, req.end, {tok}, false});
+        ch->push_output(std::move(out));
+    });
+
+    InstanceRuntime runtime(args, std::move(channel), "rt-grpc");
+    int bound_port = 0;
+    CHECK(runtime.start(&bound_port) && bound_port > 0);
+    std::thread loop([&] { runtime.run(); });
+
+    auto stub = wire::RequestService::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(bound_port), grpc::InsecureChannelCredentials()));
+    grpc::ClientContext ctx;
+    auto stream = stub->Run(&ctx);
+
+    wire::RequestCommand cmd;
+    auto* submit = cmd.mutable_submit();
+    submit->set_request_id("grpc-req-1");
+    submit->set_max_new_tokens(5);
+    submit->add_eos_token_ids(99);
+    submit->set_entry_stage(wire::STAGE_DECODE);
+    CHECK(stream->Write(cmd));
+
+    std::vector<TokenId> received_tokens;
+    wire::FinishReason finish = wire::FINISH_UNSPECIFIED;
+    wire::RequestEvent ev;
+    while (stream->Read(&ev)) {
+        CHECK(ev.request_id() == "grpc-req-1");
+        received_tokens.insert(received_tokens.end(), ev.new_token_ids().begin(), ev.new_token_ids().end());
+        if (ev.has_finish_reason()) finish = ev.finish_reason();
+    }
+    CHECK(stream->Finish().ok());
+    CHECK(received_tokens == (std::vector<TokenId>{10, 20, 99}));
+    CHECK(finish == wire::FINISH_EOS);
+
+    runtime.stop();
+    loop.join();
+    CHECK(ch->is_shutdown());
+}
+
 }  // namespace
 
 int main() {
     wakeup_signal_preserves_sticky_notify_and_wakes_waiter();
     runtime_sleeps_when_idle_and_wakes_on_request();
     runtime_drains_final_cancellation_on_stop();
+    runtime_with_engine_runs_chunked_prefill_and_cleanup();
+    runtime_with_engine_streams_decode_until_eos();
+    runtime_exits_cleanly_and_fails_requests_on_worker_crash();
+    runtime_with_engine_serves_real_grpc_stream();
     return 0;
 }

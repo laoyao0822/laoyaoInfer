@@ -5,15 +5,16 @@
 
 ## 模块装配
 
-`InstanceRuntime` 按无环依赖顺序持有实例组件：`WakeupSignal` → `RequestIO` → `RequestServer` → `Scheduler`（后续接入 `KVManager`、`Engine`、`TransferManager` 时直接在此装配，不侵入各子模块）。
+`InstanceRuntime` 按无环依赖顺序持有实例组件：`WakeupSignal` → `RequestIO` → `RequestServer` → `Engine` → `KVManager` → `Scheduler`（同时保留无 `Engine` 轻量构造兼容纯调度测试，后续 `TransferManager` 亦直接在此装配）。
 
 ```mermaid
 flowchart LR
     IO["RequestIO / RequestServer"] -.notify.-> W["WakeupSignal<br/>多源粘性唤醒"]
-    ENG["Engine / Transfer（后续）"] -.notify.-> W
+    ENG["Engine（回包 / 崩溃）"] -.notify.-> W
     SIG["SIGINT / SIGTERM"] -.stop.-> W
     W --> LOOP["InstanceRuntime 控制线程循环"]
     LOOP --> S["Scheduler<br/>apply_result() / step()"]
+    LOOP --> E["Engine<br/>poll_result() / submit() / submit_cleanup()"]
 ```
 
 ## 空闲等待与防丢唤醒
@@ -28,6 +29,6 @@ flowchart LR
 
 ## 启停与优雅收尾
 
-1. **启动**：`start()` 启动 `RequestServer` 监听并挂接唤醒回调；`run()` 在主控线程进入事件循环。
-2. **停机**：信号线程通过 POSIX `sigwait` 捕获 `SIGINT`/`SIGTERM` 后只调用 `stop()` 唤醒控制循环，不跨线程操作 `RequestServer`。
-3. **收尾**：控制循环退出后，主控线程依次调用 `RequestServer::stop()`（结束在途 RPC 并补发断线取消）、补跑最后一轮 `Scheduler::step()` 排空取消收尾，随后干净退出进程。[唤醒信号](../../../csrc/runtime/wakeup_signal.h) · [运行时接口](../../../csrc/runtime/instance_runtime.h) · [单步调度](../scheduler/scheduler-step.md) · [请求收发](../scheduler/request/request-io.md)
+1. **启动**：`start()` 先执行 `Engine::start()` 握手建池并反建 `KVManager` 与 `Scheduler`，最后启动 `RequestServer` 对外监听；`run()` 在主控线程进入事件循环。
+2. **停机**：信号线程通过 POSIX `sigwait` 捕获 `SIGINT`/`SIGTERM` 后只调用 `stop()` 唤醒控制循环；运行中检测到 Worker 崩溃时亦会自动排空在途失败结果并触发停机。
+3. **收尾**：控制循环退出后，主控线程依次调用 `RequestServer::stop()`（结束在途 RPC 并补发断线取消）、排空已有结果并执行 `Engine::shutdown()`，随后干净退出进程。[唤醒信号](../../../csrc/runtime/wakeup_signal.h) · [运行时接口](../../../csrc/runtime/instance_runtime.h) · [Engine 总览](../engine/engine.md) · [单步调度](../scheduler/scheduler-step.md) · [请求收发](../scheduler/request/request-io.md)
