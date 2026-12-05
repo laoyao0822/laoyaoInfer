@@ -21,11 +21,23 @@ struct ScheduledItem {
     bool operator==(const ScheduledItem&) const = default;
 };
 
+// 请求首次进入 StepPlan 时携带一次的静态元信息，供 Engine 构造首步执行输入，避免反查 Scheduler。
+struct NewRequestMeta {
+    std::string request_id;
+    std::vector<TokenId> prompt_token_ids;
+    std::size_t max_new_tokens = 0;
+    std::vector<TokenId> eos_token_ids;
+
+    bool operator==(const NewRequestMeta&) const = default;
+};
+
 // Scheduler 生成的单步逻辑调度计划，由 Engine 翻译为各 rank 执行计划。
 struct StepPlan {
     std::uint64_t step_id = 0;
     StepKind kind = StepKind::Prefill;
     std::vector<ScheduledItem> items;
+    std::vector<NewRequestMeta> new_requests = {};
+    std::vector<std::string> finished_request_ids = {};
 
     bool operator==(const StepPlan&) const = default;
 };

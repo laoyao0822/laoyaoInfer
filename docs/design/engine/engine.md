@@ -10,8 +10,9 @@
 ```text
 csrc/engine/
 ├── engine.{h,cpp}               # 对外总控：启动握手、异步派发、回包/MTP 规整与停机
-├── plan/                        # 纯数据协议 DTO（worker_handshake.h / execution_plan.h）
-├── topology/                    # 并行拓扑（TP/PP/CP/EP 坐标与 output_rank）与启动期 KVLayout 规划
+├── types/                       # 共享值类型 DTO（worker_handshake.h / kv_delta.h）
+├── plan/                        # 单步执行计划与回包（execution_plan.h）
+├── topology/                    # 并行拓扑（TP/PP/CP/EP 坐标与 output_rank）与启动期 KVPoolBuilder
 ├── block_table/                 # 运行期按 rank 块表增量翻译（BlockTableDiff）
 └── worker_channel/              # Worker 进程管理、异步 IPC/TCP 传输与死亡监控
 ```

@@ -23,6 +23,12 @@ std::vector<BatchItem> Scheduler::select_batch(std::span<const Candidate> candid
     return policy_.select_batch(candidates, budget);
 }
 
+std::vector<std::string> Scheduler::take_finished_request_ids() {
+    std::ranges::sort(pending_finished_);
+    pending_finished_.erase(std::unique(pending_finished_.begin(), pending_finished_.end()), pending_finished_.end());
+    return std::exchange(pending_finished_, {});
+}
+
 std::optional<StepPlan> Scheduler::step() {
     const auto step_id = next_step_id_++;
     take_inbound(step_id);
@@ -91,6 +97,10 @@ void Scheduler::retire_and_admit() {
         }
     }
 
+    for (const auto& id : released) {
+        if (dispatched_requests_.erase(id) > 0) pending_finished_.push_back(id);
+    }
+
     if (kv_manager_ && (!kv_requests.empty() || !released.empty())) {
         const auto batch = kv_manager_->exchange(kv_requests, {}, released);
         for (const auto& id : released) (void)active_requests_.erase_finished(id);
@@ -150,6 +160,10 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id) {
     for (const auto& item : plan.items) {
         auto* request = active_requests_.find(item.request_id);
         if (request->state() == RequestState::Ready) {
+            const auto& input = request->input();
+            plan.new_requests.push_back(
+                {input.request_id, input.prompt_token_ids, input.max_new_tokens, input.eos_token_ids});
+            dispatched_requests_.insert(input.request_id);
             if (role_ == InstanceRole::Prefill) {
                 (void)request->begin_prefill();
             } else {
@@ -157,6 +171,7 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id) {
             }
         }
     }
+    plan.finished_request_ids = take_finished_request_ids();
     in_flight_.submit(plan);
     return plan;
 }

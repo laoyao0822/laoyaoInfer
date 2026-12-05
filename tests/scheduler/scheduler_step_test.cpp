@@ -38,18 +38,19 @@ void chunked_prefill_publish_and_handoff_lifecycle() {
 
     CHECK(io.try_submit(make_request("A", {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 4)));
 
-    // Chunk 1: [0, 4)，中间块不采样，领 1 页。
+    // Chunk 1: [0, 4)，中间块不采样，首次入批携带 new_requests，领 1 页。
     const auto p1 = scheduler.step();
     CHECK(p1 && p1->kind == StepKind::Prefill && p1->items.size() == 1);
     CHECK(p1->items[0] == (ScheduledItem{"A", 0, 4, false}));
+    CHECK(p1->new_requests.size() == 1 && p1->new_requests[0].request_id == "A" && p1->finished_request_ids.empty());
     CHECK(kv.capacities()[0].free == 3);
     scheduler.apply_result({p1->step_id, {{"A", 4, {}, false}}});
     CHECK(io.take_outputs().empty());
     CHECK(kv.search(std::array{KVManager::Request{"q", std::array<TokenId, 4>{1, 2, 3, 4}}})[0].ready_tokens == 4);
 
-    // Chunk 2: [4, 8)，中间块不采样，再领 1 页。
+    // Chunk 2: [4, 8)，续块不再重发 new_requests，中间块不采样，再领 1 页。
     const auto p2 = scheduler.step();
-    CHECK(p2 && p2->items.size() == 1 && p2->items[0] == (ScheduledItem{"A", 4, 8, false}));
+    CHECK(p2 && p2->items.size() == 1 && p2->items[0] == (ScheduledItem{"A", 4, 8, false}) && p2->new_requests.empty());
     CHECK(kv.capacities()[0].free == 2);
     scheduler.apply_result({p2->step_id, {{"A", 8, {}, false}}});
     CHECK(io.take_outputs().empty());
@@ -69,6 +70,8 @@ void chunked_prefill_publish_and_handoff_lifecycle() {
     CHECK(handoff.size() == 1 && handoff[0].request_id == "A" && handoff[0].handoff_complete &&
           !handoff[0].finish_reason);
     CHECK(kv.find_request("A") == nullptr && kv.capacities()[0].free == 2);
+    CHECK(scheduler.take_finished_request_ids() == (std::vector<std::string>{"A"}));
+    CHECK(scheduler.take_finished_request_ids().empty());
 }
 
 // 验证 max_batch_tokens 只计 uncached token，且后续请求动态截短吃满预算并跨非页对齐续块发布。
@@ -176,10 +179,11 @@ void pipelined_decode_overlap_and_eos_draining() {
     CHECK(out2.size() == 1 && out2[0].request_id == "B" && out2[0].new_token_ids == std::vector<TokenId>{42} &&
           !out2[0].finish_reason);
 
-    // 下一轮：A 在途已归零，释放 A 的尾页（free 回到 3）并继续调度 B [5, 6)。
+    // 下一轮：A 在途已归零，释放 A 的尾页（free 回到 3），在 step3 中捎带 finished_request_ids={"A"} 并继续调度 B [5, 6)。
     const auto step3 = scheduler.step();
     CHECK(kv.find_request("A") == nullptr && kv.capacities()[0].free == 3);
     CHECK(step3 && step3->items.size() == 1 && step3->items[0] == (ScheduledItem{"B", 5, 6, true}));
+    CHECK(step3->finished_request_ids == (std::vector<std::string>{"A"}));
 }
 
 void mid_flight_cancellation_waits_for_drain_before_releasing_kv() {

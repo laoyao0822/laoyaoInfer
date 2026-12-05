@@ -3,9 +3,9 @@
 > **这篇文档讲什么**：`Engine` 与各 rank Python Worker 之间的握手/增量执行协议、按 rank 块表差量翻译规则，以及跨进程通道边界。  
 > **核心设计**：首次入场发全量初态、续步只发新增物理页增量、退场发排序后的清理列表，避免每步重复拷贝完整块表；传输层通过 `WorkerChannel` 抽象隔离单测内存通道、单机 SHM/UDS 与跨机 TCP。
 
-## 协议消息（`csrc/engine/plan/`）
+## 协议消息（`csrc/engine/types/` 与 `csrc/engine/plan/`）
 
-`plan/` 仅保存无状态 DTO，分为启动握手与运行期两类消息：[Engine 总览](engine.md)
+`types/` 存放跨子模块共享的握手与块表增量值类型（`worker_handshake.h`、`kv_delta.h`），`plan/` 仅放单步执行计划与回包（`execution_plan.h`）：[Engine 总览](engine.md)
 
 | 阶段 | 方向 | 消息 | 核心字段 |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@
 
 ## 按 rank 块表增量（`BlockTableDiff`）
 
-`KVManager` 仅在 `RequestKV` 中维护权威当前块表，不跟踪各 rank 同步进度；由 `csrc/engine/block_table/` 维护每条请求在各 rank 上已下发的槽位游标，收到 `StepPlan` 后只读查询 `KVManager::find_request()` 生成差量：[请求账本](../kv_manager/request-kv.md) · [StepPlan 与在途追踪](../scheduler/step-plan.md)
+`KVManager` 仅在 `RequestKV` 中维护权威当前块表，不跟踪各 rank 同步进度；`BlockTableDiff`（`csrc/engine/block_table/`）维护每条请求在各 rank 上已下发的槽位游标并提取类型安全的 KV 增量，`Engine` 结合拓扑与 `StepPlan` 将其拼装为每 rank 的 `ExecutionPlan`：[BlockTableDiff 详解](block-table-diff.md) · [请求账本](../kv_manager/request-kv.md) · [StepPlan 与在途追踪](../scheduler/step-plan.md)
 
 1. **首次入场（`new_requests`）**：该 rank 尚未见过该 `request_id`，下发完整初态（`prompt_token_ids`、生成与采样参数、本 rank 所属池的完整初始本地页号列表及 `[begin, end)` / `sample`）。
 2. **续步增量（`cached_requests`）**：仅对比上次游标提取新增部分：

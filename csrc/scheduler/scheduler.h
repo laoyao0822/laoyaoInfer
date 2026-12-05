@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace laoyao::infer {
@@ -26,6 +28,8 @@ public:
     // 按提交顺序消费 Engine 回报的 StepResult，更新请求进度、KV 缓存并交付增量输出。
     void apply_result(StepResult result);
     [[nodiscard]] std::vector<BatchItem> select_batch(std::span<const Candidate> candidates, BatchBudget budget) const;
+    // 取走并清空尚未随 StepPlan 发出的已退场请求 ID（按字典序排列），供空轮通知 Engine 清理。
+    [[nodiscard]] std::vector<std::string> take_finished_request_ids();
 
     [[nodiscard]] std::size_t active_request_count() const { return active_requests_.size(); }
     [[nodiscard]] std::size_t in_flight_step_count() const { return in_flight_.step_count(); }
@@ -44,6 +48,8 @@ private:
     SchedulingPolicy policy_;
     ActiveRequestTable active_requests_;
     InFlightSteps in_flight_;
+    std::unordered_set<std::string> dispatched_requests_;
+    std::vector<std::string> pending_finished_;
     std::uint64_t next_step_id_ = 0;
 };
 

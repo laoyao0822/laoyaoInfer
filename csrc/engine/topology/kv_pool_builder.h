@@ -1,0 +1,44 @@
+#pragma once
+
+#include "engine/types/worker_handshake.h"
+#include "engine/topology/parallel_topology.h"
+#include "kv_manager/kv_layout.h"
+
+#include <cstddef>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace laoyao::infer {
+
+// 某个 rank 上一个本地缓存组与实例级 KVManager 全局池/组的绑定关系。
+struct RankGroupBinding {
+    std::size_t global_group_id = 0;
+    PoolId global_pool_id = 0;
+    std::size_t local_group_id = 0;
+    PoolId local_pool_id = 0;
+    CacheGroupKind kind = CacheGroupKind::Full;
+
+    bool operator==(const RankGroupBinding&) const = default;
+};
+
+// 按 rank 索引的池绑定表，供 BlockTableDiff 将全局 RequestKV 翻译为各 rank 本地页号增量。
+struct PoolBindingTable {
+    std::vector<std::vector<RankGroupBinding>> by_rank;  // rank -> 该 rank 参与的全部本地组绑定。
+};
+
+// 启动期显存池构建产物：一份静态池布局给 KVManager，N 份 KVInitPlan 给各 Worker，绑定表给 BlockTableDiff。
+struct BuiltKVPools {
+    KVLayout kv_layout;
+    std::vector<KVInitPlan> worker_plans;
+    PoolBindingTable bindings;
+};
+
+// 启动期一次性显存池构建器：汇总全卡显存与组规格，按并行拓扑对齐并构建静态物理显存池与绑定表。
+class KVPoolBuilder {
+public:
+    [[nodiscard]] static BuiltKVPools build(const ParallelTopology& topology, std::string cache_namespace,
+                                            std::span<const WorkerSpec> specs);
+};
+
+}  // namespace laoyao::infer

@@ -1,0 +1,112 @@
+#include "engine/block_table/block_table_diff.h"
+
+#include "kv_manager/request_kv.h"
+
+#include <algorithm>
+#include <stdexcept>
+#include <utility>
+
+namespace laoyao::infer {
+namespace {
+
+std::optional<PageId> find_pool_page(std::span<const PhysicalPage> pages, PoolId pool_id) {
+    for (const auto& page : pages) {
+        if (page.pool_id == pool_id) return page.page_id;
+    }
+    return std::nullopt;
+}
+
+std::vector<PageId> collect_slot_pages(const GroupKV& group_kv, PoolId pool_id, std::size_t begin, std::size_t end) {
+    std::vector<PageId> pages;
+    if (end <= begin) return pages;
+    pages.reserve(end - begin);
+    for (std::size_t idx = begin; idx < end; ++idx) {
+        const auto slot_pages = group_kv.slot(idx);
+        if (slot_pages.empty()) continue;
+        const auto page = find_pool_page(slot_pages, pool_id);
+        if (!page) throw std::logic_error("missing physical page for bound global_pool_id");
+        pages.push_back(*page);
+    }
+    return pages;
+}
+
+}  // namespace
+
+BlockTableDiff::BlockTableDiff(PoolBindingTable bindings)
+    : bindings_(std::move(bindings)), cursors_(bindings_.by_rank.size()) {}
+
+bool BlockTableDiff::is_tracked(std::size_t rank, const std::string& request_id) const {
+    return cursors_.at(rank).contains(request_id);
+}
+
+std::size_t BlockTableDiff::tracked_request_count(std::size_t rank) const { return cursors_.at(rank).size(); }
+
+void BlockTableDiff::erase(std::span<const std::string> finished_ids) {
+    for (auto& rank_cursors : cursors_) {
+        for (const auto& id : finished_ids) rank_cursors.erase(id);
+    }
+}
+
+std::optional<GroupSlotDelta> BlockTableDiff::diff_group(const RankGroupBinding& binding, const GroupKV& group_kv,
+                                                         GroupCursor& cursor, bool is_new) {
+    const auto base = group_kv.slot_base();
+    const auto end = base + group_kv.slot_count();
+
+    switch (binding.kind) {
+    case CacheGroupKind::Full: {
+        const auto start = is_new ? base : std::max(base, cursor.synced_end);
+        auto pages = collect_slot_pages(group_kv, binding.global_pool_id, start, end);
+        cursor = {base, end, std::nullopt};
+        if (pages.empty()) return std::nullopt;
+        return GroupSlotDelta{binding.local_group_id, binding.local_pool_id, FullSlotDelta{std::move(pages)}};
+    }
+    case CacheGroupKind::Swa: {
+        const auto start = is_new ? base : std::max(base, cursor.synced_end);
+        auto pages = collect_slot_pages(group_kv, binding.global_pool_id, start, end);
+        const bool base_changed = !is_new && base != cursor.synced_base;
+        cursor = {base, end, std::nullopt};
+        if (pages.empty() && !base_changed) return std::nullopt;
+        return GroupSlotDelta{binding.local_group_id, binding.local_pool_id, SwaSlotDelta{base, std::move(pages)}};
+    }
+    case CacheGroupKind::LinearState: {
+        const auto working = collect_slot_pages(group_kv, binding.global_pool_id, 0, group_kv.slot_count());
+        const auto restore = find_pool_page(group_kv.restore_from(), binding.global_pool_id);
+        const std::optional<PageId> new_working =
+            (!working.empty() && (is_new || cursor.synced_end == 0)) ? std::optional<PageId>{working[0]} : std::nullopt;
+        const bool set_restore = restore.has_value() && (is_new || restore != cursor.synced_restore_from);
+        const bool clear_restore = !is_new && !restore.has_value() && cursor.synced_restore_from.has_value();
+        cursor = {0, working.size(), restore};
+        if (!new_working && !set_restore && !clear_restore) return std::nullopt;
+        return GroupSlotDelta{binding.local_group_id, binding.local_pool_id,
+                              LinearStateDelta{new_working, set_restore ? restore : std::nullopt, clear_restore}};
+    }
+    }
+    throw std::logic_error("unhandled CacheGroupKind");
+}
+
+std::vector<GroupSlotDelta> BlockTableDiff::diff(std::size_t rank, const std::string& request_id,
+                                                 const RequestKV& kv) {
+    const auto& rank_bindings = bindings_.by_rank.at(rank);
+    auto& rank_cursors = cursors_.at(rank);
+    auto it = rank_cursors.find(request_id);
+    const bool is_new = it == rank_cursors.end();
+
+    // 在临时副本上计算游标，确保越界或缺失页抛异常时不破坏已有游标状态。
+    std::vector<GroupCursor> next_cursors = is_new ? std::vector<GroupCursor>(rank_bindings.size()) : it->second;
+    std::vector<GroupSlotDelta> deltas;
+    deltas.reserve(rank_bindings.size());
+    for (std::size_t b = 0; b < rank_bindings.size(); ++b) {
+        const auto& binding = rank_bindings[b];
+        if (auto delta = diff_group(binding, kv.groups.at(binding.global_group_id), next_cursors[b], is_new)) {
+            deltas.push_back(std::move(*delta));
+        }
+    }
+    if (is_new) {
+        rank_cursors.emplace(request_id, std::move(next_cursors));
+    } else {
+        it->second = std::move(next_cursors);
+    }
+    return deltas;
+}
+
+}  // namespace laoyao::infer

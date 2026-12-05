@@ -25,6 +25,14 @@ add_library(laoyao_scheduler STATIC
 target_link_libraries(laoyao_scheduler PUBLIC laoyao_request laoyao_kv_manager)
 set_target_properties(laoyao_scheduler PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(laoyao_engine STATIC
+    csrc/engine/topology/parallel_topology.cpp
+    csrc/engine/topology/kv_pool_builder.cpp
+    csrc/engine/block_table/block_table_diff.cpp
+)
+target_link_libraries(laoyao_engine PUBLIC laoyao_scheduler laoyao_kv_manager)
+set_target_properties(laoyao_engine PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(laoyao_runtime STATIC
     csrc/runtime/instance_runtime.cpp
 )
@@ -52,6 +60,14 @@ if(BUILD_TESTING)
     target_link_libraries(runtime_test PRIVATE laoyao_runtime)
     add_test(NAME runtime.instance COMMAND runtime_test)
     set_tests_properties(runtime.instance PROPERTIES TIMEOUT 30)
+
+    add_executable(kv_pool_builder_test tests/engine/kv_pool_builder_test.cpp)
+    target_link_libraries(kv_pool_builder_test PRIVATE laoyao_engine)
+    add_test(NAME engine.kv_pool_builder COMMAND kv_pool_builder_test)
+
+    add_executable(block_table_diff_test tests/engine/block_table_diff_test.cpp)
+    target_link_libraries(block_table_diff_test PRIVATE laoyao_engine)
+    add_test(NAME engine.block_table_diff COMMAND block_table_diff_test)
 
     add_executable(request_test tests/scheduler/request/active_request_test.cpp)
     target_link_libraries(request_test PRIVATE laoyao_request)

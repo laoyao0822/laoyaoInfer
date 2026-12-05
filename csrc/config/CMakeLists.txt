@@ -17,7 +17,7 @@ if(NOT TARGET yaml-cpp::yaml-cpp)
     add_library(yaml-cpp::yaml-cpp ALIAS yaml-cpp)
 endif()
 
-add_library(laoyao_config STATIC server_args.cpp options.cpp groups/scheduler_args.cpp)
+add_library(laoyao_config STATIC server_args.cpp options.cpp groups/scheduler_args.cpp groups/parallel_args.cpp)
 target_compile_features(laoyao_config PUBLIC cxx_std_20)
 target_include_directories(laoyao_config PUBLIC "${PROJECT_SOURCE_DIR}/csrc")
 target_link_libraries(laoyao_config PUBLIC yaml-cpp::yaml-cpp)

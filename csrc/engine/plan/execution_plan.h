@@ -1,0 +1,70 @@
+#pragma once
+
+#include "engine/types/kv_delta.h"
+#include "scheduler/request/request_io/gateway_request.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace laoyao::infer {
+
+enum class ExecutionKind { Prefill, Decode, Cleanup, Dummy };
+
+// 某个 rank 首次见到该请求时下发的全量初态（非首 PP stage 的 prompt_token_ids 为空）。
+struct NewRequestExec {
+    std::string request_id;
+    std::vector<TokenId> prompt_token_ids = {};
+    std::size_t max_new_tokens = 0;
+    std::vector<TokenId> eos_token_ids = {};
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    bool sample = false;
+    std::vector<GroupSlotDelta> slots = {};
+
+    bool operator==(const NewRequestExec&) const = default;
+};
+
+// 某个 rank 已缓存该请求时的续步增量（仅携带本步新增的页号或窗口/初态变更）。
+struct CachedRequestExec {
+    std::string request_id;
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    bool sample = false;
+    std::vector<GroupSlotDelta> slot_deltas = {};
+
+    bool operator==(const CachedRequestExec&) const = default;
+};
+
+// Engine 翻译并下发给单个 rank Worker 的单步物理执行计划。
+struct ExecutionPlan {
+    std::uint64_t step_id = 0;
+    std::size_t rank = 0;
+    ExecutionKind kind = ExecutionKind::Prefill;
+    std::vector<NewRequestExec> new_requests = {};
+    std::vector<CachedRequestExec> cached_requests = {};
+    std::vector<std::string> finished_request_ids = {};  // 排序后的退场清理列表，保证各 TP rank 槽位回收一致。
+
+    bool operator==(const ExecutionPlan&) const = default;
+};
+
+// 单个 Worker 回报的单条请求执行结果（支持 MTP 单步返回多 token 与部分确认终点）。
+struct WorkerItemOutput {
+    std::string request_id;
+    std::size_t confirmed_end = 0;
+    std::vector<TokenId> output_tokens = {};
+    bool failed = false;
+
+    bool operator==(const WorkerItemOutput&) const = default;
+};
+
+struct WorkerOutput {
+    std::uint64_t step_id = 0;
+    std::size_t rank = 0;
+    std::vector<WorkerItemOutput> items = {};
+
+    bool operator==(const WorkerOutput&) const = default;
+};
+
+}  // namespace laoyao::infer

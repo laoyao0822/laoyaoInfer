@@ -32,11 +32,13 @@ ServerArgs ServerArgs::parse(int argc, const char* const argv[]) {
     options.add_arg("listen", args.listen_address, {"request_io"});
     options.add_arg("role", args.role);
     register_scheduler_args(options, args.scheduler);
+    register_parallel_args(options, args.parallel);
     options.parse(argc, argv);
     if (args.listen_address.empty()) {
         throw std::invalid_argument("listen must not be empty");
     }
     validate_scheduler_args(args.scheduler);
+    validate_parallel_args(args.parallel);
     return args;
 }
 

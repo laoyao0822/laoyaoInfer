@@ -6,3 +6,9 @@ scheduler:
   max_batch_tokens: 4096
   chunked_prefill_size: 2048
   max_in_flight_steps: 1
+parallel:
+  tp_size: 4
+  pp_size: 2
+  cp_size: 1
+  dp_size: 2
+  ep_size: 8

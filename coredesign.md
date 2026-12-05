@@ -117,3 +117,8 @@ laoyaoGateway 是集群的统一入口，负责客户端连接与流式响应、
 - Scheduler（C++，每实例 1 个）：只负责逻辑调度——决定“算谁、算哪段 [begin, end)”，产出硬件无关的 StepPlan 并消费 StepResult，不感知并行拓扑、物理页号与 GPU 执行。
 - Engine（C++，每实例 1 个）：负责多卡全局执行协调——启动时汇总各卡显存规划 KVLayout，运行时按并行拓扑（TP/PP/CP/EP）结合只读块表将 StepPlan 翻译为 per-rank 增量 ExecutionPlan，跨本地/远端通道调度并监控全部 Worker，汇总回包与 MTP 结果交回 StepResult，不碰权重、CUDA 与算子。
 - Worker（Python，每张 GPU 1 个）：负责单卡执行——加载权重与分配本卡 GPU KV/State Tensor，按增量更新本地块表，执行前向计算、NCCL 通信与采样并返回结果，不管全局排队与前缀淘汰。
+
+23 Engine 规划器按功能拆分与控制面预计算：
+- 启动期与运行期分离：启动期 KVPoolBuilder 按拓扑一次性构建静态物理显存池与绑定表（物理池静态、动态 CP/DP 槽位落点留给运行期）；运行期通过统一的 per-step 入口（StepPlanner 流水线）每步产出各 rank 的 ExecutionPlan。
+- 按特性独立拆分、按需挂载：PP、CP、Dynamic DP、EP、KV 增量（BlockTableDiff）、CUDA Graph 等各自独立为 Planner，仅在对应功能开启时挂入流水线，避免单一大类膨胀且未开启零开销。
+- 控制面预计算、减少 Worker 同步：跨卡路由、Dummy 步、CP 切分、PP/EP 对齐与 Graph bucket 等均在控制面提前算完，以 optional 元数据写入 ExecutionPlan，Worker 拿到直接执行，避免运行期临时同步。
