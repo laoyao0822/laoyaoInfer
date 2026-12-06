@@ -29,8 +29,10 @@
 | 操作 | 行为 |
 | --- | --- |
 | `can_publish` / `publish` / `publish_and_pin` | 检查组边界（Full/SWA 对齐整页，KDA 对齐快照间隔）；首次发布接收索引侧物理引用并可同时取得 pin，重复发布保留原资源（返回未接收，新引用归提交者）；对需要父页保护的组（Full）同步建立父子计数。 |
-| `match_and_pin` / `pin_ready` | 整段匹配并保护恢复所需的全部槽位，或按 `PrefixKey` 保护单个已就绪槽位；调用方根据返回的 `PhysicalPage.pool_id` 判定命中在 L1 HBM（即用）还是 L2 DRAM（Prefill 走 `PendingKV` 触发 per-layer H2D 升入 HBM）。 |
+| `match_and_pin` / `pin_ready` / `pin_for_migration` | 整段匹配并保护恢复所需的全部槽位，或按 `PrefixKey` 保护单个已就绪槽位；调用方根据返回的 `PhysicalPage.pool_id` 判定命中在 L1 HBM（即用）还是 L2 DRAM（Prefill 走 `PendingKV` 触发 per-layer H2D 升入 HBM）。其中 `pin_for_migration` 专供后台 `MigrationLease` 锁源页，不刷新 LRU 访问时间（避免污染降级后 DRAM 的冷热序）。 |
 | `unpin` | 归还一份 `PrefixPin`；最后一个 pin 解除后槽位仍可命中，并在满足组件条件时进入淘汰候选。[前缀保护](prefix-pin.md) |
-| `evict(group_id, count)` / `EvictionPolicy` | **Full 组**要求无 pin 且无在缓存子页（叶先淘汰），**SWA / KDA 组**只要求无 pin。淘汰与水位决策全部收敛在 `EvictionPolicy` 内：`on_insert(key, resource)` 天然拿到 `PoolId`，策略可按池/按 Tier 追踪可淘汰集合并根据 HBM/DRAM 水位产出 **Demote（HBM→共享 DRAM，保留前缀）** 与 **Drop（DRAM→释放）** 目标；未来接入 Decode Sparse Offload 时，活跃冷页的水位降级策略亦直接扩展在 `EvictionPolicy` 内，不侵入 `PrefixManager` 主体结构。 |
+| `evict(group_id, count, pool)` / `evict_key(key)` | **Full 组**要求无 pin 且无在缓存子页（叶先淘汰），**SWA / KDA 组**只要求无 pin；传入可选 `pool` 时仅按目标物理池精准淘汰（防止跨 DP/跨层级误删），`evict_key` 供水位 Drop 按指定键精准摘除可淘汰槽位。 |
+| `relocate(key / PrefixPin&, new_pages)` | 原地替换已发布槽位的物理页位置（如 `HBM ↔ DRAM` 迁址），保留 Full 前缀树父子链不断并同步更新 `EvictionPolicy` 的池分桶，返回旧物理页供 `KVAllocator` 回收。为保护活跃读者的 `PrefixPin::operator[]` 不可变，**仅允许零 pin 或调用方持有该槽位唯一 pin（`pins == 1`）时迁址**（迁址成功同时原子释放该 pin；若拷贝中途被新请求命中变热导致 `pins > 1`，直接拒绝返回空以自动取消降级）。[迁址租约](migration-lease.md) |
+| `plan_watermark(group_id, caps, metas)` / `EvictionPolicy` | 加锁透传各池容量快照与 `PoolMeta` 给 `EvictionPolicy`：`on_insert` / `on_relocate` 天然感知 `PoolId`，策略按池维护淘汰（叶先）与降级（无 pin 即可，支持 Full 整链非叶页平滑降级）集合，按高低水位与单步限流产出 **Demote（HBM→共享 DRAM，保留前缀）** 与 **Drop（DRAM→释放）** 决策；未来接入 Decode Sparse Offload 时，活跃冷页的水位降级策略亦直接扩展在 `EvictionPolicy` 内，不侵入 `PrefixManager` 主体结构。 |
 
 L2（整机共享 Pinned DRAM）已纳入本实例内部 `KVManager` 与 `PrefixManager` 统一管理；仅 L3（SSD / 分布式存储）与跨节点搬运由外部或 `TransferManager` 负责，就绪并发布后即参与匹配。[KV 总体设计](kv-cache.md) · [物理页分配](kv-allocator.md)

@@ -39,3 +39,4 @@ flowchart TD
 | | [kv-allocator.md](kv_manager/kv-allocator.md) | 多物理池原子预留、页号分配与引用计数归还 |
 | | [prefix-pin.md](kv_manager/prefix-pin.md) | `PrefixPin` 就绪前缀租约与托管释放规则 |
 | | [pending-kv.md](kv_manager/pending-kv.md) | `PendingKV` 异步/共享生产租约与级联失败撤销 |
+| | [migration-lease.md](kv_manager/migration-lease.md) | `MigrationLease` 本地 L1↔L2 原地迁址租约与 RAII 回滚规则 |

@@ -18,8 +18,8 @@
 
 `KVManager::prepare()` 按 3 步完成单条请求的显存补齐：[单步调度](../scheduler/scheduler-step.md#怎样组-batch)
 
-1. **计算净缺口**：先同步该请求已就绪的 `PendingKV` 段，再按组件算出到目标位置的净缺槽数（自动沿用命中页、已有尾页并跳过 SWA 窗前旧页），汇总到本次指定的目标存储池（`target_pools`）需求；缺口为 0 直接返回 `true`。
-2. **水位驱逐、原子预留与满池兜底**：调度边界先由 `EvictionPolicy` 按各池水位产出平滑降级/淘汰计划（HBM 高水位 → Demote 到共享 DRAM；DRAM 高水位 → Drop 最冷页）；`prepare()` 优先直接 `try_reserve()`，若余量仍不足则按目标 `PoolId` 触发强驱逐补足空闲页并重试预留；仍不足则返回 `false` 且不改请求账本。[前缀淘汰与水位策略](prefix-manager.md#操作语义与分级水位驱逐)
+1. **计算净缺口**：先同步该请求已就绪的 `PendingKV` 段，再按组件算出到目标位置的净缺槽数（自动沿用命中页、已有尾页并跳过 SWA 窗前旧页），汇总到本次指定的目标存储池（`target_pools`，留空默认仅各组 `DeviceHBM` 池，不误领共享 DRAM）需求；缺口为 0 直接返回 `true`。
+2. **原子预留与按池兜底淘汰**：`prepare()` 优先直接 `try_reserve()`；若某些目标池余量不足，先预检各缺口池的可淘汰可达性，再按目标 `PoolId` 调用 `PrefixManager::evict(..., pool)` 精准淘汰兜底并重试预留（仍不足则返回 `false` 且不改请求账本）。平时的平滑降级（HBM 高水位 → Demote 到共享 DRAM；DRAM 高水位 → Drop 最冷页）则在调度边界由 `EvictionPolicy::plan_watermark()` 产出计划，以 `MigrationLease` 显式 RAII 租约交由 Engine/Worker 异步执行并在 `exchange()` 结算，避免阻塞 `prepare()` 热路径。[前缀淘汰与水位策略](prefix-manager.md#操作语义与分级水位驱逐) · [迁址租约](migration-lease.md)
 3. **领页入表**：预留成功后从对应池领页并写入 `RequestKV` 块表。
 
 ## 物理页的三条归还路径

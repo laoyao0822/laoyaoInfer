@@ -8,9 +8,9 @@
 namespace laoyao::infer {
 
 // 槽位列表已分配，在索引锁内逐一增加引用。
-void PrefixPin::acquire(const std::shared_ptr<detail::PrefixIndex>& index) {
+void PrefixPin::acquire(const std::shared_ptr<detail::PrefixIndex>& index, bool record_access) {
     index_ = index;
-    for (auto* slot : slots_) index_->acquire(*slot);
+    for (auto* slot : slots_) index_->acquire(*slot, record_access);
 }
 
 // 凭据离开作用域时归还它持有的引用。

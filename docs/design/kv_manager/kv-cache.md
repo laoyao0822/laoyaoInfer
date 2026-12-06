@@ -11,16 +11,18 @@
 flowchart TD
     S["Global Scheduler"] -->|exchange / prepare / confirm| K["KVManager"]
     S -.per-layer / 异步传输持有.-> W["PendingKV"]
+    S -.L1↔L2 水位迁址持有.-> M["MigrationLease"]
     E_ENG["Global Engine / 路由"] -.capacities / search / find_request.-> K
     K -->|按请求托管块表与租约| R["RequestKV · GroupKV"]
     K -->|L1+L2 统一前缀匹配 / 发布 / 淘汰| P["PrefixManager"]
     K -->|托管保护| H["PrefixPin"]
     K -->|按段登记唯一生产权| W
+    K -->|按水位颁发原地迁址租约| M
     K -->|跨级跨域原子预留与领页| A["KVAllocator (HBM_0..K-1 + Shared DRAM)"]
     P -->|满池淘汰与水位 Demote/Drop 决策| EV["EvictionPolicy"]
 ```
 
-- **租约归属**：已就绪资源的 `PrefixPin` 由 `KVManager` 在 `RequestKV` 中托管，随裁剪或 `exchange(..., released)` 自动归还；仅在登记异步或共享生产目标（`targets`）时，外部在途任务另持一份 `PendingKV` 作为完成回报凭证。[请求账本](request-kv.md) · [前缀保护](prefix-pin.md) · [待发布租约](pending-kv.md)
+- **租约归属**：已就绪资源的 `PrefixPin` 由 `KVManager` 在 `RequestKV` 中托管，随裁剪或 `exchange(..., released)` 自动归还；登记异步或共享生产目标（`targets`）时外部持有 `PendingKV`；实例内部 L1↔L2 水位迁址时外部持有 `MigrationLease` 作为在途搬运与 RAII 回滚凭证。[请求账本](request-kv.md) · [前缀保护](prefix-pin.md) · [待发布租约](pending-kv.md) · [迁址租约](migration-lease.md)
 
 ## 对外 6 个接口
 
@@ -29,8 +31,8 @@ flowchart TD
 | 类别 | 接口 | 职责 |
 | --- | --- | --- |
 | **只读查询** | `capacities()` / `search()` / `find_request()` | 读取各池容量、近似前缀命中长度与单条请求真实块表（Engine 据此按 rank 生成增量） |
-| **批量交接** | `exchange(requests, completions, released)` | 调度边界依次结算异步回报、释放退出请求的物理引用，并为新请求匹配前缀入表及登记生产目标 |
-| **备齐显存** | `prepare(request_id, target_tokens, target_pools)` | 同步已就绪异步段，按组件向显式指定的目标存储池（`target_pools`）算净缺口，不足时经 `EvictionPolicy` 淘汰或按水位降级再跨池原子领页；仍不足返回 `false` 且不改账本（`KVManager` 保持纯存储视角，不感知计算落点） |
+| **批量交接** | `exchange(requests, completions, released, migrations, plan_watermark)` | 调度边界依次结算 `PendingKV` 与 `MigrationLease` 回报、释放退出请求、为新请求匹配前缀入表与登记生产目标，并按需执行水位 Drop 与颁发新 `MigrationLease` |
+| **备齐显存** | `prepare(request_id, target_tokens, target_pools)` | 同步已就绪异步段，按组件向显式指定的目标存储池（`target_pools`，留空默认仅各组 `DeviceHBM` 池，不误领共享 DRAM）算净缺口，余量不足时按目标 `PoolId` 经 `EvictionPolicy` 精准淘汰兜底再跨池原子领页；仍不足返回 `false` 且不改账本（`KVManager` 保持纯存储视角，不感知计算落点） |
 | **确认发布** | `confirm(request_id, confirmed_inputs)` | GPU 回报后将新写满整页（Full/SWA）自动发布进 `PrefixManager`，再裁剪 SWA 出窗老页与 KDA 只读初态快照 |
 
 ## 选批前近似查询（`search`）
@@ -50,4 +52,5 @@ flowchart TD
 | 所需段已有生产者 | 在申请方的 `PendingKV` 中标明前置依赖，复用同一次计算或传输 |
 | 所需段尚无人生产 | 为缺失的页和缓存组登记唯一生产者，把发布权交给该任务 |
 
-L3（SSD / 分布式集群存储）与跨节点搬运由 `TransferManager` 独立接入，不侵入本地 L1/L2 核心账本；Decode Sparse Offload 当前暂不实现，仅在多级池与策略接口预留扩展位。[组件与多级物理池模型](kv-allocator.md#组件与多级物理池模型)
+- **本地 L1↔L2 迁址闭环（`MigrationLease`）**：实例内部 L1（HBM）与 L2（整机共享 DRAM）之间的水位降级与升迁不走跨实例的 `TransferManager`，也不单独暴露裸页回收或 `commit_demote` 接口；统一通过显式 RAII 租约 **`MigrationLease`** 闭环（租约持有源页不刷 LRU 的独占 `PrefixPin` 与预领目标页，经 `Engine` 下发 `ExecutionPlan.transfers` 交由本实例 Worker 异步拷贝——拷贝成功在 `exchange()` 边界结算触发原子 `PrefixManager::relocate()` 与旧页释放，失败、取消或提前销毁则由租约析构自动回滚）。[迁址租约](migration-lease.md)
+- **跨实例 / L3 边界**：仅 L3（SSD / 分布式集群存储）与跨实例（P→D）搬运由 `TransferManager` 独立接入，不侵入本地 L1/L2 核心账本；Decode Sparse Offload 当前暂不实现，仅在多级池与策略接口预留扩展位。[组件与多级物理池模型](kv-allocator.md#组件与多级物理池模型) · [待发布租约](pending-kv.md)

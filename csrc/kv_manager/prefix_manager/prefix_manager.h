@@ -51,15 +51,29 @@ public:
     [[nodiscard]] PrefixMatch match_and_pin(const BlockHashChain& chain, std::size_t min_tokens = 0);
     // 保护键对应的已发布槽位，缺失时返回空凭据。
     [[nodiscard]] PrefixPin pin_ready(const PrefixKey& key);
+    // 为后台原地迁址锁定一个当前无 pin 的已发布槽位（不刷新 LRU 访问时间）；缺失或已有活跃 pin 返回空凭据。
+    [[nodiscard]] PrefixPin pin_for_migration(const PrefixKey& key);
     // 发布并保护该槽，重复提交时返回原资源的 pin，参数无效时返回空结果。
     [[nodiscard]] PrefixPublishResult publish_and_pin(const PrefixKey& key, PrefixResource resource,
                                                       std::optional<BlockHash> parent = std::nullopt);
     // 提前归还本凭据持有的引用，其他持有者仍可使用相同资源。
     static void unpin(PrefixPin& pin) noexcept { pin.release(); }
-    // 返回该组策略当前可直接淘汰的槽位数。
-    [[nodiscard]] std::size_t evictable_count(std::size_t group_id) const;
-    // 返回撤销的索引引用，由 KVAllocator 判断物理资源何时可复用。
-    [[nodiscard]] std::vector<PrefixResource> evict(std::size_t group_id, std::size_t count);
+    // 返回该组策略当前可直接淘汰的槽位数；传入 pool 时仅统计驻留在该物理池上的可淘汰槽位。
+    [[nodiscard]] std::size_t evictable_count(std::size_t group_id, std::optional<PoolId> pool = std::nullopt) const;
+    // 返回撤销的索引引用，由 KVAllocator 判断物理资源何时可复用；传入 pool 时仅淘汰该池上的槽位。
+    [[nodiscard]] std::vector<PrefixResource> evict(std::size_t group_id, std::size_t count,
+                                                    std::optional<PoolId> pool = std::nullopt);
+    // 按指定键精准淘汰一个当前具备淘汰资格的槽位（供水位 Drop 使用）；不可淘汰或不存在时返回空。
+    [[nodiscard]] std::optional<PrefixResource> evict_key(const PrefixKey& key);
+    // 原地替换无 pin 槽位的物理页位置（如 HBM <-> DRAM 迁址），保留父子树并返回旧物理页；存在活跃 pin 时拒绝返回空。
+    [[nodiscard]] std::optional<std::vector<PhysicalPage>> relocate(const PrefixKey& key,
+                                                                    std::vector<PhysicalPage> new_pages);
+    // 校验 sole_pin 为该槽位唯一 pin（pins == 1）时原子原地切址并同步释放该 pin，返回旧物理页；若有其他活跃 pin 则拒绝且无副作用。
+    [[nodiscard]] std::optional<std::vector<PhysicalPage>> relocate(PrefixPin& sole_pin,
+                                                                    std::vector<PhysicalPage> new_pages);
+    // 将物理池容量与层级元数据透传给指定缓存组的 EvictionPolicy，返回水位驱逐决策。
+    [[nodiscard]] WatermarkDecision plan_watermark(std::size_t group_id, std::span<const PoolCapacity> caps,
+                                                   std::span<const PoolMeta> metas) const;
 
 private:
     friend class KVManager;

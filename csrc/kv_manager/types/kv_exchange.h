@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kv_manager/kv_lease/migration_lease.h"
 #include "kv_manager/kv_lease/pending_kv.h"
 #include "kv_manager/kv_lease/prefix_pin.h"
 
@@ -39,10 +40,18 @@ struct Completion {
     std::vector<PhysicalPage> pages{};  // 已写完的物理页列表，空表示生产失败或撤销。
 };
 
-// exchange() 返回的整批申请结果和完成回执。
+// 本地 L1 <-> L2 原地迁址的完成回执；success 为 false 表示搬运失败或取消（亦可直接丢弃租约触发 RAII 回滚）。
+struct MigrationCompletion {
+    std::shared_ptr<const MigrationLease> lease;
+    bool success = true;
+};
+
+// exchange() 返回的整批申请结果、完成回执与按水位新颁发的迁址租约。
 struct BatchResult {
-    std::vector<Grant> grants;    // 与请求顺序一致。
-    std::vector<bool> accepted;  // 与回报顺序一致，未接收的物理页仍归提交方。
+    std::vector<Grant> grants;                                      // 与请求顺序一致。
+    std::vector<bool> accepted;                                     // 与 PendingKV 回报顺序一致，未接收的物理页仍归提交方。
+    std::vector<bool> migration_accepted;                           // 与 MigrationCompletion 回报顺序一致。
+    std::vector<std::shared_ptr<const MigrationLease>> migrations;  // 本轮按水位新颁发的原地迁址租约。
 };
 
 }  // namespace laoyao::infer::kv

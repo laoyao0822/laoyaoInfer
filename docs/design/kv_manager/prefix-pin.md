@@ -17,4 +17,4 @@
 ## 持有与归还
 
 - `PrefixPin` 只可移动（移动赋值会先归还旧引用），析构或显式 `PrefixManager::unpin()` 时自动解锁资源。
-- 多条请求可并发 pin 同一页：A 释放后 B 仍受保护，直到最后一份 pin 归还后该页才具备淘汰资格。[PrefixPin 实现](../../../csrc/kv_manager/kv_lease/prefix_pin.cpp)
+- 多条请求可并发 pin 同一页：A 释放后 B 仍受保护，直到最后一份 pin 归还后该页才具备淘汰资格；此外 `PrefixManager::relocate()` 仅允许零 pin 或调用方持有唯一 pin（`pins == 1`）时原地迁址，避免任何活跃读者的 `PrefixPin::operator[]` 物理页视图被中途改写。[PrefixPin 实现](../../../csrc/kv_manager/kv_lease/prefix_pin.cpp) · [前缀复用](prefix-manager.md#操作语义与分级水位驱逐)

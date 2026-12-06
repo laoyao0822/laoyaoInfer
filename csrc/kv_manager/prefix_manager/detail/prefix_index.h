@@ -20,7 +20,8 @@ struct PrefixSlot {
     std::size_t pins = 0;
     PrefixSlot* parent = nullptr;  // 需要保护父页的组指向直接父页。
     std::size_t children = 0;      // 当前仍在缓存中的直接子页数。
-    bool evictable = false;        // 当前是否已登记在策略的可淘汰集合中。
+    bool evictable = false;        // 当前是否满足 Drop 淘汰资格（已登记在策略的可淘汰集合中）。
+    bool demotable = false;        // 当前是否满足无 pin 降级资格（可从 HBM 迁往共享 DRAM，不破坏父子链）。
 };
 
 struct PrefixEntry {
@@ -43,8 +44,8 @@ struct PrefixIndex {
     std::vector<PrefixEntry*> match_path(std::span<const BlockHash> hashes);
     // 根据组件规则同步槽位在淘汰策略中的可淘汰状态。
     void sync_evictable(PrefixSlot& slot);
-    // 为一个已发布槽位增加持有引用并通知淘汰策略发生访问。
-    void acquire(PrefixSlot& slot);
+    // 为一个已发布槽位增加持有引用，按需通知淘汰策略发生访问。
+    void acquire(PrefixSlot& slot, bool record_access = true);
     // 归还一个槽位引用，满足组件淘汰条件时恢复淘汰资格。
     void release(PrefixSlot& slot);
 

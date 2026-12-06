@@ -13,20 +13,20 @@ namespace laoyao::infer {
 
 using ReservationId = std::uint64_t;
 
-struct PoolCapacity {
-    std::size_t total;
-    std::size_t free;
-    std::size_t reserved;
-};
-
-// 每个实例的控制线程独占一份。池号由启动时传入的容量顺序确定。
+// 每个共享域实例的控制线程独占一份。池号由启动时传入的容量顺序确定，支持多级（HBM / 共享 DRAM）与多域池。
 class KVAllocator {
 public:
-    explicit KVAllocator(std::span<const std::size_t> pool_sizes);
+    explicit KVAllocator(std::span<const std::size_t> pool_sizes, std::span<const PoolMeta> pool_metas = {});
     KVAllocator(const KVAllocator&) = delete;
     KVAllocator& operator=(const KVAllocator&) = delete;
 
     [[nodiscard]] std::size_t pool_count() const { return pools_.size(); }
+    [[nodiscard]] const PoolMeta& meta(PoolId pool) const { return metas_.at(pool); }
+    [[nodiscard]] std::span<const PoolMeta> metas() const { return metas_; }
+    [[nodiscard]] PoolTier tier(PoolId pool) const { return metas_.at(pool).tier; }
+    [[nodiscard]] std::optional<PoolId> demote_pool(PoolId pool) const { return metas_.at(pool).demote_pool; }
+    [[nodiscard]] std::vector<PoolId> pools_of_tier(PoolTier target_tier) const;
+
     [[nodiscard]] PoolCapacity capacity(PoolId pool) const;
     // 按 PoolId 返回各池的容量快照，可直接预留的数量为 free - reserved。
     [[nodiscard]] std::vector<PoolCapacity> capacities() const;
@@ -48,6 +48,7 @@ private:
     };
 
     std::vector<Pool> pools_;
+    std::vector<PoolMeta> metas_;
     std::unordered_map<ReservationId, std::vector<std::size_t>> reservations_;
     ReservationId next_reservation_ = 1;
 };

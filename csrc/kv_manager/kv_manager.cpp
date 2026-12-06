@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace laoyao::infer {
@@ -9,10 +10,15 @@ namespace laoyao::infer {
 // 空链只计算一次根哈希，每个新请求从同一命名空间和页大小开始。
 KVManager::KVManager(KVLayout layout)
     : empty_chain_(layout.page_size, layout.cache_namespace),
-      allocator_(layout.pool_sizes),
+      allocator_(layout.pool_sizes, layout.pool_metas),
       prefixes_(layout.page_size, std::move(layout.groups), std::move(layout.policy_factory)),
       pool_map_(detail::KVPoolMap::build(prefixes_.group_count(), layout.pool_sizes.size(),
-                                         std::move(layout.group_pools))) {}
+                                         std::move(layout.group_pools), allocator_.metas())),
+      migration_rollback_(std::make_shared<MigrationLease::RollbackBridge>(MigrationLease::RollbackBridge{
+          [this](std::span<const PhysicalPage> pages) {
+              if (has_pools()) release_physical_pages(pages);
+          },
+      })) {}
 
 void KVManager::acquire_physical_pages(std::span<const PhysicalPage> pages) {
     for (const auto& page : pages) allocator_.acquire(page.pool_id, {&page.page_id, 1});
@@ -59,20 +65,58 @@ void KVManager::release_request(const std::string& request_id) {
     requests_.erase(it);
 }
 
+std::vector<std::vector<PoolId>> KVManager::resolve_target_pools(std::span<const PoolId> target_pools,
+                                                                 std::span<const std::size_t> missing) const {
+    const auto group_count = missing.size();
+    std::vector<std::vector<PoolId>> per_group(group_count);
+
+    if (target_pools.empty()) {
+        for (std::size_t g = 0; g < group_count; ++g) {
+            if (missing[g] == 0) continue;
+            const auto defaults = pool_map_.alloc_pools_of(g);
+            if (defaults.empty()) throw std::logic_error("cache group has no DeviceHBM pool configured");
+            const auto domain0 = allocator_.meta(defaults.front()).domain_id;
+            if (std::ranges::any_of(defaults, [this, domain0](PoolId p) { return allocator_.meta(p).domain_id != domain0; })) {
+                throw std::invalid_argument("target_pools is required when cache group spans multiple HBM domains");
+            }
+            per_group[g].assign(defaults.begin(), defaults.end());
+        }
+        return per_group;
+    }
+
+    std::unordered_set<PoolId> requested;
+    requested.reserve(target_pools.size());
+    for (const PoolId pool : target_pools) {
+        if (pool >= allocator_.pool_count()) throw std::out_of_range("target_pool out of range");
+        if (!requested.insert(pool).second) throw std::invalid_argument("duplicate pool in target_pools");
+    }
+
+    for (std::size_t g = 0; g < group_count; ++g) {
+        if (missing[g] == 0) continue;
+        for (const PoolId pool : pool_map_.pools_of(g)) {
+            if (requested.contains(pool)) per_group[g].push_back(pool);
+        }
+        if (per_group[g].empty()) {
+            throw std::invalid_argument("target_pools does not cover cache group " + std::to_string(g));
+        }
+    }
+    return per_group;
+}
+
 bool KVManager::can_evict_shortfalls(std::span<const std::size_t> counts) const {
     for (PoolId pool = 0; pool < counts.size(); ++pool) {
         const auto cap = allocator_.capacity(pool);
-        if (counts[pool] <= cap.free - cap.reserved) continue;
+        if (counts[pool] <= cap.available()) continue;
         if (counts[pool] > cap.total - cap.reserved) return false;
         if (std::ranges::none_of(pool_map_.groups_of(pool),
-                                 [this](std::size_t g) { return prefixes_.evictable_count(g) > 0; })) {
+                                 [this, pool](std::size_t g) { return prefixes_.evictable_count(g, pool) > 0; })) {
             return false;
         }
     }
     return true;
 }
 
-// 为指定物理池淘汰关联缓存组并归还索引物理引用，力争新腾出至少 target_pages 个空闲页。
+// 为指定物理池按池精准淘汰关联缓存组并归还索引物理引用，力争新腾出至少 target_pages 个空闲页。
 std::size_t KVManager::evict(PoolId pool, std::size_t target_pages) {
     const auto groups = pool_map_.groups_of(pool);
     if (target_pages == 0) return 0;
@@ -80,7 +124,7 @@ std::size_t KVManager::evict(PoolId pool, std::size_t target_pages) {
     while (allocator_.capacity(pool).free - initial_free < target_pages) {
         bool progress = false;
         for (const auto group_id : groups) {
-            auto evicted = prefixes_.evict(group_id, 1);
+            auto evicted = prefixes_.evict(group_id, 1, pool);
             if (evicted.empty()) continue;
             progress = true;
             for (const auto& resource : evicted) release_physical_pages(resource.pages);
@@ -97,7 +141,7 @@ std::optional<ReservationId> KVManager::try_reserve(std::span<const std::size_t>
     if (!can_evict_shortfalls(counts)) return std::nullopt;
     for (PoolId pool = 0; pool < counts.size(); ++pool) {
         const auto cap = allocator_.capacity(pool);
-        const auto available = cap.free - cap.reserved;
+        const auto available = cap.available();
         if (counts[pool] > available && evict(pool, counts[pool] - available) < counts[pool] - available) {
             return std::nullopt;
         }
@@ -144,17 +188,22 @@ void KVManager::validate_requests(std::span<const Request> requests, std::span<c
     }
 }
 
-// 同一轮刚发布的页可被新请求立即命中，已提交任务可以用原租约独立收尾。
+// 同一轮刚发布的页与刚回收的旧页立即可见，新请求先 pin 热前缀再按需触发水位降级。
 KVManager::BatchResult KVManager::exchange(std::span<const Request> requests,
                                            std::span<const Completion> completions,
-                                           std::span<const std::string> released) {
+                                           std::span<const std::string> released,
+                                           std::span<const MigrationCompletion> migrations,
+                                           bool plan_watermark) {
     validate_requests(requests, released);
     BatchResult result;
     result.accepted.reserve(completions.size());
+    result.migration_accepted.reserve(migrations.size());
     result.grants.reserve(requests.size());
     for (const auto& completion : completions) result.accepted.push_back(settle(completion));
+    for (const auto& migration : migrations) result.migration_accepted.push_back(settle_migration(migration));
     for (const auto& id : released) release_request(id);
     for (const auto& request : requests) result.grants.push_back(acquire(request));
+    if (plan_watermark) apply_watermark(result.migrations);
     return result;
 }
 
@@ -240,29 +289,108 @@ bool KVManager::settle(const Completion& completion) {
     return published.accepted;
 }
 
-// 为请求备齐到 target_tokens 的全部槽位：自动同步已就绪段、跨池原子预留与领页写入块表。
-bool KVManager::prepare(const std::string& request_id, std::size_t target_tokens) {
+// 结算在途本地原地迁址租约：成功时校验独占 pin 原子迁址并释放旧池索引引用，变热或失败时回滚预领目标页。
+bool KVManager::settle_migration(const MigrationCompletion& completion) {
+    const auto& lease = completion.lease;
+    if (!lease || lease->state_ != MigrationLease::State::Pending ||
+        lease->rollback_.lock() != migration_rollback_) {
+        return false;
+    }
+    if (!completion.success) {
+        lease->abort();
+        return true;
+    }
+    auto old_pages = prefixes_.relocate(lease->src_pin_, lease->dst_pages_);
+    if (!old_pages) {
+        // 拷贝中途被新请求命中变热（pins > 1）：拒绝迁址并自动退回预领目标页与自身 pin。
+        lease->abort();
+        return false;
+    }
+    // 目标页引用已正式转交给前缀索引；解除回滚钩子并立即归还旧池索引引用。
+    lease->state_ = MigrationLease::State::Committed;
+    lease->rollback_.reset();
+    if (has_pools()) release_physical_pages(*old_pages);
+    return true;
+}
+
+// 执行 EvictionPolicy::plan_watermark() 产出的决策：先执行 DRAM Drop，再为冷 HBM 槽颁发 MigrationLease。
+void KVManager::apply_watermark(std::vector<std::shared_ptr<const MigrationLease>>& out) {
+    if (!has_pools()) return;
+    const auto metas = allocator_.metas();
+    const auto group_count = prefixes_.group_count();
+    for (std::size_t g = 0; g < group_count; ++g) {
+        const auto caps = allocator_.capacities();
+        const auto decision = prefixes_.plan_watermark(g, caps, metas);
+        if (decision.empty()) continue;
+
+        for (const auto& drop : decision.drops) {
+            if (auto evicted = prefixes_.evict_key({drop.key, g})) {
+                release_physical_pages(evicted->pages);
+            }
+        }
+
+        for (const auto& demote : decision.demotions) {
+            if (demote.dst_pools.empty()) continue;
+            const PrefixKey key{demote.key, g};
+            auto src_pin = prefixes_.pin_for_migration(key);
+            if (src_pin.size() != 1) continue;
+
+            std::vector<std::size_t> counts(allocator_.pool_count(), 0);
+            bool valid_dst = true;
+            for (const PoolId dst_pool : demote.dst_pools) {
+                if (dst_pool >= counts.size()) {
+                    valid_dst = false;
+                    break;
+                }
+                ++counts[dst_pool];
+            }
+            if (!valid_dst) continue;
+
+            const auto reservation = allocator_.try_reserve(counts);
+            if (!reservation) continue;  // 目标池余量不足，src_pin 离开作用域自动归还。
+
+            std::vector<PhysicalPage> dst_pages;
+            dst_pages.reserve(demote.dst_pools.size());
+            for (const PoolId dst_pool : demote.dst_pools) {
+                const auto pages = allocator_.acquire(dst_pool, *reservation, 1);
+                dst_pages.push_back({dst_pool, pages.front()});
+            }
+            std::vector<PhysicalPage> src_pages(src_pin[0].pages.begin(), src_pin[0].pages.end());
+            out.push_back(std::shared_ptr<MigrationLease>(new MigrationLease(
+                next_migration_id_++, key, std::move(src_pin), std::move(src_pages), std::move(dst_pages),
+                migration_rollback_)));
+        }
+    }
+}
+
+// 为请求备齐到 target_tokens 的全部槽位：按 target_pools（或默认 DeviceHBM 池）跨池原子预留与领页写入块表。
+bool KVManager::prepare(const std::string& request_id, std::size_t target_tokens,
+                        std::span<const PoolId> target_pools) {
     auto& req = requests_.at(request_id);
     sync_pending_ready(req);
     const auto group_count = req.groups.size();
     std::vector<std::size_t> missing(group_count, 0);
-    std::vector<std::size_t> counts(allocator_.pool_count(), 0);
     std::size_t total_missing = 0;
     for (std::size_t g = 0; g < group_count; ++g) {
         missing[g] = req.groups[g].missing_slots(req.confirmed_tokens, target_tokens, req.page_size());
         total_missing += missing[g];
-        if (missing[g] == 0) continue;
-        if (!has_pools()) throw std::logic_error("KVManager has no physical pools configured");
-        for (const PoolId pool : pool_map_.pools_of(g)) counts[pool] += missing[g];
     }
     if (total_missing == 0) return true;
+    if (!has_pools()) throw std::logic_error("KVManager has no physical pools configured");
+
+    const auto per_group_pools = resolve_target_pools(target_pools, missing);
+    std::vector<std::size_t> counts(allocator_.pool_count(), 0);
+    for (std::size_t g = 0; g < group_count; ++g) {
+        if (missing[g] == 0) continue;
+        for (const PoolId pool : per_group_pools[g]) counts[pool] += missing[g];
+    }
 
     const auto reservation = try_reserve(counts);
     if (!reservation) return false;
 
     for (std::size_t g = 0; g < group_count; ++g) {
         if (missing[g] == 0) continue;
-        const auto pools = pool_map_.pools_of(g);
+        const auto& pools = per_group_pools[g];
         std::vector<SlotPages> allocated(missing[g]);
         for (auto& slot : allocated) slot.reserve(pools.size());
         for (const PoolId pool : pools) {

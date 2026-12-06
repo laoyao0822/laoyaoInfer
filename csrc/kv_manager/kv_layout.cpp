@@ -8,8 +8,11 @@
 namespace laoyao::infer::detail {
 
 KVPoolMap KVPoolMap::build(std::size_t group_count, std::size_t pool_count,
-                           std::vector<std::vector<PoolId>> group_pools) {
+                           std::vector<std::vector<PoolId>> group_pools, std::span<const PoolMeta> pool_metas) {
     KVPoolMap map;
+    if (!pool_metas.empty() && pool_metas.size() != pool_count) {
+        throw std::invalid_argument("KV pool_metas count must match pool_sizes count");
+    }
     if (pool_count == 0) {
         if (!group_pools.empty()) throw std::invalid_argument("KV group pools require physical pools");
         return map;
@@ -31,11 +34,26 @@ KVPoolMap KVPoolMap::build(std::size_t group_count, std::size_t pool_count,
     }
 
     map.pool_groups_.resize(pool_count);
+    map.alloc_group_pools_.resize(group_count);
     for (std::size_t g = 0; g < group_pools.size(); ++g) {
+        std::vector<PoolId> seen_in_group;
+        seen_in_group.reserve(group_pools[g].size());
         for (const auto pool : group_pools[g]) {
             if (pool >= pool_count) throw std::out_of_range("KV pool id out of range");
+            if (std::ranges::find(seen_in_group, pool) != seen_in_group.end()) {
+                throw std::invalid_argument("duplicate KV pool id in cache group");
+            }
+            seen_in_group.push_back(pool);
             auto& mapped = map.pool_groups_[pool];
             if (std::ranges::find(mapped, g) == mapped.end()) mapped.push_back(g);
+
+            const PoolTier tier = pool_metas.empty() ? PoolTier::DeviceHBM : pool_metas[pool].tier;
+            if (tier == PoolTier::DeviceHBM) {
+                map.alloc_group_pools_[g].push_back(pool);
+            }
+        }
+        if (map.alloc_group_pools_[g].empty()) {
+            throw std::invalid_argument("cache group has no DeviceHBM pool configured");
         }
     }
     map.group_pools_ = std::move(group_pools);

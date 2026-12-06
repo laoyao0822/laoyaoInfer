@@ -67,24 +67,34 @@ std::vector<PrefixEntry*> PrefixIndex::match_path(std::span<const BlockHash> has
     return path;
 }
 
-// 槽位淘汰资格发生翻转时，通知所属缓存组的淘汰策略。
+// 槽位淘汰或降级资格发生翻转时，通知所属缓存组的淘汰策略。
 void PrefixIndex::sync_evictable(PrefixSlot& slot) {
     const auto g = slot.resource.group_id;
     const bool now_evictable = groups[g].can_evict(slot.pins, slot.children);
-    if (slot.evictable == now_evictable) return;
-    slot.evictable = now_evictable;
-    if (now_evictable) {
-        policies[g]->on_evictable(*slot.key);
-    } else {
-        policies[g]->on_protected(*slot.key);
+    if (slot.evictable != now_evictable) {
+        slot.evictable = now_evictable;
+        if (now_evictable) {
+            policies[g]->on_evictable(*slot.key);
+        } else {
+            policies[g]->on_protected(*slot.key);
+        }
+    }
+    const bool now_demotable = (slot.pins == 0);
+    if (slot.demotable != now_demotable) {
+        slot.demotable = now_demotable;
+        if (now_demotable) {
+            policies[g]->on_demotable(*slot.key);
+        } else {
+            policies[g]->on_demote_protected(*slot.key);
+        }
     }
 }
 
-// 增加一次 pin，同步保护状态并通知策略发生访问。
-void PrefixIndex::acquire(PrefixSlot& slot) {
+// 增加一次 pin，同步保护状态，按需通知策略发生访问。
+void PrefixIndex::acquire(PrefixSlot& slot, bool record_access) {
     ++slot.pins;
     sync_evictable(slot);
-    policies[slot.resource.group_id]->on_access(*slot.key);
+    if (record_access) policies[slot.resource.group_id]->on_access(*slot.key);
 }
 
 // 归还一次 pin，满足组件淘汰条件时恢复淘汰资格。
@@ -94,6 +104,30 @@ void PrefixIndex::release(PrefixSlot& slot) {
 }
 
 }  // namespace detail
+
+namespace {
+
+// 在已持锁的前提下摘除条目中的一个已发布槽位，并同步父节点子页计数与条目回收。
+PrefixResource detach_slot(detail::PrefixIndex& index,
+                           std::unordered_map<BlockHash, detail::PrefixEntry, BlockHashHasher>::iterator entry,
+                           std::size_t group_id) {
+    auto& slot = entry->second.slots[group_id];
+    auto removed = std::move(slot.resource);
+    slot.key = nullptr;
+    slot.evictable = false;
+    slot.demotable = false;
+    if (auto* parent = std::exchange(slot.parent, nullptr)) {
+        --parent->children;
+        index.sync_evictable(*parent);
+    }
+    // 多个组共用一个哈希条目，最后一个槽清空后才删除条目。
+    if (std::ranges::none_of(entry->second.slots, [](const auto& s) { return s.key; })) {
+        index.entries.erase(entry);
+    }
+    return removed;
+}
+
+}  // namespace
 
 // 按实例的页大小、缓存组和淘汰策略创建本地前缀索引。
 PrefixManager::PrefixManager(std::size_t page_size, std::vector<CacheGroup> groups,
@@ -189,6 +223,21 @@ PrefixPin PrefixManager::pin_ready(const PrefixKey& key) {
     return pin;
 }
 
+// 后台迁址专用锁页：仅在当前无活跃 pin（pins == 0）时加 pin，且不刷新 LRU 访问时间。
+PrefixPin PrefixManager::pin_for_migration(const PrefixKey& key) {
+    auto& index = *index_;
+    if (key.group_id >= index.groups.size()) return {};
+    std::lock_guard lock(index.mutex);
+    auto it = index.entries.find(key.hash);
+    if (it == index.entries.end()) return {};
+    auto& slot = it->second.slots[key.group_id];
+    if (!slot.key || slot.pins != 0) return {};
+    PrefixPin pin;
+    pin.slots_.push_back(&slot);
+    pin.acquire(index_, /*record_access=*/false);
+    return pin;
+}
+
 // 发布并取得原槽位或新槽位的引用。
 PrefixPublishResult PrefixManager::publish_and_pin(const PrefixKey& key, PrefixResource resource,
                                                    std::optional<BlockHash> parent) {
@@ -202,37 +251,81 @@ PrefixPublishResult PrefixManager::publish_and_pin(const PrefixKey& key, PrefixR
     return {accepted, std::move(pin)};
 }
 
-// 返回指定缓存组策略当前可直接淘汰的槽位数。
-std::size_t PrefixManager::evictable_count(std::size_t group_id) const {
+// 返回指定缓存组策略当前可直接淘汰的槽位数；提供 pool 时仅统计该物理池上的可淘汰槽位。
+std::size_t PrefixManager::evictable_count(std::size_t group_id, std::optional<PoolId> pool) const {
     auto& index = *index_;
     std::lock_guard lock(index.mutex);
-    return index.policies.at(group_id)->evictable_count();
+    const auto& policy = *index.policies.at(group_id);
+    return pool ? policy.evictable_count(*pool) : policy.evictable_count();
 }
 
 // 每次移除一个完整的组槽，将其物理页列表一并交回调用方。
-std::vector<PrefixResource> PrefixManager::evict(std::size_t group_id, std::size_t count) {
+std::vector<PrefixResource> PrefixManager::evict(std::size_t group_id, std::size_t count, std::optional<PoolId> pool) {
     auto& index = *index_;
     std::lock_guard lock(index.mutex);
     auto& policy = *index.policies.at(group_id);
     std::vector<PrefixResource> removed;
     while (removed.size() < count) {
-        const auto victim = policy.pop_victim();
+        const auto victim = pool ? policy.pop_victim(*pool) : policy.pop_victim();
         if (!victim) break;
         auto entry = index.entries.find(*victim);
-        auto& slot = entry->second.slots[group_id];
-        removed.push_back(std::move(slot.resource));
-        slot.key = nullptr;
-        slot.evictable = false;
-        if (auto* parent = std::exchange(slot.parent, nullptr)) {
-            --parent->children;
-            index.sync_evictable(*parent);
-        }
-        // 多个组共用一个哈希条目，最后一个槽清空后才删除条目。
-        if (std::ranges::none_of(entry->second.slots, [](const auto& s) { return s.key; })) {
-            index.entries.erase(entry);
-        }
+        if (entry == index.entries.end() || !entry->second.slots[group_id].key) continue;
+        removed.push_back(detach_slot(index, entry, group_id));
     }
     return removed;
+}
+
+// 按指定键精准淘汰一个当前可淘汰的组槽，同时从策略中摘除该键。
+std::optional<PrefixResource> PrefixManager::evict_key(const PrefixKey& key) {
+    auto& index = *index_;
+    if (key.group_id >= index.groups.size()) return std::nullopt;
+    std::lock_guard lock(index.mutex);
+    auto entry = index.entries.find(key.hash);
+    if (entry == index.entries.end()) return std::nullopt;
+    auto& slot = entry->second.slots[key.group_id];
+    if (!slot.key || !slot.evictable) return std::nullopt;
+    index.policies[key.group_id]->on_erase(*slot.key);
+    return detach_slot(index, entry, key.group_id);
+}
+
+// 原地替换无 pin 槽位的物理页位置并同步策略池分桶，不破坏父子保护链；存在活跃 pin 时拒绝迁址。
+std::optional<std::vector<PhysicalPage>> PrefixManager::relocate(const PrefixKey& key,
+                                                                 std::vector<PhysicalPage> new_pages) {
+    auto& index = *index_;
+    if (key.group_id >= index.groups.size() || new_pages.empty()) return std::nullopt;
+    std::lock_guard lock(index.mutex);
+    auto entry = index.entries.find(key.hash);
+    if (entry == index.entries.end()) return std::nullopt;
+    auto& slot = entry->second.slots[key.group_id];
+    if (!slot.key || slot.pins != 0) return std::nullopt;
+    auto old_pages = std::exchange(slot.resource.pages, std::move(new_pages));
+    index.policies[key.group_id]->on_relocate(*slot.key, slot.resource);
+    return old_pages;
+}
+
+// 仅在 sole_pin 为该槽位唯一 pin（pins == 1）时原子原地切址并释放该 pin，避免改写其他活跃读者的 PrefixPin 视图。
+std::optional<std::vector<PhysicalPage>> PrefixManager::relocate(PrefixPin& sole_pin,
+                                                                 std::vector<PhysicalPage> new_pages) {
+    auto& index = *index_;
+    if (sole_pin.index_ != index_ || sole_pin.slots_.size() != 1 || new_pages.empty()) return std::nullopt;
+    std::lock_guard lock(index.mutex);
+    auto* slot = sole_pin.slots_.front();
+    if (!slot || !slot->key || slot->pins != 1) return std::nullopt;
+    const auto group_id = slot->resource.group_id;
+    auto old_pages = std::exchange(slot->resource.pages, std::move(new_pages));
+    index.policies[group_id]->on_relocate(*slot->key, slot->resource);
+    index.release(*slot);
+    sole_pin.slots_.clear();
+    sole_pin.index_.reset();
+    return old_pages;
+}
+
+// 透传容量与层级元数据给指定缓存组的 EvictionPolicy，产出水位驱逐决策。
+WatermarkDecision PrefixManager::plan_watermark(std::size_t group_id, std::span<const PoolCapacity> caps,
+                                                std::span<const PoolMeta> metas) const {
+    auto& index = *index_;
+    std::lock_guard lock(index.mutex);
+    return index.policies.at(group_id)->plan_watermark(caps, metas);
 }
 
 }  // namespace laoyao::infer

@@ -36,8 +36,8 @@ public:
 
 private:
     friend class PrefixManager;
-    // 在调用方的索引锁内取得已收集的槽位引用。
-    void acquire(const std::shared_ptr<detail::PrefixIndex>& index);
+    // 在调用方的索引锁内取得已收集的槽位引用；后台迁址锁页时可关闭 record_access 避免污染 LRU。
+    void acquire(const std::shared_ptr<detail::PrefixIndex>& index, bool record_access = true);
     // 归还持有的所有引用，并清空凭据。
     void release() noexcept;
     std::shared_ptr<detail::PrefixIndex> index_;

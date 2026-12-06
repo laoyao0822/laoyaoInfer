@@ -11,7 +11,7 @@
 
 namespace laoyao::infer {
 
-// 单个推理实例的 KV 布局：描述前缀缓存组、淘汰策略及各物理显存池映射。
+// 单个共享域推理实例的 KV 布局：描述前缀缓存组、淘汰策略及多级多域物理池映射。
 struct KVLayout {
     std::size_t page_size = 0;
     std::string cache_namespace;
@@ -19,24 +19,31 @@ struct KVLayout {
     EvictionPolicyFactory policy_factory = make_lru_eviction_policy;
     std::vector<std::size_t> pool_sizes{};
     std::vector<std::vector<PoolId>> group_pools{};
+    // 可选池元信息：留空时默认所有池均为 {PoolTier::DeviceHBM, domain_id=0}。
+    std::vector<PoolMeta> pool_metas{};
 };
 
 namespace detail {
 
-// 维护缓存组与物理池的正反向映射，供 KVManager 分配与按池淘汰查询。
+// 维护缓存组与多级物理池的正反向映射，区分全部关联池与默认主分配池（DeviceHBM）。
 class KVPoolMap {
 public:
     KVPoolMap() = default;
     // 校验组与物理池的映射关系并建立正反向查询表。
     [[nodiscard]] static KVPoolMap build(std::size_t group_count, std::size_t pool_count,
-                                         std::vector<std::vector<PoolId>> group_pools);
+                                         std::vector<std::vector<PoolId>> group_pools,
+                                         std::span<const PoolMeta> pool_metas = {});
 
     bool empty() const { return pool_groups_.empty(); }
+    // 返回该组关联的全部物理池（含 HBM 与共享 DRAM）。
     std::span<const PoolId> pools_of(std::size_t group_id) const { return group_pools_.at(group_id); }
+    // 返回该组默认的 L1 主分配池（仅 DeviceHBM，防止未指定 target_pools 时误领 L2 DRAM）。
+    std::span<const PoolId> alloc_pools_of(std::size_t group_id) const { return alloc_group_pools_.at(group_id); }
     std::span<const std::size_t> groups_of(PoolId pool) const { return pool_groups_.at(pool); }
 
 private:
-    std::vector<std::vector<PoolId>> group_pools_;        // group_id -> 该组使用的物理池列表。
+    std::vector<std::vector<PoolId>> group_pools_;        // group_id -> 该组使用的全部物理池列表。
+    std::vector<std::vector<PoolId>> alloc_group_pools_;  // group_id -> 该组默认的 DeviceHBM 主分配池列表。
     std::vector<std::vector<std::size_t>> pool_groups_;   // pool_id -> 往该池存放页的缓存组列表。
 };
 
