@@ -1,23 +1,23 @@
 # KV Cache 总体设计
 
-> **这篇文档讲什么**：单个推理实例内本地 KV Cache 的模块分层、对外接口与复用/释放主链路。  
-> **核心设计**：`KVManager` 对外收敛为 6 个请求级与只读接口，屏蔽物理池、淘汰和 `PrefixPin` 细节；内部以 `RequestKV` 托管 Full / SWA / KDA 块表，配合 `PrefixManager` 共享前缀、`KVAllocator` 跨池原子领页。
+> **这篇文档讲什么**：单个共享域推理实例内 `KVManager`（统一管辖各 GPU HBM 与整机共享 DRAM）的模块分层、对外接口与复用/释放主链路。  
+> **核心设计**：每个共享域实例（P、D 严格分角色独立，不混部）全局仅持 1 份 `KVManager`；对外收敛为 6 个请求级与只读接口，内部以 `RequestKV` 托管 Full / SWA / KDA 块表，P/D 各自的 L1（HBM）与 L2（整机共享 DRAM）均接入同一 `PrefixManager`，由 `KVAllocator` 统一管多级多域物理池、`EvictionPolicy` 承接水位驱逐、`PendingKV` 原生支撑 per-layer 异步传输。
 
 ## 组件关系
 
-每个推理实例通过一个 `KVManager` 管理本地设备 KV。完整页或状态快照在本地就绪并发布后，才能被其他请求命中。[KVManager 接口](../../../csrc/kv_manager/kv_manager.h)
+每个共享域推理实例通过全局唯一的 `KVManager` 统一管理本域内所有 GPU 的 L1（HBM）池与整机共享的 L2（Pinned DRAM）池。完整页或状态快照就绪并发布后，即可被域内任意计算域的新请求命中。[KVManager 接口](../../../csrc/kv_manager/kv_manager.h)
 
 ```mermaid
 flowchart TD
-    S["Scheduler"] -->|exchange / prepare / confirm| K["KVManager"]
-    S -.异步生产任务持有.-> W["PendingKV"]
-    E_ENG["Engine / 路由"] -.capacities / search / find_request.-> K
+    S["Global Scheduler"] -->|exchange / prepare / confirm| K["KVManager"]
+    S -.per-layer / 异步传输持有.-> W["PendingKV"]
+    E_ENG["Global Engine / 路由"] -.capacities / search / find_request.-> K
     K -->|按请求托管块表与租约| R["RequestKV · GroupKV"]
-    K -->|匹配 / 发布 / 淘汰| P["PrefixManager"]
+    K -->|L1+L2 统一前缀匹配 / 发布 / 淘汰| P["PrefixManager"]
     K -->|托管保护| H["PrefixPin"]
-    K -->|按段登记生产权| W
-    K -->|跨池原子预留与领页| A["KVAllocator → GPUAllocator"]
-    P -->|选择淘汰目标| EV["EvictionPolicy"]
+    K -->|按段登记唯一生产权| W
+    K -->|跨级跨域原子预留与领页| A["KVAllocator (HBM_0..K-1 + Shared DRAM)"]
+    P -->|满池淘汰与水位 Demote/Drop 决策| EV["EvictionPolicy"]
 ```
 
 - **租约归属**：已就绪资源的 `PrefixPin` 由 `KVManager` 在 `RequestKV` 中托管，随裁剪或 `exchange(..., released)` 自动归还；仅在登记异步或共享生产目标（`targets`）时，外部在途任务另持一份 `PendingKV` 作为完成回报凭证。[请求账本](request-kv.md) · [前缀保护](prefix-pin.md) · [待发布租约](pending-kv.md)
@@ -30,7 +30,7 @@ flowchart TD
 | --- | --- | --- |
 | **只读查询** | `capacities()` / `search()` / `find_request()` | 读取各池容量、近似前缀命中长度与单条请求真实块表（Engine 据此按 rank 生成增量） |
 | **批量交接** | `exchange(requests, completions, released)` | 调度边界依次结算异步回报、释放退出请求的物理引用，并为新请求匹配前缀入表及登记生产目标 |
-| **备齐显存** | `prepare(request_id, target_tokens)` | 同步已就绪异步段，按组件算净缺口，不足时自动淘汰可淘汰前缀再跨池原子领页；仍不足返回 `false` 且不改账本 |
+| **备齐显存** | `prepare(request_id, target_tokens, target_pools)` | 同步已就绪异步段，按组件向显式指定的目标存储池（`target_pools`）算净缺口，不足时经 `EvictionPolicy` 淘汰或按水位降级再跨池原子领页；仍不足返回 `false` 且不改账本（`KVManager` 保持纯存储视角，不感知计算落点） |
 | **确认发布** | `confirm(request_id, confirmed_inputs)` | GPU 回报后将新写满整页（Full/SWA）自动发布进 `PrefixManager`，再裁剪 SWA 出窗老页与 KDA 只读初态快照 |
 
 ## 选批前近似查询（`search`）
@@ -50,4 +50,4 @@ flowchart TD
 | 所需段已有生产者 | 在申请方的 `PendingKV` 中标明前置依赖，复用同一次计算或传输 |
 | 所需段尚无人生产 | 为缺失的页和缓存组登记唯一生产者，把发布权交给该任务 |
 
-Worker 上报物理池布局、与 Engine 主循环对接及 `TransferManager` 跨节点搬运接入，属于后续集成。[组件与物理池模型](kv-allocator.md#组件与物理池模型)
+L3（SSD / 分布式集群存储）与跨节点搬运由 `TransferManager` 独立接入，不侵入本地 L1/L2 核心账本；Decode Sparse Offload 当前暂不实现，仅在多级池与策略接口预留扩展位。[组件与多级物理池模型](kv-allocator.md#组件与多级物理池模型)

@@ -9,10 +9,10 @@
 
 | 阶段 | 方向 | 消息 | 核心字段 |
 | --- | --- | --- | --- |
-| **启动握手** | Worker → Engine | `WorkerSpec` | `rank`、本 rank 缓存组规格（Full / SWA / KDA 及页长）、各本地池可用容量 |
-| | Engine → Worker | `KVInitPlan` | 各本地池最终分配的物理块数/槽数与实例 `cache_namespace` |
-| **单步执行** | Engine → Worker | `ExecutionPlan` | `step_id`、类型（Prefill / Decode / Dummy）、`new_requests`（首次全量）、`cached_requests`（续步增量）、`finished_request_ids`（排序清理列表） |
-| | Worker → Engine | `WorkerOutput` | `step_id`、每条请求实际确认终点 `confirmed_end`、本步采样/MTP 接受的新 token 列表、失败标记 |
+| **启动握手** | Worker → Engine | `WorkerSpec` | `rank`、本 rank 缓存组规格（Full / SWA / KDA 及页长）、各本地池可用容量与 `PoolTier`（`DeviceHBM` / `HostDRAM`、`tp_shared`） |
+| | Engine → Worker | `KVInitPlan` | 各本地 HBM 池与整机共享 L2 DRAM 池的最终分配块数/槽数及实例 `cache_namespace` |
+| **单步执行** | Engine → Worker | `ExecutionPlan` | `step_id`、类型（Prefill / Decode / Cleanup / Dummy）、`new_requests`（首次全量）、`cached_requests`（续步增量）、`finished_request_ids`（排序清理列表），以及预留的可选 `transfers`（承载 per-layer L2↔L1 搬运与未来冷热迁址） |
+| | Worker → Engine | `WorkerOutput` | `step_id`、各 DP 域 `output_rank` 回传的每条请求实际确认终点 `confirmed_end`、采样/MTP 新 token 列表、失败标记（及预留的传输完成确认） |
 
 ## 按 rank 块表增量与规划流水线（`KvDeltaPlanner`）
 
@@ -20,7 +20,7 @@
 
 1. **首次入场（`new_requests`）**：该 rank 尚未见过该 `request_id`，下发完整初态（`prompt_token_ids`、生成与采样参数、本 rank 所属池的完整初始本地页号列表及 `[begin, end)` / `sample`）。
 2. **续步增量（`cached_requests`）**：仅对比上次游标提取新增部分：
-   - **Full**：仅追加新分配的本地页号 delta；
+   - **Full**：仅追加新分配的本地页号 delta（`SlotDeltaPayload` 保持 `std::variant` 开放扩展，为未来 Decode Sparse Offload 混用 HBM/DRAM 页与原地迁址预留变体槽位，当前暂不实现）；
    - **SWA**：追加新页号 delta 并同步裁剪后的窗口起点 `slot_base`；
    - **KDA**：仅在可写槽首次分配或只读初态快照状态变化（绑定/消费释放）时下发变更。
 3. **退场清理（`finished_request_ids`）**：将 `Scheduler` 本轮释放的请求 ID 统一排序后下发全部参与 rank（排序确保各 TP rank 回收本地槽位编号严格一致），同时清除本地游标。

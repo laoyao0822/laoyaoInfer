@@ -29,7 +29,7 @@ python/laoyao_infer/attention/
 | **块表 / 状态表** | 2D `int32[max_reqs, max_blocks]` GPU 块表（SWA 附带 `slot_base`），直接消费 `FullSlotDelta` / `SwaSlotDelta` | 1D `int32[max_reqs]` `working_slot` 与 `restore_from` 索引表，直接消费 `LinearStateDelta` |
 | **算子元数据** | 按本步 `req_slots` gather 块表并算写入槽 `slot_mapping` | 按本步 `req_slots` gather `working_slot` 与 COW 拷贝清单 |
 
-后端**不认识 `request_id`**，只按 `RequestSlots` 分配的稳定整数 `req_slot` 索引行（退场时由 `ModelRunner` 通知释放对应行）。
+后端**不认识 `request_id`**，只按 `RequestSlots` 分配的稳定整数 `req_slot` 索引行（退场时由 `ModelRunner` 通知释放对应行）。开启 L2 时，同机各 GPU/DP Worker 共同挂载同一份 `/dev/shm` 共享 DRAM 池（采用与 GPU 一致的 `layer_first` 布局，直接支撑 per-layer L2↔L1 异步传输，并为未来 Decode Sparse Offload 预留 UVA 直读基础）。
 
 ## 共享前缀与 COW 处理
 

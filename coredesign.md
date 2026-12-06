@@ -1,22 +1,21 @@
 
-1 Scheduler 与执行 Engine 分离。每个实例以独立的 C++ 可执行文件启动控制进程。
-C++ 主程序创建 Scheduler 和 KVManager，由原生事件循环驱动。Python 模型运行时位于各 rank 的 Worker 进程
-每个实例设一个 C++ 主控运行 Scheduler 和 KVManager，每个 rank 运行一个 Python Worker。Engine 通过异步 IPC 下发执行计划、汇总 StepResult，TransferManager 独立负责 KV 搬运。。
-每个实例有且只有一个scheduler
+1 Scheduler 与执行 Engine 分离。每个推理实例（覆盖单共享域：同机 / 同 EP-NVLink-DRAM 共享域内的全部 DP × CP × TP × PP 的 GPU）仅启动唯一 1 个 C++ 控制进程。
+C++ 主程序创建全局唯一的 Scheduler、KVManager 和 Engine，由原生事件循环驱动；Python 模型运行时位于各 rank 的 Worker 进程。Engine 通过异步 IPC 下发执行计划、汇总各 DP 域回包生成 StepResult，TransferManager 独立负责跨节点/L3 KV 搬运。
+每个共享域实例有且只有一个全局 Scheduler 与一套 KVManager（避免多 DP 拆分 N+1 份 Scheduler/PrefixManager 割裂，原生支撑共享 DRAM、Dynamic CP/DP 与 MoE EP 锁步）。
 
-2 	P、D 复用同一套调度和执行实现，每个推理实例独立运行一个 Scheduler。
+2 	P、D 复用同一套调度和执行实现，严格分角色独立部署（不考虑 PD 混部）；P、D 实例各自的 L1（HBM）与 L2（DRAM）均接入各自的全局 PrefixManager。
 
 3 KVManager 在控制进程内统一管理 PrefixManager 和 KVAllocator。
 Scheduler 通过进程内 C++ 接口向 KVManager 查询容量、申请预留、提交和释放。
 
 
-4 dram/ssd kv cache作为外部单独的进程以及组建存在
+4 L2（整机 Host Pinned DRAM）作为内部共享池纳入 KVManager 与 KVAllocator，由同域内全部 GPU / DP / TP 共享动态池化（不按 GPU rank 静态切配额），HBM 存热页、DRAM 存冷页，有效容量严格等于 HBM + DRAM 可叠加；L3（SSD / 分布式集群缓存）保留为外部可插拔存储后端，当前暂不展开。
 
-5 prefix cache采用block hash
-EvictionPolicy 作为单独的组件负责容量驱逐决策
+5 prefix cache 采用链式 block hash，PrefixManager 主体结构保持极简且无 Tier 侵入（PhysicalPage 自带 PoolId 自然表达所在池与层级）。
+EvictionPolicy 作为单独组件，除满池兜底淘汰外，还统一承接按池/按 Tier 的水位驱逐决策（例如 HBM 高水位选冷页 Demote 到共享 DRAM、DRAM 高水位 Drop 最冷页，并为未来 Decode Sparse Offload 的活跃冷页降级预留策略扩展位）。
 
-6 gpu层面的memory 统一由GPUAllocator管理 只保证：
-物理页不会被重复分配，不会提前复用，也不会在仍有引用时释放，释放哪些由上层决定，分配时返回给上层对应的id
+6 物理页由 KVAllocator 统一管理（底层复用纯整型引用计数 PageAllocator/GPUAllocator 语义），为每个 PoolId 标记 PoolTier（DeviceHBM / HostDRAM）与所属域，只保证：
+物理页不会被重复分配，不会提前复用，也不会在仍有引用时释放；释放与降级目标由上层与 EvictionPolicy 决定，分配时按显式指定的目标存储池（target_pools）返回对应物理页 ID。计算落点与存储归属严格分离（前者按 Step 写在 StepPlan，后者按 Page 存在 KVManager 的 PhysicalPage{PoolId, PageId} 中，KVManager 不感知计算并行拓扑）。当前暂不实现 Decode Sparse Offload，仅在 KVAllocator、EvictionPolicy 与 ExecutionPlan 预留扩展位。
 
 7 所有 KV 移动都表达为源 Residency 到目标 Residency 的 Transfer Job
 
@@ -112,13 +111,13 @@ laoyaoGateway 是集群的统一入口，负责客户端连接与流式响应、
 
 21 一个 Prefill chunk 成功完成，表示该请求已经算好这一段的 KV，下一段可以接着使用
 
-22 控制与执行职责划分与部署粒度（每 DP 推理实例 = 1 个 InstanceRuntime 进程；跨机单实例如 TP16/PP2 仅在主节点部署 1 套控制进程，从节点只跑 Worker；多机 DP 则每 DP 副本各部署 1 套）：
-- InstanceRuntime（C++，每实例 1 个）：负责模块装配、控制线程事件循环与空闲唤醒、串联 Scheduler 与 Engine，以及信号优雅停机。
-- Scheduler（C++，每实例 1 个）：只负责逻辑调度——决定“算谁、算哪段 [begin, end)”，产出硬件无关的 StepPlan 并消费 StepResult，不感知并行拓扑、物理页号与 GPU 执行。
-- Engine（C++，每实例 1 个）：负责多卡全局执行协调——启动时汇总各卡显存规划 KVLayout，运行时按并行拓扑（TP/PP/CP/EP）结合只读块表将 StepPlan 翻译为 per-rank 增量 ExecutionPlan，跨本地/远端通道调度并监控全部 Worker，汇总回包与 MTP 结果交回 StepResult，不碰权重、CUDA 与算子。
-- Worker（Python，每张 GPU 1 个）：负责单卡执行——加载权重与分配本卡 GPU KV/State Tensor，按增量更新本地块表，执行前向计算、NCCL 通信与采样并返回结果，不管全局排队与前缀淘汰。
+22 控制与执行职责划分与部署粒度（单个共享域实例 = 1 个 C++ InstanceRuntime 控制进程，统一覆盖该节点 / 该 EP-NVLink-DRAM 域内的全部 DP × CP × TP × PP 的 GPU；跨机单实例如 TP16/PP2/EP16 仅在主节点部署 1 套控制进程，从节点只跑 Worker；彼此无共享域的独立副本才各自部署 1 套由 laoyaoGateway 路由）：
+- InstanceRuntime（C++，每共享域实例 1 个）：负责模块装配、控制线程事件循环与空闲唤醒、串联 Scheduler 与 Engine，以及信号优雅停机。
+- Scheduler（C++，每共享域实例全局 1 个）：负责全局逻辑调度——决定“算谁、算哪段 [begin, end)、本步计算落点（compute_domains，按 Step 可变，支持 DP 亲和与 Dynamic CP）及写入目标存储池（target_pools）”，产出硬件无关的 StepPlan 并消费 StepResult；非 EP 时各 DP 域按各自在途深度独立推进不互锁，EP 锁步时一步排齐全部 DP 并触发 Dummy；不感知具体物理页号与 GPU 执行细节。
+- Engine（C++，每共享域实例全局 1 个）：负责多卡全局执行协调——启动时汇总各卡 HBM 池与整机共享 DRAM 池规划 KVLayout，运行时按并行拓扑（DP/PP/CP/TP/EP）结合只读块表将 StepPlan 翻译为 per-rank 增量 ExecutionPlan（含 L2 per-layer 搬运指令），跨本地/远端通道调度并监控全部 Worker，汇总各 DP 域 output_ranks 回包与 MTP 结果交回 StepResult，不碰权重、CUDA 与算子。
+- Worker（Python，每张 GPU 1 个）：负责单卡执行——加载权重、分配本卡 GPU KV/State Tensor 并共同 mmap 整机共享 /dev/shm L2 DRAM 池，按增量更新本地块表，执行前向计算、per-layer L2↔L1 传输、NCCL 通信与采样并返回结果，不管全局排队与前缀淘汰。
 
 23 Engine 规划器按功能拆分与控制面预计算：
-- 启动期与运行期分离：启动期 KVPoolBuilder 按拓扑一次性构建静态物理显存池与绑定表（物理池静态、动态 CP/DP 槽位落点留给运行期）；运行期通过统一的 per-step 入口（StepPlanner 流水线）每步产出各 rank 的 ExecutionPlan。
-- 按特性独立拆分、按需挂载：PP、CP、Dynamic DP、EP、KV 增量（KvDeltaPlanner）、CUDA Graph 等各自独立为 Planner，仅在对应功能开启时挂入流水线，避免单一大类膨胀且未开启零开销。
-- 控制面预计算、减少 Worker 同步：跨卡路由、Dummy 步、CP 切分、PP/EP 对齐与 Graph bucket 等均在控制面提前算完，以 optional 元数据写入 ExecutionPlan，Worker 拿到直接执行，避免运行期临时同步。
+- 启动期与运行期分离：启动期 KVPoolBuilder 按拓扑一次性构建各域 HBM 池与整机共享 DRAM 池（物理池静态、MLA/DSA 共享池标记单写者去重；每步计算落点 compute_domains 与动态 CP/DP 切分留给运行期）；运行期通过统一的 per-step 入口（StepPlanner 流水线）每步产出各 rank 的 ExecutionPlan。
+- 按特性独立拆分、按需挂载：PP、CP、Dynamic DP、EP、KV 增量（KvDeltaPlanner）、L2 搬运/迁址（MigrationPlanner）、CUDA Graph 等各自独立为 Planner，仅在对应功能开启时挂入流水线，避免单一大类膨胀且未开启零开销。
+- 控制面预计算、减少 Worker 同步：跨卡路由、Dummy 步、CP 切分、PP/EP 对齐、per-layer L2 搬运计划与 Graph bucket 等均在控制面提前算完，以 optional 元数据写入 ExecutionPlan，Worker 拿到直接执行，避免运行期临时同步。

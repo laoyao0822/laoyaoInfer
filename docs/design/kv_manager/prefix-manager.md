@@ -1,11 +1,11 @@
 # PrefixManager 前缀复用
 
-> **这篇文档讲什么**：实例内前缀缓存如何通过链式哈希建索引、跨多类缓存组计算最长可恢复前缀，以及按组件规则发布与淘汰。  
-> **核心设计**：用链式 256 位 SHA-256 唯一标识整页前缀，同一页边界下按组存放 Full / SWA / KDA 资源；命中、发布、淘汰均按各缓存组组件规则统一处理，不写死模型类型。
+> **这篇文档讲什么**：全局唯一 `PrefixManager` 如何通过链式哈希统一索引 L1（各域 HBM）与 L2（整机共享 DRAM）前缀页，以及如何将分级水位驱逐决策完全下沉给 `EvictionPolicy`。  
+> **核心设计**：用链式 256 位 SHA-256 唯一标识整页前缀，P、D 严格分角色独立实例且各自的 L1 与 L2 均接入全局 `PrefixManager`；`PrefixManager` 主体结构保持无 Tier 侵入（靠 `PhysicalPage.pool_id` 自然表达所在池与层级），容量与水位驱逐全部收敛进 `EvictionPolicy`。
 
 ## 链式索引与槽位布局
 
-每个推理实例的 `KVManager` 持有一个 `PrefixManager`，维护 `BlockHash → PrefixEntry` 索引。[索引接口](../../../csrc/kv_manager/prefix_manager/prefix_manager.h) · [哈希链接口](../../../csrc/kv_manager/prefix_manager/block_hash.h)
+每个共享域推理实例的 `KVManager` 全局仅持 1 份 `PrefixManager`，统一索引本域内全部 GPU 的 HBM 池与整机共享 DRAM 池，维护 `BlockHash → PrefixEntry` 映射（避免多 DP 拆分多份前缀索引）。[索引接口](../../../csrc/kv_manager/prefix_manager/prefix_manager.h) · [哈希链接口](../../../csrc/kv_manager/prefix_manager/block_hash.h)
 
 - **链式块哈希**：一个哈希块对应一个完整逻辑页，从命名空间根哈希 `H[0]` 开始逐页计算 `H[i] = SHA256(H[i-1], page_tokens)`。P 和 D 在权重与 KV 布局兼容时共用同一命名空间即可跨实例复用。`BlockHashChain` 只追加计算新增整页。
 - **按组存放资源**：每个 `PrefixEntry` 对应一个页边界，按 `group_id` 存放该组的 `PrefixResource`（含页末位置 `end` 与跨池物理页列表 `pages`）。`PrefixKey{hash, group_id}` 唯一定位一个槽位。[键与资源定义](../../../csrc/kv_manager/prefix_manager/prefix_resource.h)
@@ -24,13 +24,13 @@
 - `match_and_pin(chain, min_tokens)` 沿哈希链找到**所有必需组均可恢复的最远页末**；仅在命中长度严格大于 `min_tokens` 时一次性保护全部所需资源，避免无增长时重复加/解 pin。
 - 例如页长 4、SWA 窗口 8：恢复到位置 16 需要保护前 4 页 Full、覆盖 `[8, 16)` 的 2 页 SWA 和位置 16 的 KDA 快照——即使更早的 SWA 页已淘汰、位置 12 无 KDA 快照，依然可命中 16。
 
-## 操作语义与组件淘汰规则
+## 操作语义与分级水位驱逐
 
 | 操作 | 行为 |
 | --- | --- |
 | `can_publish` / `publish` / `publish_and_pin` | 检查组边界（Full/SWA 对齐整页，KDA 对齐快照间隔）；首次发布接收索引侧物理引用并可同时取得 pin，重复发布保留原资源（返回未接收，新引用归提交者）；对需要父页保护的组（Full）同步建立父子计数。 |
-| `match_and_pin` / `pin_ready` | 整段匹配并保护恢复所需的全部槽位，或按 `PrefixKey` 保护单个已就绪槽位。 |
+| `match_and_pin` / `pin_ready` | 整段匹配并保护恢复所需的全部槽位，或按 `PrefixKey` 保护单个已就绪槽位；调用方根据返回的 `PhysicalPage.pool_id` 判定命中在 L1 HBM（即用）还是 L2 DRAM（Prefill 走 `PendingKV` 触发 per-layer H2D 升入 HBM）。 |
 | `unpin` | 归还一份 `PrefixPin`；最后一个 pin 解除后槽位仍可命中，并在满足组件条件时进入淘汰候选。[前缀保护](prefix-pin.md) |
-| `evict(group_id, count)` | 由各组独立的 `EvictionPolicy`（如 LRU）选出最多 `count` 个可淘汰槽并返回对应 `PrefixResource`，由 `KVManager` 归还物理引用。**Full 组**要求无 pin 且无在缓存子页（叶先淘汰），**SWA / KDA 组**只要求无 pin。 |
+| `evict(group_id, count)` / `EvictionPolicy` | **Full 组**要求无 pin 且无在缓存子页（叶先淘汰），**SWA / KDA 组**只要求无 pin。淘汰与水位决策全部收敛在 `EvictionPolicy` 内：`on_insert(key, resource)` 天然拿到 `PoolId`，策略可按池/按 Tier 追踪可淘汰集合并根据 HBM/DRAM 水位产出 **Demote（HBM→共享 DRAM，保留前缀）** 与 **Drop（DRAM→释放）** 目标；未来接入 Decode Sparse Offload 时，活跃冷页的水位降级策略亦直接扩展在 `EvictionPolicy` 内，不侵入 `PrefixManager` 主体结构。 |
 
-`PrefixManager` 仅索引本实例设备缓存；DRAM 缓存和跨节点搬运由外部或 `TransferManager` 负责，就绪并发布后即参与匹配。[KV 总体设计](kv-cache.md) · [物理页分配](kv-allocator.md)
+L2（整机共享 Pinned DRAM）已纳入本实例内部 `KVManager` 与 `PrefixManager` 统一管理；仅 L3（SSD / 分布式存储）与跨节点搬运由外部或 `TransferManager` 负责，就绪并发布后即参与匹配。[KV 总体设计](kv-cache.md) · [物理页分配](kv-allocator.md)

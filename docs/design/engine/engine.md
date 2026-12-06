@@ -1,7 +1,7 @@
 # Engine 多卡执行协调
 
-> **这篇文档讲什么**：单个推理实例的 C++ `Engine` 如何规划 `KVLayout`、按并行拓扑把 `StepPlan` 翻译成各 rank 任务、管理 Worker 并汇总执行与 MTP 回包。  
-> **核心设计**：每 DP 推理实例（含跨机单实例的主节点）唯一持有 1 个 `Engine`，负责 1 对 N 全局协调但不碰 CUDA、权重与算子；与 `Scheduler` 保持解耦，由 `InstanceRuntime` 串联驱动。
+> **这篇文档讲什么**：单个共享域推理实例的全局唯一 C++ `Engine` 如何规划多级多域 `KVLayout`、按并行拓扑把 `StepPlan` 翻译成各 rank 任务、管理全部 Worker 并汇总各 DP 域回包。  
+> **核心设计**：每个共享域（同机 / 同 EP-NVLink-DRAM 域，含跨机单实例主节点）全局仅持 1 个 `Engine`，统一协调全部 DP × PP × CP × TP 的 Worker，但不碰 CUDA、权重与算子；与全局 `Scheduler` 保持解耦，由 `InstanceRuntime` 串联驱动。
 
 ## 模块与目录划分
 
@@ -31,22 +31,22 @@ flowchart TD
 
 实例启动时先由 `Engine` 探测真实 GPU 显存，再构造 `KVManager` 与 `Scheduler`，最后才启动 `RequestServer` 对外接流量：[实例运行时](../runtime/instance-runtime.md)
 
-1. **探测上报**：`Engine` 拉起全部 rank 的 Python Worker，各 Worker 加载权重并探测本卡可用显存，上报 `WorkerSpec`（本 rank 持有的缓存组规格及各物理池可用容量）。
-2. **跨卡规划**：`topology/` 按并行拓扑汇总全部 `WorkerSpec`：
-   - **纯 TP**（同组各卡页号 1:1 对称）：共用 1 个逻辑 `PoolId`，容量取组内全卡 `min_num_blocks`；
-   - **PP / 异构 CP**（不同 stage 持有不同层或缓存组）：按 `(stage/rank, local_pool_id)` 划分 `PoolId`，跨全实例对齐最大可承载块数。
-3. **下发分配与反建**：将核定的 `KVInitPlan` 下发各 Worker 分配真实 GPU KV/State Tensor 并完成 warmup / CUDA Graph 捕获；同时返回实例级 `KVLayout` 给 `InstanceRuntime` 构造 `KVManager`。[容量预留与物理页分配](../kv_manager/kv-allocator.md)
+1. **探测上报**：`Engine` 拉起全部 rank 的 Python Worker，各 Worker 加载权重并探测本卡可用 HBM 显存与共享 DRAM 池容量，上报 `WorkerSpec`（本 rank 持有的缓存组规格及带 `PoolTier` 的各池可用容量）。
+2. **跨卡规划**：`topology/` 按 `(dp, pp, cp, tp)` 拓扑汇总全部 `WorkerSpec`：
+   - **L1 HBM 池**：同 `(dp, pp, cp)` 的 TP 组共用 1 个逻辑 `PoolId`（容量取组内 `min_num_blocks`）；不同 DP 域 / PP stage / CP 分片各自拥有独立 HBM `PoolId`；
+   - **L2 整机共享 DRAM 池**：同节点全部 DP / TP / PP / CP 共享统一 `HostDRAM` `PoolId`（不按 GPU rank 静态切配额）；对 MLA/DSA 等 TP 复制型组标记 `tp_shared`，由单写者 rank 去重写回。
+3. **下发分配与反建**：将核定的 `KVInitPlan` 下发各 Worker 分配真实 GPU KV/State Tensor、共同 `mmap` 共享 `/dev/shm` DRAM 池并完成 warmup / CUDA Graph 捕获；同时返回实例级 `KVLayout` 给 `InstanceRuntime` 构造全局 `KVManager`。[容量预留与物理页分配](../kv_manager/kv-allocator.md)
 
 ## 并行拓扑分区
 
-所有并行拓扑差异均收口在 `Engine` 与 Worker 内部，对 `Scheduler` 保持透明（`ParallelArgs` 由 [ServerArgs](../config/server-args.md) 提供）：
+所有并行拓扑差异均收口在 `Engine` 与 Worker 内部，对 `Scheduler` 保持硬件无关（`ParallelArgs` 由 [ServerArgs](../config/server-args.md) 提供）：
 
 | 并行方式 | `Engine` 的处理 | Worker 的处理 |
 | --- | --- | --- |
-| **TP** | 同份增量广播给组内各 rank；热路径仅从 `output_rank`（末 PP stage 的 TP rank 0）收包 | 切分权重 + NCCL AllReduce，各卡用相同本地 `PageId` 读写分片 |
+| **TP** | 同份增量广播给组内各 rank；热路径仅从该域的 `output_rank`（末 PP stage 的 TP rank 0）收包 | 切分权重 + NCCL AllReduce，各卡用相同本地 `PageId` 读写分片 |
 | **PP** | 首 stage 收输入，各 stage 仅收本 stage 层的池页号，末 stage 收采样/MTP 指令并回包 | 中间 hidden states 走 NCCL P2P 直传，末 stage 跑 LM Head + Sampler |
-| **CP** | 按序列切分规则映射各 CP rank 负责的区间与本地池 | 执行 Ring/Ulysses Attention 或 DCP 读写本地分片 |
-| **DP / MoE EP** | 每 DP 副本独立 1 套 `InstanceRuntime` + `Engine`；MoE DP 空闲时由 `Engine` 下发 `dummy_batch` 配合 EP 同步 | 加载本 rank 专家并执行 EP All-to-All；MoE DP 轻量同步 padding / Graph 模式 |
+| **CP / Dynamic CP** | 按 `StepPlan` 给定的本步计算落点（`compute_domains`）与切分规则，映射参与计算的 CP rank 区间并结合 `KVManager` 中各页实际存储池生成块表增量与必要的搬运指令 | 执行 Ring/Ulysses Attention 或 DCP 读写本地分片 |
+| **DP / Dynamic DP / MoE EP** | **同一全局 `Engine` 统一管辖全部 DP 域**，`ParallelTopology` 纳入 `dp_rank` 并支持多 DP 域各自 `output_ranks()` 并行回包；非 EP 时各域独立派发，MoE EP 锁步时一步排齐全部 DP 域并自动为空闲域下发 `Dummy` 与预计算 `ep_meta` | 加载本 rank 专家并执行 EP All-to-All；全部 DP/TP Worker 共享整机 L2 DRAM 映射 |
 
 ## 回包、MTP 规整与容错
 

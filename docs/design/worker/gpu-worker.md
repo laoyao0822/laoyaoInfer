@@ -30,7 +30,7 @@ python/laoyao_infer/
 与 C++ [KVPoolBuilder](../../../csrc/engine/topology/kv_pool_builder.h) 严格 1:1 配合（[Engine 总览](../engine/engine.md)）：
 
 1. **阶段 1（`HandshakeProbe` 摸底）**：`worker_main` 绑卡并初始化 `distributed/` NCCL 组 → `ModelRunner` 通过 `models/` 建模型、`weights/` 加载并切分权重 → 扫描各层 `AttentionLayerBase` 按架构归并创建 `attention/` 各组后端 → 在 `ForwardContext(is_profile=True)` 下跳过 KV 跑 1 次最大预算 dummy forward 测出剩余显存 → 按各后端 `bytes_per_block` 折算 `available_blocks` 上报 `WorkerSpec`。
-2. **阶段 2（`InitKV` → `InitAck` 分配与捕获）**：收到 C++ 对齐后的 `KVInitPlan` → 逐组调用 `backend.init_pool(num_blocks, page_size)` 分配真实 GPU KV/State 池与块表/状态表 → 若开启 CUDA Graph，在真实池上完成 warmup 与降序捕获 → 回复 `InitAck`。
+2. **阶段 2（`InitKV` → `InitAck` 分配与捕获）**：收到 C++ 对齐后的 `KVInitPlan` → 逐组调用 `backend.init_pool(num_blocks, page_size)` 分配真实 GPU KV/State 池与块表/状态表（开启 L2 时同机全部 Worker 共同 `mmap` 并 `cudaHostRegister` 同一份 `/dev/shm` 共享 DRAM 池，采用与 GPU 一致的 `layer_first` 布局以支持零重排 per-layer 传输）→ 若开启 CUDA Graph，在真实池上完成 warmup 与降序捕获 → 回复 `InitAck`。
 
 ## 子文档导航
 
