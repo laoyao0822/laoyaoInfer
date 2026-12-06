@@ -1,0 +1,52 @@
+"""Model registry mapping HF config.json architectures to model classes."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+import torch
+import torch.nn as nn
+
+from laoyao_infer.models.llama import LlamaForCausalLM
+
+ModelFactory = Callable[[dict[str, Any], torch.dtype, torch.device], nn.Module]
+
+_REGISTRY: dict[str, ModelFactory] = {
+    "LlamaForCausalLM": LlamaForCausalLM,
+    "Qwen2ForCausalLM": LlamaForCausalLM,
+}
+
+_DTYPE_MAP: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+    "float32": torch.float32,
+    "fp32": torch.float32,
+}
+
+
+def resolve_dtype(config: dict[str, Any], override: str | None = None) -> torch.dtype:
+    raw = override or config.get("dtype") or config.get("torch_dtype") or "bfloat16"
+    key = str(raw).lower().removeprefix("torch.")
+    if key not in _DTYPE_MAP:
+        raise ValueError(f"unsupported model dtype: {raw}")
+    return _DTYPE_MAP[key]
+
+
+def load_model_config(model_path: str | Path) -> dict[str, Any]:
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"config.json not found in {model_path}")
+    return json.loads(cfg_path.read_text(encoding="utf-8"))
+
+
+def build_model(config: dict[str, Any], device: torch.device, dtype_override: str | None = None) -> nn.Module:
+    archs = config.get("architectures") or []
+    for arch in archs:
+        if arch in _REGISTRY:
+            dtype = resolve_dtype(config, dtype_override)
+            return _REGISTRY[arch](config, dtype, device)
+    raise ValueError(f"unsupported model architectures: {archs}")

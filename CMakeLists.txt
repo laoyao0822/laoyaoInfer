@@ -97,6 +97,10 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/fake_worker.py")
         set_tests_properties(engine.ipc_worker PROPERTIES TIMEOUT 30)
 
+        # 真实 GPU 端到端测试二进制（默认始终编译，在具备 CUDA GPU 的节点由 tests/worker/test_gpu_worker.py 调用）。
+        add_executable(gpu_worker_e2e_test tests/engine/gpu_worker_e2e_test.cpp)
+        target_link_libraries(gpu_worker_e2e_test PRIVATE laoyao_runtime laoyao_request_proto)
+
         add_executable(scheduler_test tests/scheduler/scheduler_test.cpp)
         target_link_libraries(scheduler_test PRIVATE laoyao_request_proto)
         add_dependencies(scheduler_test laoyao-infer)
