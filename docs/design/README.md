@@ -11,6 +11,7 @@ flowchart TD
     SCH --> KV["kv_manager · RequestKV / PrefixManager / KVAllocator"]
     RT --> ENG["engine · Engine / ExecutionPlan / WorkerChannel"]
     ENG -.只读块表.-> KV
+    ENG <--> WK["worker · Python GPU Worker / attention / models"]
     RT --> XFER["kv_transfer（待接入）· 跨节点 KV 搬运"]
 ```
 
@@ -28,6 +29,10 @@ flowchart TD
 | **engine** | [engine.md](engine/engine.md) | 多卡执行协调、两阶段 `KVLayout` 握手、拓扑分区与 MTP 回包规整 |
 | | [execution-plan.md](engine/execution-plan.md) | 握手/增量 `ExecutionPlan` 协议与 `WorkerChannel` 边界 |
 | | [kv-delta-planner.md](engine/kv-delta-planner.md) | `StepPlanner` 流水线、`KvDeltaPlanner` 游标差量与 Full/SWA/KDA 增量规则 |
+| **worker** | [gpu-worker.md](worker/gpu-worker.md) | Python GPU Worker 总览、模块分层、无环边界与两阶段显存握手 |
+| | [attention-cache.md](worker/attention-cache.md) | 按模型架构拆 `attention/`、GPU KV/State 池、块表/状态表与共享前缀 |
+| | [plan-execution.md](worker/plan-execution.md) | `RequestSlots`、5 扁平张量、`ForwardContext` 与 `ExecutionPlan` 显式同步 |
+| | [cuda-graph.md](worker/cuda-graph.md) | 控制面定 bucket、两域静态缓冲分离、`AttentionBackend` 3 钩子与降序捕获 |
 | **kv_manager** | [kv-cache.md](kv_manager/kv-cache.md) | 本地 KV Cache 总体分层、对外 6 个接口与主链路 |
 | | [request-kv.md](kv_manager/request-kv.md) | 每条请求的 `RequestKV` 账本与 Full/SWA/KDA 组件规则 |
 | | [prefix-manager.md](kv_manager/prefix-manager.md) | 链式 SHA-256 前缀索引、跨组件匹配与按组淘汰 |
