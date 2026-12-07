@@ -15,7 +15,7 @@ csrc/engine/
 ├── topology/                    # 并行拓扑（DP/PP/CP/TP/EP 坐标与多 output_ranks）与启动期 KVPoolBuilder
 ├── planner/                     # 去程：StepPlan -> per-rank ExecutionPlan[]（StepPlanPipeline / KvDeltaPlanner）
 ├── result/                      # 回程：per-rank WorkerOutput[] -> StepResult（StepResultCollector，多域攒包/校验/未来 MTP 与 Grammar 规整）
-└── worker_channel/              # Worker 进程管理、异步 IPC/TCP 传输与死亡监控
+└── worker_channel/              # Worker 进程管理、异步 IPC/TCP 传输、memfd 共享内存分发与死亡监控
 ```
 
 ```mermaid
@@ -33,11 +33,11 @@ flowchart TD
 
 实例启动时先由 `Engine` 探测真实 GPU 显存，再构造 `KVManager` 与 `Scheduler`，最后才启动 `RequestServer` 对外接流量：[实例运行时](../runtime/instance-runtime.md)
 
-1. **探测上报**：`Engine` 拉起全部 rank 的 Python Worker，各 Worker 加载权重并探测本卡可用 HBM 显存与共享 DRAM 池容量，上报 `WorkerSpec`（本 rank 持有的缓存组规格及带 `PoolTier` / `tp_shared` 的各池可用容量）。
+1. **探测上报**：`Engine` 拉起全部 rank 的 Python Worker，各 Worker 加载权重并探测本卡可用 HBM 显存与可选 L2 共享 DRAM 池容量，上报 `WorkerSpec`（本 rank 持有的缓存组规格及带 `PoolTier` / `tp_shared` / `bytes_per_block` 的各池可用容量）。
 2. **跨卡规划（`KVPoolBuilder`）**：按 **`dp → pp → cp → tp`** 拓扑展开（`dp_size = 1` 时与单 DP 编号完全一致）汇总全部 `WorkerSpec`：
    - **L1 `DeviceHBM` 池**：同 `(dp, pp, cp)` 的 TP 组共用 1 个逻辑 `PoolId`（容量取组内 `min`、`domain_id = dp`）；跨 PP/CP 仅在**同一 DP 域的 HBM 池间**对齐最小块数，绝不误压缩 `HostDRAM` 容量；
-   - **L2 整机共享 `HostDRAM` 池**：跨全部 `(dp, pp, cp, tp)` 按相同全局缓存组集合合并为**整机唯一共享 `PoolId`**（`domain_id = 0`），自动把同组各 HBM 池的 `PoolMeta::demote_pool` 指向它；对 MLA/DSA 等 TP 复制型组标记 `tp_shared`，由单写者 rank 去重写回。
-3. **下发分配与反建**：将核定的 `KVInitPlan`（各本地池含 `PoolTier`）下发各 Worker 分配真实 GPU KV/State Tensor、共同 `mmap` 共享 `/dev/shm` DRAM 池并完成 warmup / CUDA Graph 捕获；同时将带完整 `pool_metas` 的实例级 `KVLayout` 交给 `InstanceRuntime` 构造全局 `KVManager`。[容量预留与物理页分配](../kv_manager/kv-allocator.md)
+   - **L2 整机共享 `HostDRAM` 池**：跨全部 `(dp, pp, cp, tp)` 按相同全局缓存组集合合并为**整机唯一共享 `PoolId`**（`domain_id = 0`），校验同组各 rank 的 `bytes_per_block` 一致并规划共享内存段（`tp_shared = true` 全机 1 份，`tp_shared = false` 按 `tp_rank` 建 `tp_size` 份跨 DP 共享），同时自动把同组各 HBM 池的 `PoolMeta::demote_pool` 指向它。
+3. **下发分配与反建**：`IpcWorkerChannel::init_kv()` 按规划创建匿名共享内存（`SharedMemoryRegion`，Linux `memfd_create`），将核定的 `KVInitPlan` 连同各 rank 对应的共享内存 `fd`（经 `SCM_RIGHTS`）下发给 Worker 完成统一 `Layer-First` GPU/DRAM 池初始化与 warmup / CUDA Graph 捕获；同时将带完整 `pool_metas` 的实例级 `KVLayout` 交给 `InstanceRuntime` 构造全局 `KVManager`。[GPU / 共享 DRAM 物理 KV 池](../worker/kv-pool.md) · [容量预留与物理页分配](../kv_manager/kv-allocator.md)
 
 > **与 `KVManager` 的职责边界**：`Engine` **不感知也不管理** L2 DRAM 的容量分配、水位、冷热判断与淘汰（全部归 `KVManager`）；`Engine` 仅做两层纯协议透传——启动期帮 `KVManager` 探测建出多级 `KVLayout`，运行期将上层搬运指令翻译成 `ExecutionPlan.transfers` 发给 Worker 并把 `completed_transfers` 原样透传进 `StepResult`。
 

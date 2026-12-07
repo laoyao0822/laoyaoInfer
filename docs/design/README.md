@@ -11,7 +11,7 @@ flowchart TD
     SCH --> KV["kv_manager · RequestKV / PrefixManager / KVAllocator"]
     RT --> ENG["engine · Engine / ExecutionPlan / WorkerChannel"]
     ENG -.只读块表.-> KV
-    ENG <--> WK["worker · Python GPU Worker / attention / models"]
+    ENG <--> WK["worker · Python GPU Worker / kv_pool / attention / models"]
     RT --> MON["monitor · InstanceMonitor (热负载快照 / 旁路指标)"]
     RT --> XFER["kv_transfer（待接入）· 跨节点 KV 搬运"]
 ```
@@ -35,7 +35,8 @@ flowchart TD
 | | [kv-delta-planner.md](engine/kv-delta-planner.md) | `KvDeltaPlanner` 游标差量与 Full/SWA/KDA 三类缓存组增量规则 |
 | | [kv-transfer-planner.md](engine/kv-transfer-planner.md) | `KvTransferPlanner` 本地池间搬运规划、`tp_shared` 单写者去重与回执协同 |
 | **worker** | [gpu-worker.md](worker/gpu-worker.md) | Python GPU Worker 总览、模块分层、无环边界与两阶段显存握手 |
-| | [attention-cache.md](worker/attention-cache.md) | 按模型架构拆 `attention/`、GPU KV/State 池、块表/状态表与共享前缀 |
+| | [kv-pool.md](worker/kv-pool.md) | GPU/共享 DRAM 物理池、C++ `memfd` + `SCM_RIGHTS` 分发与统一 `Layer-First` 字节池布局 |
+| | [attention-cache.md](worker/attention-cache.md) | 按模型架构拆 `attention/`、零拷贝池视图、块表/状态表与共享前缀 |
 | | [plan-execution.md](worker/plan-execution.md) | `RequestSlots`、5 扁平张量、`ForwardContext` 与 `ExecutionPlan` 显式同步 |
 | | [cuda-graph.md](worker/cuda-graph.md) | 控制面定 bucket、两域静态缓冲分离、`AttentionBackend` 3 钩子与降序捕获 |
 | **kv_manager** | [kv-cache.md](kv_manager/kv-cache.md) | 本地 KV Cache 总体分层、对外 6 个接口与主链路 |

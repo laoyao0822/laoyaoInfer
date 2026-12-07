@@ -9,8 +9,8 @@
 
 | 阶段 | 方向 | 消息 | 核心字段 |
 | --- | --- | --- | --- |
-| **启动握手** | Worker → Engine | `WorkerSpec` | `rank`、本 rank 缓存组规格（Full / SWA / KDA 及页长）、各 `LocalPoolSpec`（`local_pool_id`、`available_blocks`、`group_indices`、`PoolTier`、`tp_shared`） |
-| | Engine → Worker | `KVInitPlan` | 各 `LocalPoolAllocation`（`local_pool_id`、`num_blocks`、`PoolTier`，分别覆盖本卡 HBM 池与整机共享 L2 DRAM 池）及实例 `cache_namespace` |
+| **启动握手** | Worker → Engine | `WorkerSpec` | `rank`、本 rank 缓存组规格（Full / SWA / KDA 及页长）、各 `LocalPoolSpec`（`local_pool_id`、`available_blocks`、`group_indices`、`PoolTier`、`tp_shared`、`bytes_per_block`） |
+| | Engine → Worker | `KVInitPlan` | 各 `LocalPoolAllocation`（`local_pool_id`、`num_blocks`、`PoolTier`、`bytes_per_block`、`shm_fd_index`）及实例 `cache_namespace`；存在真实 `HostDRAM` 池时，经 `AF_UNIX` `SCM_RIGHTS` 随帧附带对应 `memfd` 文件描述符（[GPU / 共享 DRAM 物理池](../worker/kv-pool.md)） |
 | **单步执行** | Engine → Worker | `ExecutionPlan` | `step_id`、`rank`、类型（Prefill / Decode / Cleanup / Dummy）、`new_requests`（首次全量）、`cached_requests`（续步增量）、`finished_request_ids`（排序清理列表），以及 `transfers: vector<KVTransferOp>`（`{transfer_id, src_local_pool_id, src_page_id, dst_local_pool_id, dst_page_id}`，承载 L2↔L1 迁址与 per-layer 搬运，无搬运时为空零开销） |
 | | Worker → Engine | `WorkerOutput` | `step_id`、各 DP 域 `output_rank(dp)` 回传的每条请求实际确认终点 `confirmed_end`、采样/MTP 新 token 列表、失败标记，以及 `completed_transfers: vector<TransferResult>`（`{transfer_id, success}`，透传归还 `MigrationLease` 等搬运回执） |
 
