@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import IntEnum
+import array
+import os
 import socket
 import struct
 from typing import Optional, Sequence, Union
@@ -53,6 +55,7 @@ class LocalPoolSpec:
     group_indices: list[int] = field(default_factory=list)
     tier: PoolTier = PoolTier.DEVICE_HBM
     tp_shared: bool = False
+    bytes_per_block: int = 0
 
 
 @dataclass
@@ -68,6 +71,8 @@ class LocalPoolAllocation:
     local_pool_id: int = 0
     num_blocks: int = 0
     tier: PoolTier = PoolTier.DEVICE_HBM
+    bytes_per_block: int = 0
+    shm_fd_index: int = -1
 
 
 @dataclass
@@ -244,6 +249,12 @@ class _Reader:
         self._pos += 4
         return val
 
+    def i32(self) -> int:
+        self._require(4)
+        (val,) = struct.unpack_from("<i", self._buf, self._pos)
+        self._pos += 4
+        return val
+
     def u64(self) -> int:
         self._require(8)
         (val,) = struct.unpack_from("<Q", self._buf, self._pos)
@@ -314,6 +325,7 @@ def encode_worker_spec(spec: WorkerSpec) -> bytes:
         w.u32_vec(p.group_indices)
         w.u8(int(p.tier))
         w.flag(p.tp_shared)
+        w.u64(p.bytes_per_block)
     return w.finish()
 
 
@@ -347,7 +359,7 @@ def decode_kv_init_plan(payload: bytes | memoryview) -> KVInitPlan:
     cache_namespace = r.s()
     page_size = r.u32()
     n = r.u32()
-    pools = [LocalPoolAllocation(r.u32(), r.u64(), PoolTier(r.u8())) for _ in range(n)]
+    pools = [LocalPoolAllocation(r.u32(), r.u64(), PoolTier(r.u8()), r.u64(), r.i32()) for _ in range(n)]
     r.expect_eof()
     return KVInitPlan(rank, cache_namespace, page_size, pools)
 
@@ -439,6 +451,45 @@ class IpcSocket:
         if payload is None:
             raise EOFError("unexpected EOF reading frame payload")
         return MsgType(msg_type_raw), payload
+
+    def recv_frame_with_fds(self, max_fds: int = 64) -> Optional[tuple[MsgType, bytes, list[int]]]:
+        """Receive one binary frame plus any SCM_RIGHTS file descriptors attached to the stream."""
+        fds: list[int] = []
+        hdr = bytearray()
+        cmsg_space = socket.CMSG_SPACE(max_fds * array.array("i").itemsize)
+        msg_flags = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
+        try:
+            while len(hdr) < FRAME_HEADER_BYTES:
+                need = FRAME_HEADER_BYTES - len(hdr)
+                chunk, ancdata, flags, _ = self._sock.recvmsg(need, cmsg_space, msg_flags)
+                for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                    if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                        arr = array.array("i")
+                        arr.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % arr.itemsize)])
+                        fds.extend(arr)
+                if flags & getattr(socket, "MSG_CTRUNC", 0):
+                    raise RuntimeError("SCM_RIGHTS control message truncated during recv_frame_with_fds")
+                if not chunk:
+                    if not hdr:
+                        for fd in fds:
+                            os.close(fd)
+                        return None
+                    raise EOFError("unexpected EOF mid-frame header")
+                hdr.extend(chunk)
+            payload_len, msg_type_raw = struct.unpack("<IB", hdr)
+            if payload_len > MAX_FRAME_PAYLOAD_BYTES:
+                raise ValueError(f"frame payload exceeds limit: {payload_len}")
+            payload = self._recv_exact(payload_len)
+            if payload is None:
+                raise EOFError("unexpected EOF reading frame payload")
+            return MsgType(msg_type_raw), payload, fds
+        except Exception:
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
 
     def close(self) -> None:
         self._sock.close()

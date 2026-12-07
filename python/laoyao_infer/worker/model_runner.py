@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Optional, Union
+from typing import Any, Optional, Sequence, Union
 
 import torch
 
@@ -16,13 +16,12 @@ from laoyao_infer.ipc.wire_codec import (
     ExecutionPlan,
     GroupSlotDelta,
     KVInitPlan,
-    LocalPoolSpec,
     NewRequestExec,
-    PoolTier,
     WorkerItemOutput,
     WorkerOutput,
     WorkerSpec,
 )
+from laoyao_infer.kv_pool import GroupPoolSpec, KVPoolStore
 from laoyao_infer.layers.sampler import GreedySampler
 from laoyao_infer.models.registry import build_model, load_model_config, resolve_dtype
 from laoyao_infer.weights.weight_loader import iter_safetensors_weights
@@ -38,6 +37,8 @@ class WorkerConfig:
     max_reqs: int = 256
     max_model_len: Optional[int] = None
     max_blocks: Optional[int] = None
+    dram_kv_gb: float = 0.0
+    dram_kv_blocks: int = 0
     profile_num_tokens: int = 256
     dtype: Optional[str] = None
 
@@ -50,6 +51,10 @@ class ModelRunner:
             raise ValueError("page_size must be positive")
         if not (0.0 < config.gpu_memory_utilization <= 1.0):
             raise ValueError("gpu_memory_utilization must be in (0, 1]")
+        if not math.isfinite(config.dram_kv_gb) or config.dram_kv_gb < 0.0:
+            raise ValueError("dram_kv_gb must be finite and non-negative")
+        if config.dram_kv_blocks < 0:
+            raise ValueError("dram_kv_blocks must be non-negative")
 
         ps = get_parallel_state()
         self.config = config
@@ -89,6 +94,7 @@ class ModelRunner:
             is_decode=True,
         )
         self._kv_initialized = False
+        self.kv_pool_store: Optional[KVPoolStore] = None
 
     def _group_layers_into_backends(self) -> None:
         """Group model AttentionLayerBase modules by backend_key() into shared AttentionBackends."""
@@ -115,9 +121,19 @@ class ModelRunner:
             layers[0].create_backend(layers, self.dtype, self.device) for layers in grouped_layers
         ]
 
+    def _group_pool_specs(self, page_size: int) -> list[GroupPoolSpec]:
+        return [
+            GroupPoolSpec(
+                cache_group=b.cache_group_spec(),
+                num_layers=b.num_layers,
+                page_bytes_per_layer=b.page_bytes_per_layer(page_size),
+                tp_shared_dram=b.tp_shared_kv(),
+            )
+            for b in self.attn_backends
+        ]
+
     @torch.inference_mode()
-    def probe_worker_spec(self) -> WorkerSpec:
-        """Run a profile forward (is_profile=True) to warm workspaces and compute available KV blocks."""
+    def _profile_activation_peak(self) -> int:
         profile_tokens = max(1, min(self.config.profile_num_tokens, self.max_model_len))
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
@@ -132,41 +148,30 @@ class ModelRunner:
             _ = self.model.compute_logits(hidden[:1])
         torch.cuda.synchronize(self.device)
 
-        peak_alloc = torch.cuda.max_memory_allocated(self.device)
-        activation_peak = max(0, peak_alloc - before_alloc)
+        peak = max(0, torch.cuda.max_memory_allocated(self.device) - before_alloc)
         del dummy_ids, dummy_pos, hidden, _
         torch.cuda.empty_cache()
+        return peak
 
-        free_mem, total_mem = torch.cuda.mem_get_info(self.device)
-        current_used = total_mem - free_mem
-        target_used = int(total_mem * self.config.gpu_memory_utilization)
-        max_blocks_per_req = max(1, math.ceil(self.max_model_len / self.config.page_size))
-        block_table_bytes = len(self.attn_backends) * (self.config.max_reqs + 1) * max_blocks_per_req * 4
-        avail_for_kv = target_used - current_used - activation_peak - block_table_bytes
+    @torch.inference_mode()
+    def probe_worker_spec(self) -> WorkerSpec:
+        """Profile activation peak and delegate local HBM/DRAM pool sizing to KVPoolStore."""
+        return KVPoolStore.build_worker_spec(
+            rank=self.rank,
+            page_size=self.config.page_size,
+            group_specs=self._group_pool_specs(self.config.page_size),
+            device=self.device,
+            gpu_memory_utilization=self.config.gpu_memory_utilization,
+            activation_peak_bytes=self._profile_activation_peak(),
+            max_reqs=self.config.max_reqs,
+            max_model_len=self.max_model_len,
+            max_blocks=self.config.max_blocks,
+            dram_kv_gb=self.config.dram_kv_gb,
+            dram_kv_blocks=self.config.dram_kv_blocks,
+        )
 
-        total_bytes_per_block = sum(b.bytes_per_block(self.config.page_size) for b in self.attn_backends)
-        if total_bytes_per_block <= 0:
-            raise RuntimeError("total bytes_per_block must be positive")
-
-        # 每个后端预留 1 块作 0 号 padding sink，因此净可上报块数减 1。
-        avail_blocks = avail_for_kv // total_bytes_per_block - 1
-        if self.config.max_blocks is not None:
-            avail_blocks = min(avail_blocks, self.config.max_blocks)
-        if avail_blocks < 1:
-            raise RuntimeError(
-                f"insufficient GPU memory for KV cache on rank {self.rank}: "
-                f"avail_for_kv={avail_for_kv}, bytes_per_block={total_bytes_per_block}"
-            )
-
-        groups = [backend.cache_group_spec() for backend in self.attn_backends]
-        pools = [
-            LocalPoolSpec(local_pool_id=gid, available_blocks=int(avail_blocks), group_indices=[gid])
-            for gid in range(len(self.attn_backends))
-        ]
-        return WorkerSpec(rank=self.rank, page_size=self.config.page_size, groups=groups, pools=pools)
-
-    def init_kv(self, init_plan: KVInitPlan) -> None:
-        """Allocate physical GPU KV/State pools according to the aligned C++ KVInitPlan."""
+    def init_kv(self, init_plan: KVInitPlan, shm_fds: Sequence[int] = ()) -> None:
+        """Allocate Layer-First HBM/DRAM pools via KVPoolStore and bind zero-copy views to each backend."""
         if self._kv_initialized:
             raise RuntimeError("init_kv already called")
         if init_plan.rank != self.rank:
@@ -174,18 +179,28 @@ class ModelRunner:
         if init_plan.page_size != self.config.page_size:
             raise ValueError(f"KVInitPlan page_size ({init_plan.page_size}) != config ({self.config.page_size})")
 
-        alloc_by_pool = {p.local_pool_id: p.num_blocks for p in init_plan.pools if p.tier == PoolTier.DEVICE_HBM}
-        if len(alloc_by_pool) != len(self.attn_backends):
-            raise ValueError(
-                f"KVInitPlan pool count ({len(alloc_by_pool)}) != backend count ({len(self.attn_backends)})"
-            )
+        store = KVPoolStore.allocate_for_groups(
+            init_plan, self._group_pool_specs(init_plan.page_size), self.device, shm_fds
+        )
+        try:
+            for gid, backend in enumerate(self.attn_backends):
+                backend.init_pool(store.get(gid), init_plan.page_size, self.config.max_reqs, self.max_model_len)
+        except Exception:
+            store.close()
+            raise
 
-        for gid, backend in enumerate(self.attn_backends):
-            num_blocks = alloc_by_pool.get(gid)
-            if num_blocks is None or num_blocks <= 0:
-                raise ValueError(f"missing or invalid allocation for local_pool_id={gid}")
-            backend.init_pool(num_blocks, init_plan.page_size, self.config.max_reqs, self.max_model_len)
+        self.kv_pool_store = store
         self._kv_initialized = True
+
+    def close(self) -> None:
+        """Release all shared pinned HostDRAM registrations and pool handles."""
+        for backend in self.attn_backends:
+            if hasattr(backend, "kv_cache"):
+                backend.kv_cache = None
+        if self.kv_pool_store is not None:
+            self.kv_pool_store.close()
+            self.kv_pool_store = None
+        self._kv_initialized = False
 
     def _run_forward(self, batch: StepBatch) -> torch.Tensor:
         attn_meta = [b.prepare_metadata(batch) for b in self.attn_backends]

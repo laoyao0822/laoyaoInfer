@@ -9,6 +9,8 @@ void register_engine_args(Options& options, EngineArgs& args) {
     options.add_arg("engine", "gpu_memory_utilization", args.gpu_memory_utilization);
     options.add_arg("engine", "max_model_len", args.max_model_len);
     options.add_arg("engine", "max_blocks", args.max_blocks);
+    options.add_arg("engine", "dram_kv_gb", args.dram_kv_gb);
+    options.add_arg("engine", "dram_kv_blocks", args.dram_kv_blocks);
     options.add_arg("engine", "dtype", args.dtype);
     options.add_arg("engine", "cache_namespace", args.cache_namespace);
     options.add_arg("engine", "worker_python", args.worker_python);

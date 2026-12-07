@@ -12,7 +12,7 @@ csrc/engine/worker_channel/
 python/laoyao_infer/kv_pool/
 ├── __init__.py                    # 导出 SharedPinnedBuffer、PhysicalKVPool、KVPoolStore
 ├── host_memory.py                 # SharedPinnedBuffer：mmap + MADV_POPULATE_WRITE + cudaHostRegister + mlock
-└── pool_store.py                  # PhysicalKVPool & KVPoolStore：按 local_pool_id 统一建/查/销毁全部 HBM & DRAM 池
+└── pool_store.py                  # PhysicalKVPool & KVPoolStore：本地 HBM/DRAM 池容量摸底、统一分配、按 ID 索引与销毁
 ```
 
 - **无环依赖**：`kv_pool/` 仅依赖 `torch` 与 `ipc/wire_codec.py`，**不依赖** `attention/`、`models/`、`distributed/`、`worker/`；`attention/` 只消费 `PhysicalKVPool` 零拷贝视图，不再自行管理物理分配与主机共享内存；`worker/` 保持极薄顶层编排。
@@ -59,4 +59,4 @@ flowchart TD
 - **禁止静默降级**：`memfd_create` / `ftruncate`、`mmap`、分块 `cudaHostRegister`（按大块且对齐 OS 页与 `page_bytes_per_layer` 边界，防止驱动批量拷贝跨注册段）或 `mlock` 任一步失败，立即逆序回滚已分配资源并抛异常终止初始化，**绝不静默回退为 pageable 拷贝**。
 - **确定性释放**：`ModelRunner.close()` → `KVPoolStore.close()` → `SharedPinnedBuffer.close()` 在 `worker_main.py` 退出 `finally` 中严格按逆序执行 `munlock` → `cudaHostUnregister` → `mmap.close()` → `os.close(fd)`；父进程在全部 Worker 回复 `InitAck` 后即可关闭自身持有的 `memfd` 副本。
 
-[Python GPU Worker 总览](gpu-worker.md) · [Attention 与显存池自治](attention-cache.md) · [Engine 总览](../engine/engine.md) · [执行计划与通道协议](../engine/execution-plan.md) · [ServerArgs](../config/server-args.md)
+[SharedMemoryRegion](../../../csrc/engine/worker_channel/shared_memory_region.h) · [SharedPinnedBuffer](../../../python/laoyao_infer/kv_pool/host_memory.py) · [KVPoolStore](../../../python/laoyao_infer/kv_pool/pool_store.py) · [Python GPU Worker 总览](gpu-worker.md) · [Attention 与显存池自治](attention-cache.md) · [Engine 总览](../engine/engine.md) · [执行计划与通道协议](../engine/execution-plan.md) · [ServerArgs](../config/server-args.md)

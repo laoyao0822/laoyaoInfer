@@ -22,6 +22,8 @@ engine:
   gpu_memory_utilization: 0.75
   max_model_len: 4096
   max_blocks: 128
+  dram_kv_gb: 32.5
+  dram_kv_blocks: 512
   dtype: 'bfloat16'
   cache_namespace: 'llama-prod'
   master_port: 29600

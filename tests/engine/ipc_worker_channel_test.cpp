@@ -56,12 +56,12 @@ void wire_codec_round_trips_all_message_types() {
         .rank = 1,
         .page_size = 16,
         .groups = {{CacheGroupKind::Full}, {CacheGroupKind::Swa, 64, 0}, {CacheGroupKind::LinearState, 0, 32}},
-        .pools = {{0, 128, {0}, PoolTier::DeviceHBM, false}, {1, 64, {1, 2}, PoolTier::HostDRAM, true}},
+        .pools = {{0, 128, {0}, PoolTier::DeviceHBM, false, 4096}, {1, 64, {1, 2}, PoolTier::HostDRAM, true, 8192}},
     };
     const auto spec_frame = wire::encode_worker_spec(spec);
     CHECK(wire::decode_worker_spec(std::span(spec_frame).subspan(wire::kFrameHeaderBytes)) == spec);
 
-    const KVInitPlan init{1, "ns-1", 16, {{0, 100, PoolTier::DeviceHBM}, {1, 50, PoolTier::HostDRAM}}};
+    const KVInitPlan init{1, "ns-1", 16, {{0, 100, PoolTier::DeviceHBM, 4096, -1}, {1, 50, PoolTier::HostDRAM, 8192, 0}}};
     const auto init_frame = wire::encode_kv_init_plan(init);
     CHECK(wire::decode_kv_init_plan(std::span(init_frame).subspan(wire::kFrameHeaderBytes)) == init);
 
@@ -521,6 +521,64 @@ void ipc_dp2_tp2_ep2_watermark_demote_closed_loop(const std::string& python_root
     CHECK(runtime.engine()->healthy());
 }
 
+// 8. 真实 4 进程 memfd + SCM_RIGHTS 跨进程共享内存零拷贝测试（同时覆盖 tp_shared=true 与 tp_shared=false 跨 DP 分片共享）。
+void ipc_dp2_tp2_memfd_scm_rights_zero_copy_sharing(const std::string& python_root,
+                                                    const std::string& worker_script) {
+    for (const std::string mode : {std::string("dp2_shm_shared"), std::string("dp2_shm_sharded")}) {
+        WorkerLaunchConfig cfg;
+        cfg.topology = ParallelTopology({.tp_size = 2, .dp_size = 2});
+        cfg.command = {"python3", worker_script};
+        cfg.env = {{"PYTHONPATH", python_root}, {"PYTHONDONTWRITEBYTECODE", "1"}, {"FAKE_WORKER_MODE", mode}};
+        cfg.handshake_timeout_ms = 10000;
+        cfg.shutdown_timeout_ms = 3000;
+
+        Engine engine(cfg.topology, std::make_unique<IpcWorkerChannel>(cfg), "ipc-" + mode);
+        const auto layout = engine.start();
+        CHECK(layout.pool_sizes == (std::vector<std::size_t>{16, 16, 16}));
+        CHECK(layout.pool_metas[1].tier == PoolTier::HostDRAM &&
+              layout.pool_metas[1].tp_shared == (mode == "dp2_shm_shared"));
+
+        KVManager kv(layout);
+        const std::vector<TokenId> pa{1, 2, 3, 4};
+        const std::vector<TokenId> pb{5, 6, 7, 8};
+        (void)kv.exchange(std::array{KVManager::Request{"A", pa}, KVManager::Request{"B", pb}});
+        CHECK(kv.prepare("A", 4, std::array<PoolId, 1>{0}));
+        CHECK(kv.prepare("B", 4, std::array<PoolId, 1>{2}));
+
+        // Step 1: 仅唤醒 DP0 (ranks 0, 1) 向各自映射的 memfd 写入特征字节。
+        engine.submit({.step_id = 1,
+                       .kind = StepKind::Prefill,
+                       .items = {{"A", 0, 4, true, {0}}},
+                       .new_requests = {{"A", pa, 4, {}}}},
+                      kv);
+        std::optional<StepResult> r1;
+        CHECK(wait_until([&] {
+            r1 = engine.poll_result();
+            return r1.has_value();
+        }));
+        CHECK(r1->step_id == 1 && !r1->items[0].failed);
+        // 留短暂窗口确保非输出 rank 1 已完成写入（再唤醒 DP1 读验）。
+        std::this_thread::sleep_for(30ms);
+
+        // Step 2: 唤醒 DP1 (ranks 2, 3) 从共享 memfd 直接零拷贝读取并校验 DP0 写入的字节。
+        engine.submit({.step_id = 2,
+                       .kind = StepKind::Prefill,
+                       .items = {{"B", 0, 4, true, {1}}},
+                       .new_requests = {{"B", pb, 4, {}}}},
+                      kv);
+        std::optional<StepResult> r2;
+        CHECK(wait_until([&] {
+            r2 = engine.poll_result();
+            return r2.has_value();
+        }));
+        CHECK(r2->step_id == 2 && !r2->items[0].failed);
+        // 再短等确认非输出 rank 3 未因校验失败抛异常退出。
+        std::this_thread::sleep_for(30ms);
+        CHECK(engine.healthy());
+        engine.shutdown();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -535,5 +593,6 @@ int main(int argc, char** argv) {
     ipc_dp2_tp2_four_python_workers_with_shared_dram(python_root, worker_script);
     ipc_dp2_tp2_ep2_instance_runtime_end_to_end_grpc_and_monitor(python_root, worker_script);
     ipc_dp2_tp2_ep2_watermark_demote_closed_loop(python_root, worker_script);
+    ipc_dp2_tp2_memfd_scm_rights_zero_copy_sharing(python_root, worker_script);
     return 0;
 }

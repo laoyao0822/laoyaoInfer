@@ -23,7 +23,8 @@ public:
     void set_wakeup(WakeupCallback callback) override;
 
     [[nodiscard]] std::vector<WorkerSpec> handshake_probe() override;
-    void init_kv(std::span<const KVInitPlan> plans) override;
+    void init_kv(std::span<const KVInitPlan> plans,
+                 std::span<const SharedRegionSpec> shared_regions = {}) override;
     void dispatch(std::span<const ExecutionPlan> plans) override;
     [[nodiscard]] std::optional<WorkerOutput> try_recv_output() override;
     [[nodiscard]] std::optional<std::string> worker_error() const override;

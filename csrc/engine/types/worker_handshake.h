@@ -4,6 +4,7 @@
 #include "kv_manager/types/physical_page.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -40,6 +41,7 @@ struct LocalPoolSpec {
     std::vector<std::size_t> group_indices = {};
     PoolTier tier = PoolTier::DeviceHBM;
     bool tp_shared = false;
+    std::size_t bytes_per_block = 0;  // 单逻辑块总字节数（0 表示仅控制面逻辑池，不创建物理共享内存）。
 
     bool operator==(const LocalPoolSpec&) const = default;
 };
@@ -54,11 +56,21 @@ struct WorkerSpec {
     bool operator==(const WorkerSpec&) const = default;
 };
 
+// Engine 跨 rank 规划出的单个跨进程共享内存段描述（纯逻辑规格，由 IpcWorkerChannel 分配真实 memfd）。
+struct SharedRegionSpec {
+    std::size_t region_id = 0;
+    std::size_t num_bytes = 0;
+
+    bool operator==(const SharedRegionSpec&) const = default;
+};
+
 // Engine 跨 rank 对齐后下发给单个 Worker 的本地池分配指令（区分 HBM 与共享 DRAM）。
 struct LocalPoolAllocation {
     PoolId local_pool_id = 0;
     std::size_t num_blocks = 0;
     PoolTier tier = PoolTier::DeviceHBM;
+    std::size_t bytes_per_block = 0;  // 对齐后的单逻辑块总字节数（0 表示不创建共享内存）。
+    std::int32_t shm_fd_index = -1;   // >= 0 时指向随 InitKV 经 SCM_RIGHTS 附带的第 k 个 memfd。
 
     bool operator==(const LocalPoolAllocation&) const = default;
 };
@@ -68,6 +80,8 @@ struct KVInitPlan {
     std::string cache_namespace;
     std::size_t page_size = 0;
     std::vector<LocalPoolAllocation> pools = {};
+    // 进程内元数据（不走 wire）：按 shm_fd_index 顺序映射至 BuiltKVPools::shared_regions 中的 region_id。
+    std::vector<std::size_t> shm_region_ids = {};
 
     bool operator==(const KVInitPlan&) const = default;
 };

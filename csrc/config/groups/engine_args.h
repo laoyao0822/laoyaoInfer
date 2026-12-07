@@ -14,8 +14,10 @@ struct EngineArgs {
     std::string model_path = {};
     std::size_t page_size = 16;
     double gpu_memory_utilization = 0.85;
-    std::size_t max_model_len = 0;  // 0 表示沿用模型 config.json 上限。
-    std::size_t max_blocks = 0;     // 0 表示按显存利用率自动探测。
+    std::size_t max_model_len = 0;   // 0 表示沿用模型 config.json 上限。
+    std::size_t max_blocks = 0;      // 0 表示按显存利用率自动探测。
+    double dram_kv_gb = 0.0;         // 0 表示不创建 L2 共享 DRAM 池。
+    std::size_t dram_kv_blocks = 0;  // 0 表示不额外限制 L2 块数上限（与 dram_kv_gb 均为 0 时关闭 L2）。
     std::string dtype = {};         // 留空沿用模型默认精度。
     std::string cache_namespace = "default";
     std::string worker_python = "python3";
@@ -33,6 +35,9 @@ inline void validate_engine_args(const EngineArgs& args) {
     if (!std::isfinite(args.gpu_memory_utilization) || args.gpu_memory_utilization <= 0.0 ||
         args.gpu_memory_utilization > 1.0) {
         throw std::invalid_argument("engine.gpu_memory_utilization must be in (0, 1]");
+    }
+    if (!std::isfinite(args.dram_kv_gb) || args.dram_kv_gb < 0.0) {
+        throw std::invalid_argument("engine.dram_kv_gb must be finite and non-negative");
     }
     if (args.cache_namespace.empty()) throw std::invalid_argument("engine.cache_namespace must not be empty");
     if (args.worker_python.empty()) throw std::invalid_argument("engine.worker_python must not be empty");

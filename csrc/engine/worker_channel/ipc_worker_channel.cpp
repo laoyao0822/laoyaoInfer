@@ -1,6 +1,7 @@
 #include "engine/worker_channel/ipc_worker_channel.h"
 
 #include "config/server_args.h"
+#include "engine/worker_channel/shared_memory_region.h"
 #include "engine/worker_channel/wire_codec.h"
 
 #include <algorithm>
@@ -58,6 +59,44 @@ bool send_all(int fd, std::span<const std::uint8_t> data) {
         }
         if (n < 0 && errno == EINTR) continue;
         return false;
+    }
+    return true;
+}
+
+bool send_frame_with_fds(int sock_fd, std::span<const std::uint8_t> data, std::span<const int> fds) {
+    if (fds.empty()) return send_all(sock_fd, data);
+    if (data.empty()) return false;
+#ifdef MSG_NOSIGNAL
+    constexpr int kFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kFlags = 0;
+#endif
+    iovec iov{const_cast<std::uint8_t*>(data.data()), data.size()};
+    const std::size_t fds_bytes = fds.size() * sizeof(int);
+    const std::size_t ctrl_bytes = CMSG_SPACE(fds_bytes);
+    std::vector<std::size_t> ctrl((ctrl_bytes + sizeof(std::size_t) - 1) / sizeof(std::size_t), 0);
+
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.data();
+    msg.msg_controllen = static_cast<decltype(msg.msg_controllen)>(ctrl_bytes);
+
+    cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = static_cast<decltype(cmsg->cmsg_len)>(CMSG_LEN(fds_bytes));
+    std::memcpy(CMSG_DATA(cmsg), fds.data(), fds_bytes);
+
+    ssize_t sent = -1;
+    while (true) {
+        sent = ::sendmsg(sock_fd, &msg, kFlags);
+        if (sent > 0) break;
+        if (sent < 0 && errno == EINTR) continue;
+        return false;
+    }
+    if (static_cast<std::size_t>(sent) < data.size()) {
+        return send_all(sock_fd, data.subspan(static_cast<std::size_t>(sent)));
     }
     return true;
 }
@@ -268,7 +307,8 @@ std::vector<WorkerSpec> IpcWorkerChannel::handshake_probe() {
     return specs;
 }
 
-void IpcWorkerChannel::init_kv(std::span<const KVInitPlan> plans) {
+void IpcWorkerChannel::init_kv(std::span<const KVInitPlan> plans,
+                               std::span<const SharedRegionSpec> shared_regions) {
     if (shutdown_) throw std::logic_error("IpcWorkerChannel has been shut down");
     if (!spawned_) throw std::logic_error("handshake_probe must succeed before init_kv");
     if (initialized_) throw std::logic_error("init_kv already called");
@@ -278,10 +318,26 @@ void IpcWorkerChannel::init_kv(std::span<const KVInitPlan> plans) {
     const auto deadline = SteadyClock::now() + std::chrono::milliseconds(config_.handshake_timeout_ms);
 
     try {
+        std::vector<SharedMemoryRegion> regions;
+        regions.reserve(shared_regions.size());
+        for (std::size_t i = 0; i < shared_regions.size(); ++i) {
+            if (shared_regions[i].region_id != i) {
+                throw std::invalid_argument("SharedRegionSpec region_id must match index");
+            }
+            regions.push_back(SharedMemoryRegion::create("laoyao_kv_r" + std::to_string(i),
+                                                         shared_regions[i].num_bytes));
+        }
+
         for (const auto& plan : plans) {
             if (plan.rank >= world_size) throw std::out_of_range("KVInitPlan rank out of range");
+            std::vector<int> fds;
+            fds.reserve(plan.shm_region_ids.size());
+            for (const auto rid : plan.shm_region_ids) {
+                if (rid >= regions.size()) throw std::out_of_range("KVInitPlan shm_region_id out of range");
+                fds.push_back(regions[rid].fd());
+            }
             const auto frame = wire::encode_kv_init_plan(plan);
-            if (!send_all(workers_[plan.rank].fd, frame)) {
+            if (!send_frame_with_fds(workers_[plan.rank].fd, frame, fds)) {
                 throw std::runtime_error("failed to send KVInitPlan to rank " + std::to_string(plan.rank));
             }
         }
@@ -581,6 +637,16 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
     if (e.max_blocks > 0) {
         cfg.command.push_back("--max-blocks");
         cfg.command.push_back(std::to_string(e.max_blocks));
+    }
+    if (e.dram_kv_gb > 0.0) {
+        std::ostringstream dram_gb;
+        dram_gb << std::fixed << std::setprecision(4) << e.dram_kv_gb;
+        cfg.command.push_back("--dram-kv-gb");
+        cfg.command.push_back(dram_gb.str());
+    }
+    if (e.dram_kv_blocks > 0) {
+        cfg.command.push_back("--dram-kv-blocks");
+        cfg.command.push_back(std::to_string(e.dram_kv_blocks));
     }
     if (!e.dtype.empty()) {
         cfg.command.push_back("--dtype");

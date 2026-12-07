@@ -40,7 +40,10 @@ add_library(laoyao_engine STATIC
     csrc/engine/worker_channel/wire_codec.cpp
 )
 if(UNIX)
-    target_sources(laoyao_engine PRIVATE csrc/engine/worker_channel/ipc_worker_channel.cpp)
+    target_sources(laoyao_engine PRIVATE
+        csrc/engine/worker_channel/ipc_worker_channel.cpp
+        csrc/engine/worker_channel/shared_memory_region.cpp
+    )
 endif()
 target_link_libraries(laoyao_engine PUBLIC laoyao_scheduler laoyao_kv_manager Threads::Threads)
 set_target_properties(laoyao_engine PROPERTIES CXX_EXTENSIONS OFF)

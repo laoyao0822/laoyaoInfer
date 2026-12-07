@@ -28,6 +28,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-reqs", type=int, default=256)
     parser.add_argument("--max-model-len", type=int, default=None)
     parser.add_argument("--max-blocks", type=int, default=None)
+    parser.add_argument("--dram-kv-gb", type=float, default=0.0)
+    parser.add_argument("--dram-kv-blocks", type=int, default=0)
     parser.add_argument("--profile-num-tokens", type=int, default=256)
     parser.add_argument("--dtype", type=str, default=None)
     return parser.parse_args(argv)
@@ -47,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sock = IpcSocket(ipc_fd)
     ps = None
+    runner = None
     try:
         ps = init_parallel_state(
             rank=rank,
@@ -65,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
             max_reqs=args.max_reqs,
             max_model_len=args.max_model_len,
             max_blocks=args.max_blocks,
+            dram_kv_gb=args.dram_kv_gb,
+            dram_kv_blocks=args.dram_kv_blocks,
             profile_num_tokens=args.profile_num_tokens,
             dtype=args.dtype,
         )
@@ -74,13 +79,18 @@ def main(argv: list[str] | None = None) -> int:
         spec = runner.probe_worker_spec()
         sock.send_frame(encode_worker_spec(spec))
 
-        # 阶段 2：接收全局对齐后的 KVInitPlan，分配 GPU 物理池并回传 InitAck。
-        frame = sock.recv_frame()
-        if frame is None or frame[0] != MsgType.INIT_KV:
+        # 阶段 2：接收全局对齐后的 KVInitPlan 与可选共享内存 memfd，分配 GPU/DRAM 物理池并回传 InitAck。
+        frame = sock.recv_frame_with_fds()
+        if frame is None:
             return 2
-        init_plan = decode_kv_init_plan(frame[1])
+        msg_type, payload, shm_fds = frame
+        if msg_type != MsgType.INIT_KV:
+            for fd in shm_fds:
+                os.close(fd)
+            return 2
+        init_plan = decode_kv_init_plan(payload)
         try:
-            runner.init_kv(init_plan)
+            runner.init_kv(init_plan, shm_fds)
         except Exception as exc:
             sock.send_frame(encode_init_ack(InitAck(False, str(exc))))
             return 3
@@ -102,6 +112,8 @@ def main(argv: list[str] | None = None) -> int:
             if output is not None:
                 sock.send_frame(encode_worker_output(output))
     finally:
+        if runner is not None:
+            runner.close()
         sock.close()
         if ps is not None:
             ps.destroy()

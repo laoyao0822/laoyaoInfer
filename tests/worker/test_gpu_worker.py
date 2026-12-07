@@ -37,7 +37,9 @@ from laoyao_infer.ipc.wire_codec import (
     KVInitPlan,
     LocalPoolAllocation,
     NewRequestExec,
+    PoolTier,
 )
+from laoyao_infer.kv_pool import KVPoolStore, PoolLayoutSpec
 from laoyao_infer.worker.model_runner import ModelRunner, WorkerConfig
 
 
@@ -463,7 +465,118 @@ def test_sharded_tied_bias_checkpoint(tmp_root: Path) -> None:
     assert out1 is not None and out2 is not None and out3 is not None
     got = out1.items[0].output_tokens + out2.items[0].output_tokens + out3.items[0].output_tokens
     assert got == ref, f"sharded/tied/bias mismatch: got {got} vs ref {ref}"
+    runner.close()
     print("[PASS] 2-shard safetensors index + tie_word_embeddings + attention_bias")
+
+
+def test_shared_pinned_dram_kv_pool_and_model_runner(model_dir: Path, ref_a: list[int]) -> None:
+    """Verify Layer-First KVPoolStore, memfd + mmap + cudaHostRegister + mlock, and ModelRunner shared DRAM init."""
+    import mmap as py_mmap
+
+    device = torch.device("cuda", 0)
+    num_layers = 2
+    page_bytes = 2 * 4 * 2 * 32 * 2  # 2(K/V) * page_size(4) * H_kv(2) * D(32) * bf16(2B) = 1024 B
+    dram_blocks = 16
+    total_bytes = dram_blocks * num_layers * page_bytes
+
+    fd = os.memfd_create("laoyao_gpu_pool_test", os.MFD_CLOEXEC)
+    os.ftruncate(fd, total_bytes)
+    peer_fd = os.dup(fd)
+    try:
+        init_plan = KVInitPlan(
+            rank=0,
+            cache_namespace="gpu-pool-unit",
+            page_size=4,
+            pools=[
+                LocalPoolAllocation(0, 8, PoolTier.DEVICE_HBM, num_layers * page_bytes, -1),
+                LocalPoolAllocation(1, dram_blocks, PoolTier.HOST_DRAM, num_layers * page_bytes, 0),
+            ],
+        )
+        specs = {
+            0: PoolLayoutSpec(0, num_layers, page_bytes),
+            1: PoolLayoutSpec(1, num_layers, page_bytes),
+        }
+        store = KVPoolStore.allocate(init_plan, specs, device, [fd], register_cuda=True)
+        try:
+            hbm = store.get(0)
+            dram = store.get(1)
+            assert hbm.data.shape == (num_layers, 9, page_bytes) and hbm.data.is_cuda and hbm.page_offset == 1
+            assert torch.all(hbm.data[:, 0, :] == 0), "HBM slot 0 padding sink must be zero"
+            kv_view = hbm.view_as(torch.bfloat16, (2, 4, 2, 32))
+            assert kv_view.shape == (num_layers, 9, 2, 4, 2, 32) and kv_view.data_ptr() == hbm.data.data_ptr()
+
+            assert dram.data.shape == (num_layers, dram_blocks, page_bytes) and dram.page_offset == 0
+            assert dram.is_cuda_registered, "HostDRAM pool must be cudaHostRegister pinned"
+
+            # 用真实异步 DMA 拷贝 GPU 页到 pinned HostDRAM，再经 peer_fd 独立 mmap 验证零拷贝可见性。
+            pattern = torch.arange(page_bytes, dtype=torch.uint8, device=device)
+            hbm.data[1, 3].copy_(pattern)
+            dram.data[1, 5].copy_(hbm.data[1, 3], non_blocking=True)
+            torch.cuda.synchronize(device)
+
+            peer_mm = py_mmap.mmap(peer_fd, total_bytes, flags=py_mmap.MAP_SHARED, prot=py_mmap.PROT_READ | py_mmap.PROT_WRITE)
+            try:
+                peer_t = torch.frombuffer(peer_mm, dtype=torch.uint8).view(num_layers, dram_blocks, page_bytes)
+                assert torch.equal(peer_t[1, 5], pattern.cpu()), "peer mmap did not observe DMA-written page"
+                del peer_t
+            finally:
+                peer_mm.close()
+        finally:
+            store.close()
+    finally:
+        os.close(peer_fd)
+
+    # 验证 ModelRunner 开启 dram_kv_blocks 后的完整两阶段握手 + 推理一致性 + close() 无泄漏清理。
+    init_parallel_state(rank=0, world_size=1, tp_size=1)
+    runner = ModelRunner(
+        WorkerConfig(
+            model_path=str(model_dir),
+            page_size=4,
+            max_reqs=8,
+            max_model_len=128,
+            max_blocks=32,
+            dram_kv_blocks=16,
+        ),
+        output_rank=0,
+    )
+    spec = runner.probe_worker_spec()
+    assert len(spec.pools) == 2
+    assert spec.pools[0].tier == PoolTier.DEVICE_HBM and spec.pools[0].bytes_per_block > 0
+    assert (
+        spec.pools[1].tier == PoolTier.HOST_DRAM
+        and spec.pools[1].available_blocks == 16
+        and spec.pools[1].bytes_per_block == spec.pools[0].bytes_per_block
+        and not spec.pools[1].tp_shared
+    )
+
+    dram_fd = os.memfd_create("laoyao_runner_dram_test", os.MFD_CLOEXEC)
+    os.ftruncate(dram_fd, 16 * spec.pools[1].bytes_per_block)
+    runner.init_kv(
+        KVInitPlan(
+            rank=0,
+            cache_namespace="runner-dram",
+            page_size=4,
+            pools=[
+                LocalPoolAllocation(0, 32, PoolTier.DEVICE_HBM, spec.pools[0].bytes_per_block, -1),
+                LocalPoolAllocation(1, 16, PoolTier.HOST_DRAM, spec.pools[1].bytes_per_block, 0),
+            ],
+        ),
+        [dram_fd],
+    )
+    assert runner.kv_pool_store is not None and runner.kv_pool_store.get(1).is_cuda_registered
+    out = runner.execute_plan(
+        ExecutionPlan(
+            step_id=1,
+            rank=0,
+            kind=ExecutionKind.PREFILL,
+            new_requests=[
+                NewRequestExec("D", PROMPT_A, 1, [], 0, 10, True, [GroupSlotDelta(0, 0, FullSlotDelta([0, 1, 2]))])
+            ],
+        )
+    )
+    assert out is not None and out.items[0].output_tokens == [ref_a[0]]
+    runner.close()
+    print("[PASS] Layer-First KVPoolStore + memfd/mmap/cudaHostRegister/mlock + ModelRunner shared DRAM init")
 
 
 def test_cpp_e2e_binary(cpp_bin: Path, model_dir: Path, ref_a: list[int], ref_b: list[int]) -> None:
@@ -507,6 +620,7 @@ def main() -> int:
 
         test_single_gpu_model_runner(model_dir, ref_a, ref_b)
         test_sharded_tied_bias_checkpoint(tmp_root)
+        test_shared_pinned_dram_kv_pool_and_model_runner(model_dir, ref_a)
         test_tp2_model_runner(model_dir, ref_a, ref_b)
         if args.cpp_e2e_bin is not None:
             test_cpp_e2e_binary(args.cpp_e2e_bin, model_dir, ref_a, ref_b)

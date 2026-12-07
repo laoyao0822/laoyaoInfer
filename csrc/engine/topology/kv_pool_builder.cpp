@@ -4,6 +4,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -15,7 +16,8 @@ bool same_pool_structure(const WorkerSpec& a, const WorkerSpec& b) {
     for (std::size_t i = 0; i < a.pools.size(); ++i) {
         if (a.pools[i].local_pool_id != b.pools[i].local_pool_id ||
             a.pools[i].group_indices != b.pools[i].group_indices || a.pools[i].tier != b.pools[i].tier ||
-            a.pools[i].tp_shared != b.pools[i].tp_shared) {
+            a.pools[i].tp_shared != b.pools[i].tp_shared ||
+            a.pools[i].bytes_per_block != b.pools[i].bytes_per_block) {
             return false;
         }
     }
@@ -84,6 +86,7 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
     std::vector<GlobalGroupKey> global_keys;
     std::vector<CacheGroup> global_groups;
     std::vector<std::size_t> global_pool_sizes;
+    std::vector<std::size_t> global_pool_bytes_per_block;
     std::vector<PoolMeta> global_pool_metas;
     std::vector<std::vector<PoolId>> group_pools;
     PoolBindingTable bindings{.by_rank = std::vector<std::vector<RankGroupBinding>>(world_size)};
@@ -96,6 +99,8 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
         PoolId local_pool_id = 0;
         PoolId global_pool_id = 0;
         PoolTier tier = PoolTier::DeviceHBM;
+        std::size_t bytes_per_block = 0;
+        bool tp_shared = false;
     };
     std::vector<std::vector<WorkerPoolRef>> worker_pool_refs(world_size);
 
@@ -153,11 +158,15 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                             if (global_pool_metas[global_pool_id].tp_shared != pool_spec.tp_shared) {
                                 throw std::invalid_argument("conflicting tp_shared setting on shared HostDRAM pool");
                             }
+                            if (global_pool_bytes_per_block[global_pool_id] != pool_spec.bytes_per_block) {
+                                throw std::invalid_argument("conflicting bytes_per_block on shared HostDRAM pool");
+                            }
                             global_pool_sizes[global_pool_id] =
                                 std::min(global_pool_sizes[global_pool_id], min_blocks[p]);
                         } else {
                             global_pool_id = static_cast<PoolId>(global_pool_sizes.size());
                             global_pool_sizes.push_back(min_blocks[p]);
+                            global_pool_bytes_per_block.push_back(pool_spec.bytes_per_block);
                             global_pool_metas.push_back(PoolMeta{
                                 .tier = PoolTier::HostDRAM,
                                 .domain_id = 0,
@@ -171,6 +180,7 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                     } else {
                         global_pool_id = static_cast<PoolId>(global_pool_sizes.size());
                         global_pool_sizes.push_back(min_blocks[p]);
+                        global_pool_bytes_per_block.push_back(pool_spec.bytes_per_block);
                         global_pool_metas.push_back(PoolMeta{
                             .tier = PoolTier::DeviceHBM,
                             .domain_id = dp,
@@ -186,7 +196,9 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                     const auto local_pool_id = pool_spec.local_pool_id;
                     for (std::size_t tp = 0; tp < pargs.tp_size; ++tp) {
                         const auto r = topology.rank_of(dp, pp, cp, tp);
-                        worker_pool_refs[r].push_back({local_pool_id, global_pool_id, pool_spec.tier});
+                        worker_pool_refs[r].push_back(
+                            {local_pool_id, global_pool_id, pool_spec.tier, pool_spec.bytes_per_block,
+                             pool_spec.tp_shared});
                         for (const auto lg : pool_spec.group_indices) {
                             bindings.by_rank[r].push_back({local_to_global[lg], global_pool_id, lg, local_pool_id,
                                                            leader.groups[lg].kind, pool_spec.tier});
@@ -230,14 +242,36 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
         }
     }
 
+    // 按 (global_pool_id, pp_rank, cp_rank, tp_shared ? 0 : tp_rank) 规划跨进程共享内存段。
+    using SharedRegionKey = std::tuple<PoolId, std::size_t, std::size_t, std::size_t>;
+    std::map<SharedRegionKey, std::size_t> region_by_key;
+    std::vector<SharedRegionSpec> shared_regions;
+
     std::vector<KVInitPlan> worker_plans(world_size);
     for (std::size_t r = 0; r < world_size; ++r) {
+        const auto coord = topology.coord_of(r);
         worker_plans[r].rank = r;
         worker_plans[r].cache_namespace = cache_namespace;
         worker_plans[r].page_size = page_size;
         worker_plans[r].pools.reserve(worker_pool_refs[r].size());
         for (const auto& ref : worker_pool_refs[r]) {
-            worker_plans[r].pools.push_back({ref.local_pool_id, global_pool_sizes[ref.global_pool_id], ref.tier});
+            const auto num_blocks = global_pool_sizes[ref.global_pool_id];
+            std::int32_t shm_fd_index = -1;
+            if (ref.tier == PoolTier::HostDRAM && ref.bytes_per_block > 0) {
+                if (num_blocks > std::numeric_limits<std::size_t>::max() / ref.bytes_per_block) {
+                    throw std::overflow_error("HostDRAM shared region byte size overflow");
+                }
+                const SharedRegionKey key{ref.global_pool_id, coord.pp_rank, coord.cp_rank,
+                                          ref.tp_shared ? std::size_t{0} : coord.tp_rank};
+                auto [it, inserted] = region_by_key.emplace(key, shared_regions.size());
+                if (inserted) {
+                    shared_regions.push_back({it->second, num_blocks * ref.bytes_per_block});
+                }
+                shm_fd_index = static_cast<std::int32_t>(worker_plans[r].shm_region_ids.size());
+                worker_plans[r].shm_region_ids.push_back(it->second);
+            }
+            worker_plans[r].pools.push_back(
+                {ref.local_pool_id, num_blocks, ref.tier, ref.bytes_per_block, shm_fd_index});
         }
     }
 
@@ -250,7 +284,7 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                        .pool_sizes = std::move(global_pool_sizes),
                        .group_pools = std::move(group_pools),
                        .pool_metas = std::move(global_pool_metas)};
-    return {std::move(kv_layout), std::move(worker_plans), std::move(bindings)};
+    return {std::move(kv_layout), std::move(worker_plans), std::move(bindings), std::move(shared_regions)};
 }
 
 }  // namespace laoyao::infer

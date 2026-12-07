@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 from laoyao_infer.ipc.wire_codec import CacheGroupSpec, FullSlotDelta, GroupSlotDelta
+from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
 from laoyao_infer.worker.forward_context import StepBatch
 
 
@@ -37,19 +38,32 @@ class AttentionLayerBase(nn.Module, ABC):
 
 
 class AttentionBackend(ABC):
-    """Architecture-specific backend owning GPU KV/State pools, block/state tables, and kernel metadata."""
+    """Architecture-specific backend consuming a Layer-First PhysicalKVPool view and owning block/state tables."""
 
     @abstractmethod
     def cache_group_spec(self) -> CacheGroupSpec:
         ...
 
+    @property
     @abstractmethod
-    def bytes_per_block(self, page_size: int) -> int:
-        """Total bytes consumed on this rank per logical block across all layers in this group."""
+    def num_layers(self) -> int:
+        ...
 
     @abstractmethod
-    def init_pool(self, num_blocks: int, page_size: int, max_reqs: int, max_model_len: int) -> None:
-        """Allocate GPU physical KV/State pool (slot 0 reserved as padding sink) and block/state tables."""
+    def page_bytes_per_layer(self, page_size: int) -> int:
+        """Bytes consumed on this rank per logical block in one layer of this group."""
+
+    def bytes_per_block(self, page_size: int) -> int:
+        """Total bytes consumed on this rank per logical block across all layers in this group."""
+        return self.num_layers * self.page_bytes_per_layer(page_size)
+
+    def tp_shared_kv(self) -> bool:
+        """True when all TP ranks hold identical KV bytes (e.g., MLA), False when KV is TP-sharded (e.g., GQA)."""
+        return False
+
+    @abstractmethod
+    def init_pool(self, hbm_pool: PhysicalKVPool, page_size: int, max_reqs: int, max_model_len: int) -> None:
+        """Bind zero-copy views onto the allocated HBM PhysicalKVPool and initialize block/state tables."""
 
     @abstractmethod
     def free_slots(self, freed_slots: list[int]) -> None:
@@ -127,10 +141,10 @@ class PagedBlockTableMixin:
             v_t = torch.tensor(vals, dtype=torch.int32, device=dev)
             self.block_table[r_t, c_t] = v_t
 
-    def _compute_slot_mapping(self, batch: StepBatch) -> torch.Tensor:
+    def _compute_block_offsets(self, batch: StepBatch) -> tuple[torch.Tensor, torch.Tensor]:
         q_lens = batch.cu_seqlens_q[1:] - batch.cu_seqlens_q[:-1]
         token_slots = torch.repeat_interleave(batch.req_slots.long(), q_lens.long())
         logical_block = (batch.positions // self.page_size).long()
         block_offset = (batch.positions % self.page_size).long()
         phys_block = self.block_table[token_slots, logical_block].long()
-        return phys_block * self.page_size + block_offset
+        return phys_block, block_offset

@@ -230,6 +230,59 @@ void multi_dp_topology_and_shared_dram_pool_builder() {
     CHECK(caps[0].free == 15 && caps[1].free == 100 && caps[2].free == 17);
 }
 
+void shared_dram_region_planning_tp_shared_and_sharded() {
+    const ParallelTopology topo4({.tp_size = 2, .pp_size = 1, .cp_size = 1, .dp_size = 2});
+    const std::vector<CacheGroupSpec> full{{.kind = CacheGroupKind::Full}};
+    constexpr std::size_t kBlockBytes = 4096;
+
+    // 1. tp_shared=true (如 MLA)：全机 4 rank 共享唯一 1 个 SharedRegionSpec。
+    {
+        const std::vector<WorkerSpec> specs{
+            {0, 4, full, {{0, 16, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 64, {0}, PoolTier::HostDRAM, true, kBlockBytes}}},
+            {1, 4, full, {{0, 16, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 64, {0}, PoolTier::HostDRAM, true, kBlockBytes}}},
+            {2, 4, full, {{0, 20, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 48, {0}, PoolTier::HostDRAM, true, kBlockBytes}}},
+            {3, 4, full, {{0, 20, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 48, {0}, PoolTier::HostDRAM, true, kBlockBytes}}},
+        };
+        const auto built = KVPoolBuilder::build(topo4, "shm-shared", specs);
+        CHECK(built.shared_regions == (std::vector<SharedRegionSpec>{{0, 48 * kBlockBytes}}));
+        for (std::size_t r = 0; r < 4; ++r) {
+            CHECK(built.worker_plans[r].shm_region_ids == (std::vector<std::size_t>{0}));
+            CHECK(built.worker_plans[r].pools[0].shm_fd_index == -1);
+            CHECK(built.worker_plans[r].pools[0].bytes_per_block == kBlockBytes);
+            CHECK(built.worker_plans[r].pools[1].shm_fd_index == 0);
+            CHECK(built.worker_plans[r].pools[1].bytes_per_block == kBlockBytes);
+            CHECK(built.worker_plans[r].pools[1].num_blocks == 48);
+        }
+    }
+
+    // 2. tp_shared=false (如 GQA)：按 tp_rank 规划 tp_size=2 个 SharedRegionSpec，跨 DP 同分片共享 (0<->2, 1<->3)。
+    {
+        const std::vector<WorkerSpec> specs{
+            {0, 4, full, {{0, 16, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 32, {0}, PoolTier::HostDRAM, false, kBlockBytes}}},
+            {1, 4, full, {{0, 16, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 32, {0}, PoolTier::HostDRAM, false, kBlockBytes}}},
+            {2, 4, full, {{0, 20, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 32, {0}, PoolTier::HostDRAM, false, kBlockBytes}}},
+            {3, 4, full, {{0, 20, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 32, {0}, PoolTier::HostDRAM, false, kBlockBytes}}},
+        };
+        const auto built = KVPoolBuilder::build(topo4, "shm-sharded", specs);
+        CHECK(built.shared_regions == (std::vector<SharedRegionSpec>{{0, 32 * kBlockBytes}, {1, 32 * kBlockBytes}}));
+        CHECK(built.worker_plans[0].shm_region_ids == (std::vector<std::size_t>{0}));
+        CHECK(built.worker_plans[2].shm_region_ids == (std::vector<std::size_t>{0}));
+        CHECK(built.worker_plans[1].shm_region_ids == (std::vector<std::size_t>{1}));
+        CHECK(built.worker_plans[3].shm_region_ids == (std::vector<std::size_t>{1}));
+    }
+
+    // 3. 共享 DRAM 的 bytes_per_block 跨 DP 或跨 TP 不一致时必须 fail-fast 报错。
+    CHECK(rejects<std::invalid_argument>([&] {
+        const std::vector<WorkerSpec> bad{
+            {0, 4, full, {{0, 16, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 32, {0}, PoolTier::HostDRAM, true, kBlockBytes}}},
+            {1, 4, full, {{0, 16, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 32, {0}, PoolTier::HostDRAM, true, kBlockBytes}}},
+            {2, 4, full, {{0, 20, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 32, {0}, PoolTier::HostDRAM, true, kBlockBytes * 2}}},
+            {3, 4, full, {{0, 20, {0}, PoolTier::DeviceHBM, false, kBlockBytes}, {1, 32, {0}, PoolTier::HostDRAM, true, kBlockBytes * 2}}},
+        };
+        (void)KVPoolBuilder::build(topo4, "shm-bad", bad);
+    }));
+}
+
 }  // namespace
 
 int main() {
@@ -238,5 +291,6 @@ int main() {
     pp_with_heterogeneous_hybrid_groups_aligns_shared_groups();
     builder_rejects_invalid_specs();
     multi_dp_topology_and_shared_dram_pool_builder();
+    shared_dram_region_planning_tp_shared_and_sharded();
     return 0;
 }

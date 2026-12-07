@@ -25,7 +25,9 @@ std::vector<WorkerSpec> InProcessWorkerChannel::handshake_probe() {
     return specs_;
 }
 
-void InProcessWorkerChannel::init_kv(std::span<const KVInitPlan> plans) {
+void InProcessWorkerChannel::init_kv(std::span<const KVInitPlan> plans,
+                                     std::span<const SharedRegionSpec> shared_regions) {
+    (void)shared_regions;
     std::lock_guard lock(mutex_);
     if (shutdown_) throw std::logic_error("WorkerChannel has been shut down");
     if (error_) throw std::runtime_error(*error_);

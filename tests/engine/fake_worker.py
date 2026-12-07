@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mmap
 import os
 import sys
 import time
@@ -38,8 +39,41 @@ def main() -> int:
     mode = os.environ.get("FAKE_WORKER_MODE", "normal")
 
     sock = IpcSocket(ipc_fd)
+    shm_mm: mmap.mmap | None = None
+    shm_fd = -1
     try:
-        if mode == "dp2_dram":
+        if mode in ("dp2_shm_shared", "dp2_shm_sharded"):
+            tp_shared = mode == "dp2_shm_shared"
+            block_bytes = 4096
+            spec = WorkerSpec(
+                rank=rank,
+                page_size=4,
+                groups=[CacheGroupSpec(CacheGroupKind.FULL)],
+                pools=[
+                    LocalPoolSpec(0, 16, [0], PoolTier.DEVICE_HBM, False, block_bytes),
+                    LocalPoolSpec(1, 16, [0], PoolTier.HOST_DRAM, tp_shared, block_bytes),
+                ],
+            )
+            sock.send_frame(encode_worker_spec(spec))
+
+            msg = sock.recv_frame_with_fds()
+            if msg is None or msg[0] != MsgType.INIT_KV:
+                return 2
+            init_plan = decode_kv_init_plan(msg[1])
+            fds = msg[2]
+            dram_allocs = [p for p in init_plan.pools if p.tier == PoolTier.HOST_DRAM]
+            if len(dram_allocs) != 1 or len(fds) != 1 or dram_allocs[0].shm_fd_index != 0:
+                sock.send_frame(encode_init_ack(InitAck(False, f"bad shm init_plan: {init_plan}, fds={fds}")))
+                return 3
+            shm_fd = fds[0]
+            expected_bytes = dram_allocs[0].num_blocks * dram_allocs[0].bytes_per_block
+            if os.fstat(shm_fd).st_size != expected_bytes:
+                sock.send_frame(encode_init_ack(InitAck(False, f"shm size mismatch: {os.fstat(shm_fd).st_size}")))
+                return 3
+            shm_mm = mmap.mmap(shm_fd, expected_bytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            sock.send_frame(encode_init_ack(InitAck(True, "")))
+            expected_groups = 1
+        elif mode == "dp2_dram":
             # 多 DP + 共享 DRAM 模式：DP0 HBM {16, 12} -> 12，DP1 HBM {20, 18} -> 18，共享 DRAM -> 64。
             hbm_by_rank = [16, 12, 20, 18]
             spec = WorkerSpec(
@@ -132,6 +166,27 @@ def main() -> int:
                 if req.request_id not in active_reqs:
                     raise RuntimeError(f"cached request not tracked: {req.request_id}")
 
+            if mode in ("dp2_shm_shared", "dp2_shm_sharded"):
+                assert shm_mm is not None
+                # step 1 (DP0): rank 0 写标记 0xA0，rank 1 写标记 0xB1（tp_shared=True 写 offset 16，False 各自写 offset 0）。
+                # step 2 (DP1): rank 2 校验可见 rank 0 的 0xA0；rank 3 校验 tp_shared=True 见 0xA0+0xB1、False 仅见 0xB1。
+                if plan.step_id == 1:
+                    if rank == 0:
+                        shm_mm[0:4] = b"\xa0\xa1\xa2\xa3"
+                    elif rank == 1:
+                        off = 16 if mode == "dp2_shm_shared" else 0
+                        shm_mm[off : off + 4] = b"\xb1\xb2\xb3\xb4"
+                elif plan.step_id == 2:
+                    if rank == 2 and shm_mm[0:4] != b"\xa0\xa1\xa2\xa3":
+                        raise RuntimeError(f"rank 2 shm mismatch: {shm_mm[0:4]!r}")
+                    if rank == 3:
+                        if mode == "dp2_shm_shared":
+                            if shm_mm[0:4] != b"\xa0\xa1\xa2\xa3" or shm_mm[16:20] != b"\xb1\xb2\xb3\xb4":
+                                raise RuntimeError(f"rank 3 shared shm mismatch: {shm_mm[0:20]!r}")
+                        else:
+                            if shm_mm[0:4] != b"\xb1\xb2\xb3\xb4":
+                                raise RuntimeError(f"rank 3 sharded shm mismatch: {shm_mm[0:4]!r}")
+
             if mode == "dp2_dram" and plan.transfers and rank != output_rank:
                 raise RuntimeError(f"tp_shared single-writer violated on non-output rank {rank}")
 
@@ -159,6 +214,10 @@ def main() -> int:
                 done_xfers = [TransferResult(x.transfer_id, True) for x in plan.transfers]
                 sock.send_frame(encode_worker_output(WorkerOutput(plan.step_id, rank, items, done_xfers)))
     finally:
+        if shm_mm is not None:
+            shm_mm.close()
+        if shm_fd >= 0:
+            os.close(shm_fd)
         sock.close()
 
 

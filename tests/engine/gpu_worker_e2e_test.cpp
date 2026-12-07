@@ -46,7 +46,8 @@ bool wait_until(Predicate&& pred, std::chrono::milliseconds timeout = 30000ms) {
 }
 
 WorkerLaunchConfig make_gpu_launch_config(const std::string& python_exe, const std::string& python_root,
-                                          const std::string& model_path, std::size_t tp_size, int master_port) {
+                                          const std::string& model_path, std::size_t tp_size, int master_port,
+                                          std::size_t dram_kv_blocks = 0) {
     WorkerLaunchConfig cfg;
     cfg.topology = ParallelTopology({.tp_size = tp_size});
     cfg.command = {
@@ -64,6 +65,10 @@ WorkerLaunchConfig make_gpu_launch_config(const std::string& python_exe, const s
         "--max-blocks",
         "64",
     };
+    if (dram_kv_blocks > 0) {
+        cfg.command.push_back("--dram-kv-blocks");
+        cfg.command.push_back(std::to_string(dram_kv_blocks));
+    }
     cfg.env = {
         {"PYTHONPATH", python_root},
         {"PYTHONDONTWRITEBYTECODE", "1"},
@@ -191,11 +196,12 @@ void grpc_instance_runtime_prefill_e2e(const std::string& python_exe, const std:
     args.scheduler.max_in_flight_steps = 2;
     args.parallel.tp_size = tp_size;
 
-    auto channel =
-        std::make_unique<IpcWorkerChannel>(make_gpu_launch_config(python_exe, python_root, model_path, tp_size, master_port));
+    auto channel = std::make_unique<IpcWorkerChannel>(
+        make_gpu_launch_config(python_exe, python_root, model_path, tp_size, master_port, /*dram_kv_blocks=*/32));
     InstanceRuntime runtime(args, std::move(channel), "gpu-grpc-prefill");
     int bound_port = 0;
     CHECK(runtime.start(&bound_port) && bound_port > 0);
+    CHECK(runtime.monitor().load_snapshot()->dram_total_pages == 32);
     std::thread loop([&] { runtime.run(); });
 
     auto stub = wire_pb::RequestService::NewStub(

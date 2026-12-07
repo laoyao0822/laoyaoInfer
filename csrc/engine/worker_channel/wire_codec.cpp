@@ -235,6 +235,7 @@ std::vector<std::uint8_t> encode_worker_spec(const WorkerSpec& spec) {
         for (const auto gi : p.group_indices) w.u32(static_cast<std::uint32_t>(gi));
         w.u8(static_cast<std::uint8_t>(p.tier));
         w.flag(p.tp_shared);
+        w.u64(p.bytes_per_block);
     }
     return w.finish();
 }
@@ -249,6 +250,8 @@ std::vector<std::uint8_t> encode_kv_init_plan(const KVInitPlan& plan) {
         w.u32(static_cast<std::uint32_t>(p.local_pool_id));
         w.u64(p.num_blocks);
         w.u8(static_cast<std::uint8_t>(p.tier));
+        w.u64(p.bytes_per_block);
+        w.i32(p.shm_fd_index);
     }
     return w.finish();
 }
@@ -351,6 +354,7 @@ WorkerSpec decode_worker_spec(std::span<const std::uint8_t> payload) {
         }
         p.tier = static_cast<PoolTier>(tier_raw);
         p.tp_shared = r.flag();
+        p.bytes_per_block = static_cast<std::size_t>(r.u64());
         spec.pools.push_back(std::move(p));
     }
     r.expect_eof();
@@ -372,7 +376,9 @@ KVInitPlan decode_kv_init_plan(std::span<const std::uint8_t> payload) {
         if (tier_raw > static_cast<std::uint8_t>(PoolTier::HostDRAM)) {
             throw std::runtime_error("invalid PoolTier in KVInitPlan wire frame");
         }
-        plan.pools.push_back({local_id, blocks, static_cast<PoolTier>(tier_raw)});
+        const auto bytes_per_block = static_cast<std::size_t>(r.u64());
+        const auto shm_fd_index = r.i32();
+        plan.pools.push_back({local_id, blocks, static_cast<PoolTier>(tier_raw), bytes_per_block, shm_fd_index});
     }
     r.expect_eof();
     return plan;

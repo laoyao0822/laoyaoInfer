@@ -23,8 +23,9 @@ public:
 
     // 启动握手第 1 阶段：拉起/连入全部 rank Worker 并收集各卡显存与缓存组规格。
     [[nodiscard]] virtual std::vector<WorkerSpec> handshake_probe() = 0;
-    // 启动握手第 2 阶段：下发对齐后的本地池分配方案，等待全部 Worker 完成分配就绪。
-    virtual void init_kv(std::span<const KVInitPlan> plans) = 0;
+    // 启动握手第 2 阶段：按需创建跨进程共享内存段、下发对齐后的本地池分配方案，等待全部 Worker 完成分配就绪。
+    virtual void init_kv(std::span<const KVInitPlan> plans,
+                         std::span<const SharedRegionSpec> shared_regions = {}) = 0;
 
     // 运行期向全部参与 rank 异步派发单步物理执行计划。
     virtual void dispatch(std::span<const ExecutionPlan> plans) = 0;

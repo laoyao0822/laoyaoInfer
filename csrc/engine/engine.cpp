@@ -39,7 +39,7 @@ KVLayout Engine::start() {
     }
     StepPlanPipeline pipeline(topology_, std::move(planners));
 
-    channel_->init_kv(built.worker_plans);
+    channel_->init_kv(built.worker_plans, built.shared_regions);
     pipeline_.emplace(std::move(pipeline));
     started_ = true;
     return std::move(built.kv_layout);
