@@ -155,6 +155,79 @@ void builder_rejects_invalid_specs() {
         (void)KVPoolBuilder::build(
             tp2, "ns", std::array{WorkerSpec{0, 4, two, {{0, 10, {0}}}}, WorkerSpec{1, 4, two, {{0, 10, {0}}}}});
     }));
+    // 仅含 HostDRAM 无 DeviceHBM 的组与共享 DRAM tp_shared 冲突均须拦截。
+    CHECK(rejects<std::invalid_argument>([&] {
+        (void)KVPoolBuilder::build(
+            tp2, "ns",
+            std::array{WorkerSpec{0, 4, full, {{0, 10, {0}, PoolTier::HostDRAM}}},
+                       WorkerSpec{1, 4, full, {{0, 10, {0}, PoolTier::HostDRAM}}}});
+    }));
+    const ParallelTopology dp2({.dp_size = 2});
+    CHECK(rejects<std::invalid_argument>([&] {
+        (void)KVPoolBuilder::build(
+            dp2, "ns",
+            std::array{
+                WorkerSpec{0, 4, full, {{0, 10, {0}, PoolTier::DeviceHBM}, {1, 64, {0}, PoolTier::HostDRAM, true}}},
+                WorkerSpec{1, 4, full, {{0, 10, {0}, PoolTier::DeviceHBM}, {1, 64, {0}, PoolTier::HostDRAM, false}}},
+            });
+    }));
+}
+
+void multi_dp_topology_and_shared_dram_pool_builder() {
+    const ParallelTopology topo8({.tp_size = 2, .pp_size = 2, .cp_size = 1, .dp_size = 2, .ep_size = 2});
+    CHECK(topo8.world_size() == 8 && topo8.dp_size() == 2 && topo8.ranks_per_dp() == 4);
+    CHECK(topo8.output_ranks() == (std::vector<std::size_t>{2, 6}));
+    CHECK(topo8.is_output_rank(2) && topo8.is_output_rank(6) && !topo8.is_output_rank(0) && !topo8.is_output_rank(7));
+    CHECK(topo8.ranks_of_dp(0) == (std::vector<std::size_t>{0, 1, 2, 3}));
+    CHECK(topo8.ranks_of_dp(1) == (std::vector<std::size_t>{4, 5, 6, 7}));
+    CHECK(topo8.tp_group_of(6) == (std::vector<std::size_t>{6, 7}));
+    for (std::size_t r = 0; r < topo8.world_size(); ++r) {
+        const auto c = topo8.coord_of(r);
+        CHECK(topo8.rank_of(c.dp_rank, c.pp_rank, c.cp_rank, c.tp_rank) == r);
+    }
+
+    // DP=2 × TP=2 + 整机共享 HostDRAM：各 DP 独立 HBM 池，整机共用 1 个 HostDRAM（不被 HBM 压小）且自动绑定 demote_pool。
+    const ParallelTopology topo4({.tp_size = 2, .pp_size = 1, .cp_size = 1, .dp_size = 2});
+    const std::vector<CacheGroupSpec> full{{.kind = CacheGroupKind::Full}};
+    const std::vector<WorkerSpec> specs{
+        {0, 4, full, {{0, 20, {0}, PoolTier::DeviceHBM}, {1, 128, {0}, PoolTier::HostDRAM, true}}},
+        {1, 4, full, {{0, 16, {0}, PoolTier::DeviceHBM}, {1, 128, {0}, PoolTier::HostDRAM, true}}},
+        {2, 4, full, {{0, 24, {0}, PoolTier::DeviceHBM}, {1, 100, {0}, PoolTier::HostDRAM, true}}},
+        {3, 4, full, {{0, 18, {0}, PoolTier::DeviceHBM}, {1, 120, {0}, PoolTier::HostDRAM, true}}},
+    };
+
+    const auto built = KVPoolBuilder::build(topo4, "dp2-dram", specs);
+    // 全局 3 池：pool 0 = DP0 HBM(16), pool 1 = Shared DRAM(100), pool 2 = DP1 HBM(18)。
+    CHECK(built.kv_layout.pool_sizes == (std::vector<std::size_t>{16, 100, 18}));
+    CHECK(built.kv_layout.group_pools == (std::vector<std::vector<PoolId>>{{0, 1, 2}}));
+    CHECK(built.kv_layout.pool_metas.size() == 3);
+    CHECK(built.kv_layout.pool_metas[0] ==
+          (PoolMeta{.tier = PoolTier::DeviceHBM, .domain_id = 0, .demote_pool = PoolId{1}, .tp_shared = false}));
+    CHECK(built.kv_layout.pool_metas[1] ==
+          (PoolMeta{.tier = PoolTier::HostDRAM, .domain_id = 0, .demote_pool = std::nullopt, .tp_shared = true}));
+    CHECK(built.kv_layout.pool_metas[2] ==
+          (PoolMeta{.tier = PoolTier::DeviceHBM, .domain_id = 1, .demote_pool = PoolId{1}, .tp_shared = false}));
+
+    // 各 Worker 的 KVInitPlan 收到各自 DP HBM 容量 + 整机共享 DRAM(100)。
+    CHECK(built.worker_plans[0].pools ==
+          (std::vector<LocalPoolAllocation>{{0, 16, PoolTier::DeviceHBM}, {1, 100, PoolTier::HostDRAM}}));
+    CHECK(built.worker_plans[2].pools ==
+          (std::vector<LocalPoolAllocation>{{0, 18, PoolTier::DeviceHBM}, {1, 100, PoolTier::HostDRAM}}));
+    CHECK(built.bindings.find_local_pool(0, 0) == PoolId{0});
+    CHECK(built.bindings.find_local_pool(0, 1) == PoolId{1});
+    CHECK(!built.bindings.find_local_pool(0, 2).has_value());
+    CHECK(built.bindings.find_local_pool(2, 2) == PoolId{0});
+    CHECK(built.bindings.find_local_pool(2, 1) == PoolId{1});
+
+    // 交给 KVManager 校验按目标池分配（DP0 -> pool 0, DP1 -> pool 2），DRAM(pool 1) 保持 100 空闲。
+    KVManager kv(built.kv_layout);
+    const std::array<std::int32_t, 4> p1{1, 2, 3, 4};
+    const std::array<std::int32_t, 4> p2{5, 6, 7, 8};
+    (void)kv.exchange(std::array{KVManager::Request{"A", p1}, KVManager::Request{"B", p2}});
+    CHECK(kv.prepare("A", 4, std::array<PoolId, 1>{0}));
+    CHECK(kv.prepare("B", 4, std::array<PoolId, 1>{2}));
+    const auto caps = kv.capacities();
+    CHECK(caps[0].free == 15 && caps[1].free == 100 && caps[2].free == 17);
 }
 
 }  // namespace
@@ -164,5 +237,6 @@ int main() {
     pure_tp_shares_logical_pools_at_min_capacity();
     pp_with_heterogeneous_hybrid_groups_aligns_shared_groups();
     builder_rejects_invalid_specs();
+    multi_dp_topology_and_shared_dram_pool_builder();
     return 0;
 }

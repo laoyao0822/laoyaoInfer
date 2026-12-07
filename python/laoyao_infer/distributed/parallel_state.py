@@ -14,9 +14,11 @@ import torch.distributed as dist
 class ParallelState:
     rank: int = 0
     world_size: int = 1
+    dp_size: int = 1
     tp_size: int = 1
     pp_size: int = 1
     cp_size: int = 1
+    dp_rank: int = 0
     tp_rank: int = 0
     pp_rank: int = 0
     cp_rank: int = 0
@@ -62,24 +64,31 @@ def init_parallel_state(
     tp_size: int = 1,
     pp_size: int = 1,
     cp_size: int = 1,
+    dp_size: int = 1,
     master_addr: Optional[str] = None,
     master_port: Optional[str] = None,
 ) -> ParallelState:
-    """Initialize CUDA device binding and TP/PP/CP NCCL groups matching C++ ParallelTopology."""
+    """Initialize CUDA device binding and DP/TP/PP/CP NCCL groups matching C++ ParallelTopology."""
     global _STATE
-    if pp_size * cp_size * tp_size != world_size:
-        raise ValueError(f"pp({pp_size})*cp({cp_size})*tp({tp_size}) != world_size({world_size})")
+    if dp_size * pp_size * cp_size * tp_size != world_size:
+        raise ValueError(
+            f"dp({dp_size})*pp({pp_size})*cp({cp_size})*tp({tp_size}) != world_size({world_size})"
+        )
 
     tp_rank = rank % tp_size
-    stage_cp = rank // tp_size
-    cp_rank = stage_cp % cp_size
-    pp_rank = stage_cp // cp_size
+    rem_cp = rank // tp_size
+    cp_rank = rem_cp % cp_size
+    rem_pp = rem_cp // cp_size
+    pp_rank = rem_pp % pp_size
+    dp_rank = rem_pp // pp_size
 
     device_idx = rank % torch.cuda.device_count()
     torch.cuda.set_device(device_idx)
 
     tp_group = None
-    tp_ranks = tuple((pp_rank * cp_size + cp_rank) * tp_size + t for t in range(tp_size))
+    tp_ranks = tuple(
+        ((dp_rank * pp_size + pp_rank) * cp_size + cp_rank) * tp_size + t for t in range(tp_size)
+    )
 
     if world_size > 1:
         if master_addr is not None:
@@ -92,20 +101,23 @@ def init_parallel_state(
             os.environ.setdefault("MASTER_PORT", "29500")
         if not dist.is_initialized():
             dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-        # 所有 rank 必须按完全一致的顺序创建子通信组，避免 NCCL 初始化死锁。
-        for p in range(pp_size):
-            for c in range(cp_size):
-                group_ranks = [(p * cp_size + c) * tp_size + t for t in range(tp_size)]
-                grp = dist.new_group(ranks=group_ranks)
-                if p == pp_rank and c == cp_rank:
-                    tp_group = grp
+        # 所有 rank 必须按完全一致的 (dp, pp, cp) 顺序创建子通信组，避免 NCCL 初始化死锁。
+        for d in range(dp_size):
+            for p in range(pp_size):
+                for c in range(cp_size):
+                    group_ranks = [((d * pp_size + p) * cp_size + c) * tp_size + t for t in range(tp_size)]
+                    grp = dist.new_group(ranks=group_ranks)
+                    if d == dp_rank and p == pp_rank and c == cp_rank:
+                        tp_group = grp
 
     _STATE = ParallelState(
         rank=rank,
         world_size=world_size,
+        dp_size=dp_size,
         tp_size=tp_size,
         pp_size=pp_size,
         cp_size=cp_size,
+        dp_rank=dp_rank,
         tp_rank=tp_rank,
         pp_rank=pp_rank,
         cp_rank=cp_rank,

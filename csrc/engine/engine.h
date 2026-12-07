@@ -1,29 +1,27 @@
 #pragma once
 
 #include "engine/planner/step_plan_pipeline.h"
+#include "engine/result/step_result_collector.h"
 #include "engine/topology/kv_pool_builder.h"
 #include "engine/topology/parallel_topology.h"
 #include "engine/worker_channel/worker_channel.h"
 #include "kv_manager/kv_layout.h"
 #include "scheduler/plan/step_plan.h"
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace laoyao::infer {
 
 class KVManager;
 
-// 单个 DP 推理实例的 C++ 多卡执行协调器：负责启动握手建池、单步规划派发、在途保序与 MTP 回包规整。
+// 单个共享域推理实例的全局 C++ 多卡执行协调器：串联启动握手建池、去程 StepPlanPipeline、回程 StepResultCollector 与 WorkerChannel。
 class Engine {
 public:
     // 可选扩展规划器工厂：默认仅挂载 KvDeltaPlanner；开启 PP/CP/DP/EP/Graph 时可按需组装自定义 Planner 链。
@@ -59,32 +57,18 @@ public:
     [[nodiscard]] bool started() const { return started_; }
     [[nodiscard]] bool healthy() const { return !error().has_value(); }
     [[nodiscard]] std::optional<std::string> error() const;
-    [[nodiscard]] std::size_t in_flight_count() const { return in_flight_count_.load(std::memory_order_acquire); }
+    [[nodiscard]] std::size_t in_flight_count() const { return results_.in_flight_count(); }
 
 private:
-    struct ExpectedItem {
-        std::string request_id;
-        std::size_t scheduled_end = 0;
-    };
-
-    struct PendingStep {
-        std::uint64_t step_id = 0;
-        std::vector<ExpectedItem> items;
-    };
-
     void record_channel_error();
     void dispatch_safe(std::span<const ExecutionPlan> plans);
-    StepResult normalize_output(const PendingStep& step, WorkerOutput output);
-    static StepResult make_failed_result(const PendingStep& step);
 
     ParallelTopology topology_;
     std::unique_ptr<WorkerChannel> channel_;
     std::string cache_namespace_;
     PlannerFactory planner_factory_;
     std::optional<StepPlanPipeline> pipeline_;
-    std::deque<PendingStep> pending_steps_;
-    std::atomic<std::size_t> in_flight_count_{0};
-    std::unordered_map<std::uint64_t, WorkerOutput> ready_outputs_;
+    StepResultCollector results_;
     std::optional<std::string> fatal_error_;
     bool started_ = false;
     bool shutdown_ = false;

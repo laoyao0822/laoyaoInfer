@@ -33,11 +33,13 @@ struct CacheGroupSpec {
     bool operator==(const CacheGroupSpec&) const = default;
 };
 
-// Worker 上报的单个本地显存池容量及其服务的本地缓存组下标。
+// Worker 上报的单个本地池（L1 DeviceHBM 或 L2 共享 HostDRAM）容量及其服务的本地缓存组下标。
 struct LocalPoolSpec {
     PoolId local_pool_id = 0;
     std::size_t available_blocks = 0;
     std::vector<std::size_t> group_indices = {};
+    PoolTier tier = PoolTier::DeviceHBM;
+    bool tp_shared = false;
 
     bool operator==(const LocalPoolSpec&) const = default;
 };
@@ -52,10 +54,11 @@ struct WorkerSpec {
     bool operator==(const WorkerSpec&) const = default;
 };
 
-// Engine 跨 rank 对齐后下发给单个 Worker 的本地池分配指令。
+// Engine 跨 rank 对齐后下发给单个 Worker 的本地池分配指令（区分 HBM 与共享 DRAM）。
 struct LocalPoolAllocation {
     PoolId local_pool_id = 0;
     std::size_t num_blocks = 0;
+    PoolTier tier = PoolTier::DeviceHBM;
 
     bool operator==(const LocalPoolAllocation&) const = default;
 };

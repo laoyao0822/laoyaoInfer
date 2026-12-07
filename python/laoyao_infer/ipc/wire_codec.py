@@ -27,6 +27,11 @@ class CacheGroupKind(IntEnum):
     LINEAR_STATE = 2
 
 
+class PoolTier(IntEnum):
+    DEVICE_HBM = 0
+    HOST_DRAM = 1
+
+
 class ExecutionKind(IntEnum):
     PREFILL = 0
     DECODE = 1
@@ -46,6 +51,8 @@ class LocalPoolSpec:
     local_pool_id: int = 0
     available_blocks: int = 0
     group_indices: list[int] = field(default_factory=list)
+    tier: PoolTier = PoolTier.DEVICE_HBM
+    tp_shared: bool = False
 
 
 @dataclass
@@ -60,6 +67,7 @@ class WorkerSpec:
 class LocalPoolAllocation:
     local_pool_id: int = 0
     num_blocks: int = 0
+    tier: PoolTier = PoolTier.DEVICE_HBM
 
 
 @dataclass
@@ -126,6 +134,15 @@ class CachedRequestExec:
 
 
 @dataclass
+class KVTransferOp:
+    transfer_id: int = 0
+    src_local_pool_id: int = 0
+    src_page_id: int = 0
+    dst_local_pool_id: int = 0
+    dst_page_id: int = 0
+
+
+@dataclass
 class ExecutionPlan:
     step_id: int = 0
     rank: int = 0
@@ -133,6 +150,7 @@ class ExecutionPlan:
     new_requests: list[NewRequestExec] = field(default_factory=list)
     cached_requests: list[CachedRequestExec] = field(default_factory=list)
     finished_request_ids: list[str] = field(default_factory=list)
+    transfers: list[KVTransferOp] = field(default_factory=list)
 
 
 @dataclass
@@ -144,10 +162,17 @@ class WorkerItemOutput:
 
 
 @dataclass
+class TransferResult:
+    transfer_id: int = 0
+    success: bool = True
+
+
+@dataclass
 class WorkerOutput:
     step_id: int = 0
     rank: int = 0
     items: list[WorkerItemOutput] = field(default_factory=list)
+    completed_transfers: list[TransferResult] = field(default_factory=list)
 
 
 class _Writer:
@@ -287,6 +312,8 @@ def encode_worker_spec(spec: WorkerSpec) -> bytes:
         w.u32(p.local_pool_id)
         w.u64(p.available_blocks)
         w.u32_vec(p.group_indices)
+        w.u8(int(p.tier))
+        w.flag(p.tp_shared)
     return w.finish()
 
 
@@ -307,6 +334,10 @@ def encode_worker_output(output: WorkerOutput) -> bytes:
         w.u64(item.confirmed_end)
         w.i32_vec(item.output_tokens)
         w.flag(item.failed)
+    w.u32(len(output.completed_transfers))
+    for done in output.completed_transfers:
+        w.u64(done.transfer_id)
+        w.flag(done.success)
     return w.finish()
 
 
@@ -316,7 +347,7 @@ def decode_kv_init_plan(payload: bytes | memoryview) -> KVInitPlan:
     cache_namespace = r.s()
     page_size = r.u32()
     n = r.u32()
-    pools = [LocalPoolAllocation(r.u32(), r.u64()) for _ in range(n)]
+    pools = [LocalPoolAllocation(r.u32(), r.u64(), PoolTier(r.u8())) for _ in range(n)]
     r.expect_eof()
     return KVInitPlan(rank, cache_namespace, page_size, pools)
 
@@ -358,8 +389,19 @@ def decode_execution_plan(payload: bytes | memoryview) -> ExecutionPlan:
 
     n_fin = r.u32()
     finished_ids = [r.s() for _ in range(n_fin)]
+    n_xfers = r.u32()
+    transfers = [
+        KVTransferOp(
+            transfer_id=r.u64(),
+            src_local_pool_id=r.u32(),
+            src_page_id=r.u64(),
+            dst_local_pool_id=r.u32(),
+            dst_page_id=r.u64(),
+        )
+        for _ in range(n_xfers)
+    ]
     r.expect_eof()
-    return ExecutionPlan(step_id, rank, kind, new_requests, cached_requests, finished_ids)
+    return ExecutionPlan(step_id, rank, kind, new_requests, cached_requests, finished_ids, transfers)
 
 
 class IpcSocket:

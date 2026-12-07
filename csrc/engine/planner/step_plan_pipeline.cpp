@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace laoyao::infer {
@@ -36,6 +37,7 @@ StepPlanDraft StepPlanPipeline::make_draft(std::uint64_t step_id, ExecutionKind 
     for (std::size_t r = 0; r < world_size; ++r) {
         draft.ranks[r].rank = r;
         draft.ranks[r].kind = kind;
+        draft.ranks[r].emit = true;
         draft.ranks[r].finished_request_ids = finished;
     }
     return draft;
@@ -45,11 +47,17 @@ std::vector<ExecutionPlan> StepPlanPipeline::freeze(StepPlanDraft&& draft) {
     std::vector<ExecutionPlan> plans;
     plans.reserve(draft.ranks.size());
     for (auto& rank_draft : draft.ranks) {
+        const bool has_work = !rank_draft.requests.empty() || !rank_draft.finished_request_ids.empty() ||
+                              !rank_draft.transfers.empty();
+        if (!rank_draft.emit && !has_work) continue;
         ExecutionPlan exec{
             .step_id = draft.step_id,
             .rank = rank_draft.rank,
-            .kind = rank_draft.kind,
+            .kind = (!rank_draft.emit && rank_draft.requests.empty() && rank_draft.kind != ExecutionKind::Dummy)
+                        ? ExecutionKind::Cleanup
+                        : rank_draft.kind,
             .finished_request_ids = std::move(rank_draft.finished_request_ids),
+            .transfers = std::move(rank_draft.transfers),
         };
         for (auto& req : rank_draft.requests) {
             if (req.is_new) {
@@ -83,6 +91,21 @@ std::vector<ExecutionPlan> StepPlanPipeline::freeze(StepPlanDraft&& draft) {
 
 std::vector<ExecutionPlan> StepPlanPipeline::plan_step(const StepPlan& step_plan, const KVManager& kv_manager,
                                                        std::span<const std::string> extra_finished) {
+    // 先校验全部请求的计算落点合法，避免非法计划破坏前序退场游标。
+    const auto dp_size = topology_.dp_size();
+    for (const auto& item : step_plan.items) {
+        if (item.compute_domains.empty()) {
+            throw std::invalid_argument("ScheduledItem compute_domains must not be empty");
+        }
+        std::unordered_set<std::size_t> seen_domains;
+        for (const auto dp : item.compute_domains) {
+            if (dp >= dp_size) throw std::out_of_range("ScheduledItem compute_domain out of range");
+            if (!seen_domains.insert(dp).second) {
+                throw std::invalid_argument("duplicate domain in ScheduledItem compute_domains");
+            }
+        }
+    }
+
     const auto finished = retire_finished(step_plan.finished_request_ids, extra_finished);
     const auto kind = step_plan.kind == StepKind::Prefill ? ExecutionKind::Prefill : ExecutionKind::Decode;
     auto draft = make_draft(step_plan.step_id, kind, finished, &kv_manager);
@@ -91,17 +114,32 @@ std::vector<ExecutionPlan> StepPlanPipeline::plan_step(const StepPlan& step_plan
     new_meta.reserve(step_plan.new_requests.size());
     for (const auto& meta : step_plan.new_requests) new_meta.emplace(meta.request_id, &meta);
 
+    const bool ep_lockstep = topology_.args().ep_size > 1;
     for (auto& rank_draft : draft.ranks) {
-        rank_draft.requests.reserve(step_plan.items.size());
+        const auto dp = topology_.coord_of(rank_draft.rank).dp_rank;
         for (const auto& item : step_plan.items) {
+            if (std::ranges::find(item.compute_domains, dp) == item.compute_domains.end()) continue;
             const auto it = new_meta.find(item.request_id);
+            const bool primary_domain = (dp == item.compute_domains.front());
             rank_draft.requests.push_back(RankRequestDraft{
                 .request_id = item.request_id,
                 .begin = item.begin,
                 .end = item.end,
-                .sample = item.sample,
+                .sample = item.sample && primary_domain,
                 .new_meta = it != new_meta.end() ? it->second : nullptr,
             });
+        }
+        if (rank_draft.requests.empty()) {
+            if (ep_lockstep) {
+                // MoE EP 锁步：空闲 DP 域自动切为 Dummy 参与集合通信。
+                rank_draft.kind = ExecutionKind::Dummy;
+                rank_draft.emit = true;
+            } else if (!rank_draft.finished_request_ids.empty()) {
+                rank_draft.kind = ExecutionKind::Cleanup;
+                rank_draft.emit = true;
+            } else {
+                rank_draft.emit = false;
+            }
         }
     }
 

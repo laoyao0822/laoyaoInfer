@@ -1,6 +1,7 @@
 #include "../scheduler/check.h"
 #include "engine/engine.h"
 #include "engine/planner/kv_delta_planner.h"
+#include "engine/result/step_result_collector.h"
 #include "engine/worker_channel/in_process_worker_channel.h"
 #include "kv_manager/kv_manager.h"
 
@@ -222,6 +223,135 @@ void custom_planner_factory_mounts_extra_planner() {
     CHECK(last_plans[1].kind == ExecutionKind::Dummy && last_plans[1].new_requests.empty());
 }
 
+// 5. 验证 DP=2×TP=2 多输出域并行回包合并、单域独立推进、EP 锁步 Dummy 与 completed_transfers 透传。
+void multi_dp_parallel_output_aggregation_ep_dummy_and_transfers() {
+    const std::vector<CacheGroupSpec> full{{.kind = CacheGroupKind::Full}};
+    const std::vector<WorkerSpec> specs{
+        {0, 4, full, {{0, 12, {0}, PoolTier::DeviceHBM}, {1, 32, {0}, PoolTier::HostDRAM, true}}},
+        {1, 4, full, {{0, 12, {0}, PoolTier::DeviceHBM}, {1, 32, {0}, PoolTier::HostDRAM, true}}},
+        {2, 4, full, {{0, 12, {0}, PoolTier::DeviceHBM}, {1, 32, {0}, PoolTier::HostDRAM, true}}},
+        {3, 4, full, {{0, 12, {0}, PoolTier::DeviceHBM}, {1, 32, {0}, PoolTier::HostDRAM, true}}},
+    };
+
+    std::vector<std::vector<ExecutionPlan>> dispatched;
+    auto channel = std::make_unique<InProcessWorkerChannel>(
+        specs, [&](std::span<const ExecutionPlan> plans) { dispatched.emplace_back(plans.begin(), plans.end()); });
+    auto* ch = channel.get();
+
+    Engine engine(ParallelTopology({.tp_size = 2, .dp_size = 2, .ep_size = 1}), std::move(channel), "dp2-eng");
+    KVManager kv(engine.start());
+
+    const std::vector<TokenId> pa{1, 2, 3, 4};
+    const std::vector<TokenId> pb{5, 6, 7, 8};
+    (void)kv.exchange(std::array{KVManager::Request{"A", pa}, KVManager::Request{"B", pb}});
+    CHECK(kv.prepare("A", 4, std::array<PoolId, 1>{0}));
+    CHECK(kv.prepare("B", 4, std::array<PoolId, 1>{2}));
+
+    // Step 1: 双 DP 并发（A 在 DP0, B 在 DP1）-> 两个 output_rank(0, 2) 乱序回包均到达后合并为 1 份有序 StepResult。
+    engine.submit({.step_id = 1,
+                   .kind = StepKind::Prefill,
+                   .items = {{"A", 0, 4, true, {0}}, {"B", 0, 4, true, {1}}},
+                   .new_requests = {{"A", pa, 4, {}}, {"B", pb, 4, {}}}},
+                  kv);
+    CHECK(dispatched.back().size() == 4 && engine.in_flight_count() == 1);
+
+    ch->push_output({.step_id = 1,
+                     .rank = 2,
+                     .items = {{"B", 4, {202}, false}},
+                     .completed_transfers = {{99, true}}});
+    CHECK(!engine.poll_result().has_value());  // 还在等 DP0 (rank 0)
+
+    ch->push_output({.step_id = 1,
+                     .rank = 0,
+                     .items = {{"A", 4, {101}, false}},
+                     .completed_transfers = {{88, false}}});
+    const auto r1 = engine.poll_result();
+    CHECK(r1 && r1->step_id == 1 && r1->items.size() == 2);
+    CHECK(r1->items[0] == (ItemResult{"A", 4, {101}, false}));
+    CHECK(r1->items[1] == (ItemResult{"B", 4, {202}, false}));
+    CHECK(r1->completed_transfers == (std::vector<TransferResult>{{88, false}, {99, true}}));
+
+    // Step 2: 仅 DP1 运行 Decode -> 仅下发 ranks 2, 3，仅 rank 2 回包即完成。
+    kv.confirm("B", pb);
+    CHECK(kv.prepare("B", 5, std::array<PoolId, 1>{2}));
+    engine.submit({.step_id = 2, .kind = StepKind::Decode, .items = {{"B", 4, 5, true, {1}}}}, kv);
+    CHECK(dispatched.back().size() == 2 && dispatched.back()[0].rank == 2 && dispatched.back()[1].rank == 3);
+    ch->push_output({.step_id = 2, .rank = 2, .items = {{"B", 5, {203}, false}}});
+    const auto r2 = engine.poll_result();
+    CHECK(r2 && r2->step_id == 2 && r2->items.size() == 1 && r2->items[0] == (ItemResult{"B", 5, {203}, false}));
+
+    // EP 锁步模式（ep_size=2）：仅 DP0 有请求，DP1 下发 Dummy，仅 rank 0 回包即完成。
+    std::vector<ExecutionPlan> ep_dispatched;
+    auto ep_ch_uptr = std::make_unique<InProcessWorkerChannel>(
+        specs, [&](std::span<const ExecutionPlan> plans) { ep_dispatched.assign(plans.begin(), plans.end()); });
+    auto* ep_ch = ep_ch_uptr.get();
+    Engine ep_engine(ParallelTopology({.tp_size = 2, .dp_size = 2, .ep_size = 2}), std::move(ep_ch_uptr), "ep-eng");
+    KVManager kv_ep(ep_engine.start());
+    (void)kv_ep.exchange(std::array{KVManager::Request{"A", pa}});
+    CHECK(kv_ep.prepare("A", 4, std::array<PoolId, 1>{0}));
+    ep_engine.submit({.step_id = 1,
+                      .kind = StepKind::Prefill,
+                      .items = {{"A", 0, 4, true, {0}}},
+                      .new_requests = {{"A", pa, 4, {}}}},
+                     kv_ep);
+    CHECK(ep_dispatched.size() == 4 && ep_dispatched[2].kind == ExecutionKind::Dummy &&
+          ep_dispatched[3].kind == ExecutionKind::Dummy);
+    ep_ch->push_output({.step_id = 1, .rank = 0, .items = {{"A", 4, {77}, false}}});
+    const auto rep = ep_engine.poll_result();
+    CHECK(rep && rep->step_id == 1 && rep->items.size() == 1 && rep->items[0] == (ItemResult{"A", 4, {77}, false}));
+}
+
+// 6. 独立单测 StepResultCollector：协议异常（非 output_rank、多余域回包、重复 request_id、越界 confirmed_end）检测与排空。
+void step_result_collector_protocol_validation_and_draining() {
+    const ParallelTopology topo({.tp_size = 2, .dp_size = 2});
+
+    // 6a. 非 output_rank 回包应立刻记录协议错误并排空在途步为 failed。
+    {
+        StepResultCollector collector(topo);
+        const StepPlan plan{.step_id = 1, .kind = StepKind::Prefill, .items = {{"A", 0, 4, true, {0}}}};
+        const std::array<ExecutionPlan, 1> dispatched{{{.step_id = 1, .rank = 0, .kind = ExecutionKind::Prefill}}};
+        collector.track_step(plan, dispatched);
+        collector.push_output({.step_id = 1, .rank = 1, .items = {{"A", 4, {1}, false}}});
+        CHECK(collector.protocol_error().has_value());
+        const auto res = collector.try_pop_result();
+        CHECK(res && res->step_id == 1 && res->items.size() == 1 && res->items[0].failed);
+        CHECK(collector.in_flight_count() == 0);
+    }
+
+    // 6b. 未参与该步的多余 output_rank 回包应记录协议错误。
+    {
+        StepResultCollector collector(topo);
+        const StepPlan plan{.step_id = 2, .kind = StepKind::Decode, .items = {{"A", 4, 5, true, {0}}}};
+        const std::array<ExecutionPlan, 1> dispatched{{{.step_id = 2, .rank = 0, .kind = ExecutionKind::Decode}}};
+        collector.track_step(plan, dispatched);
+        collector.push_output({.step_id = 2, .rank = 2, .items = {}});  // DP1 未参与本步
+        collector.push_output({.step_id = 2, .rank = 0, .items = {{"A", 5, {9}, false}}});
+        const auto res = collector.try_pop_result();
+        CHECK(res && res->items.size() == 1 && res->items[0].failed);
+        CHECK(collector.protocol_error().has_value());
+    }
+
+    // 6c. confirmed_end > scheduled_end 越界确认应标该项失败并记录协议错误；重复 request_id 整步失败。
+    {
+        StepResultCollector collector(topo);
+        const StepPlan plan{.step_id = 3, .kind = StepKind::Prefill, .items = {{"A", 0, 4, true, {0}}}};
+        const std::array<ExecutionPlan, 1> dispatched{{{.step_id = 3, .rank = 0, .kind = ExecutionKind::Prefill}}};
+        collector.track_step(plan, dispatched);
+        collector.push_output({.step_id = 3, .rank = 0, .items = {{"A", 5, {1}, false}}});  // 5 > 4
+        const auto res = collector.try_pop_result();
+        CHECK(res && res->items.size() == 1 && res->items[0].failed && collector.protocol_error().has_value());
+    }
+    {
+        StepResultCollector collector(topo);
+        const StepPlan plan{.step_id = 4, .kind = StepKind::Prefill, .items = {{"A", 0, 4, true, {0}}}};
+        const std::array<ExecutionPlan, 1> dispatched{{{.step_id = 4, .rank = 0, .kind = ExecutionKind::Prefill}}};
+        collector.track_step(plan, dispatched);
+        collector.push_output({.step_id = 4, .rank = 0, .items = {{"A", 4, {1}, false}, {"A", 4, {2}, false}}});
+        const auto res = collector.try_pop_result();
+        CHECK(res && res->items.size() == 1 && res->items[0].failed && collector.protocol_error().has_value());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -229,5 +359,7 @@ int main() {
     pipelined_in_flight_ordering_item_reordering_and_mtp();
     worker_crash_drains_all_in_flight_steps_as_failed_and_triggers_wakeup();
     custom_planner_factory_mounts_extra_planner();
+    multi_dp_parallel_output_aggregation_ep_dummy_and_transfers();
+    step_result_collector_protocol_validation_and_draining();
     return 0;
 }

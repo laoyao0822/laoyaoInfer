@@ -233,6 +233,8 @@ std::vector<std::uint8_t> encode_worker_spec(const WorkerSpec& spec) {
         w.u64(p.available_blocks);
         w.count(p.group_indices.size());
         for (const auto gi : p.group_indices) w.u32(static_cast<std::uint32_t>(gi));
+        w.u8(static_cast<std::uint8_t>(p.tier));
+        w.flag(p.tp_shared);
     }
     return w.finish();
 }
@@ -246,6 +248,7 @@ std::vector<std::uint8_t> encode_kv_init_plan(const KVInitPlan& plan) {
     for (const auto& p : plan.pools) {
         w.u32(static_cast<std::uint32_t>(p.local_pool_id));
         w.u64(p.num_blocks);
+        w.u8(static_cast<std::uint8_t>(p.tier));
     }
     return w.finish();
 }
@@ -283,6 +286,14 @@ std::vector<std::uint8_t> encode_execution_plan(const ExecutionPlan& plan) {
     }
     w.count(plan.finished_request_ids.size());
     for (const auto& id : plan.finished_request_ids) w.str(id);
+    w.count(plan.transfers.size());
+    for (const auto& xfer : plan.transfers) {
+        w.u64(xfer.transfer_id);
+        w.u32(static_cast<std::uint32_t>(xfer.src_local_pool_id));
+        w.u64(xfer.src_page_id);
+        w.u32(static_cast<std::uint32_t>(xfer.dst_local_pool_id));
+        w.u64(xfer.dst_page_id);
+    }
     return w.finish();
 }
 
@@ -296,6 +307,11 @@ std::vector<std::uint8_t> encode_worker_output(const WorkerOutput& output) {
         w.u64(item.confirmed_end);
         w.i32_vec(item.output_tokens);
         w.flag(item.failed);
+    }
+    w.count(output.completed_transfers.size());
+    for (const auto& done : output.completed_transfers) {
+        w.u64(done.transfer_id);
+        w.flag(done.success);
     }
     return w.finish();
 }
@@ -329,6 +345,12 @@ WorkerSpec decode_worker_spec(std::span<const std::uint8_t> payload) {
         const auto num_idx = static_cast<std::size_t>(r.u32());
         p.group_indices.reserve(num_idx);
         for (std::size_t j = 0; j < num_idx; ++j) p.group_indices.push_back(r.u32());
+        const auto tier_raw = r.u8();
+        if (tier_raw > static_cast<std::uint8_t>(PoolTier::HostDRAM)) {
+            throw std::runtime_error("invalid PoolTier in WorkerSpec wire frame");
+        }
+        p.tier = static_cast<PoolTier>(tier_raw);
+        p.tp_shared = r.flag();
         spec.pools.push_back(std::move(p));
     }
     r.expect_eof();
@@ -346,7 +368,11 @@ KVInitPlan decode_kv_init_plan(std::span<const std::uint8_t> payload) {
     for (std::size_t i = 0; i < num_pools; ++i) {
         const auto local_id = r.u32();
         const auto blocks = static_cast<std::size_t>(r.u64());
-        plan.pools.push_back({local_id, blocks});
+        const auto tier_raw = r.u8();
+        if (tier_raw > static_cast<std::uint8_t>(PoolTier::HostDRAM)) {
+            throw std::runtime_error("invalid PoolTier in KVInitPlan wire frame");
+        }
+        plan.pools.push_back({local_id, blocks, static_cast<PoolTier>(tier_raw)});
     }
     r.expect_eof();
     return plan;
@@ -400,6 +426,18 @@ ExecutionPlan decode_execution_plan(std::span<const std::uint8_t> payload) {
     const auto num_fin = static_cast<std::size_t>(r.u32());
     plan.finished_request_ids.reserve(num_fin);
     for (std::size_t i = 0; i < num_fin; ++i) plan.finished_request_ids.push_back(r.str());
+
+    const auto num_xfers = static_cast<std::size_t>(r.u32());
+    plan.transfers.reserve(num_xfers);
+    for (std::size_t i = 0; i < num_xfers; ++i) {
+        KVTransferOp xfer;
+        xfer.transfer_id = r.u64();
+        xfer.src_local_pool_id = r.u32();
+        xfer.src_page_id = r.u64();
+        xfer.dst_local_pool_id = r.u32();
+        xfer.dst_page_id = r.u64();
+        plan.transfers.push_back(xfer);
+    }
     r.expect_eof();
     return plan;
 }
@@ -418,6 +456,14 @@ WorkerOutput decode_worker_output(std::span<const std::uint8_t> payload) {
         item.output_tokens = r.i32_vec();
         item.failed = r.flag();
         output.items.push_back(std::move(item));
+    }
+    const auto num_done = static_cast<std::size_t>(r.u32());
+    output.completed_transfers.reserve(num_done);
+    for (std::size_t i = 0; i < num_done; ++i) {
+        TransferResult done;
+        done.transfer_id = r.u64();
+        done.success = r.flag();
+        output.completed_transfers.push_back(done);
     }
     r.expect_eof();
     return output;

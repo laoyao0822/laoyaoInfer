@@ -7,8 +7,8 @@ Scheduler 生成硬件无关的逻辑 `StepPlan` 交给 Engine 异步执行，En
 
 ## 逻辑计划与执行回包
 
-- **`StepPlan`**：描述单步逻辑批次，包含递增的 `step_id`、本步类型（Prefill / Decode）及每条入选请求的计算区间 `[begin, end)`、是否采样输出（Prefill 末块和 Decode 步采样，中间 chunk 不采样）以及本步的**计算落点（`compute_domains`，按 Step 可变，与 `KVManager` 按页维护的存储归属分离）**。
-- **`StepResult`**：按提交顺序返回对应 `step_id` 的执行结果，每条请求携带实际确认完成的 KV 终点 `confirmed_end`、采样出的新 token 列表和失败标记。
+- **`StepPlan`**：描述单步逻辑批次，包含递增的 `step_id`、本步类型（Prefill / Decode）及每条入选请求的计算区间 `[begin, end)`、是否采样输出（Prefill 末块和 Decode 步采样，中间 chunk 不采样）以及本步的**计算落点（`ScheduledItem::compute_domains`，默认 `{0}`，按 Step 可变，与 `KVManager` 按页维护的存储归属分离）**。
+- **`StepResult`**：按提交顺序返回对应 `step_id` 的执行结果，每条请求携带实际确认完成的 KV 终点 `confirmed_end`、采样出的新 token 列表和失败标记，并透传本步完成的本地搬运回执列表 `completed_transfers: vector<TransferResult>{transfer_id, success}`。
 
 ## 流水线与在途步追踪
 

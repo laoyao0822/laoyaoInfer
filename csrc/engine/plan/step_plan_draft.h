@@ -29,8 +29,10 @@ struct RankRequestDraft {
 struct RankPlanDraft {
     std::size_t rank = 0;
     ExecutionKind kind = ExecutionKind::Prefill;
+    bool emit = true;  // 非 EP 下空闲 DP 域无任务且无清理/搬运时置 false 跳过下发。
     std::vector<RankRequestDraft> requests = {};
     std::vector<std::string> finished_request_ids = {};
+    std::vector<KVTransferOp> transfers = {};
 };
 
 // 单步全实例草稿：贯穿 StepPlanPipeline，连接各可选 StepPlanner 与最终 ExecutionPlan。

@@ -11,12 +11,13 @@ namespace laoyao::infer {
 
 enum class StepKind { Prefill, Decode };
 
-// 单条请求在本步中的逻辑计算区间，不包含物理页号或 rank 细节。
+// 单条请求在本步中的逻辑计算区间与计算落点，不包含物理页号或 rank 细节。
 struct ScheduledItem {
     std::string request_id;
-    std::size_t begin = 0;  // 从 prompt 起点计数的逻辑起点。
-    std::size_t end = 0;    // 本步计划计算的终点，覆盖区间 [begin, end)。
-    bool sample = false;    // Prefill 末块或 Decode 步采样输出，中间 chunk 为 false。
+    std::size_t begin = 0;                          // 从 prompt 起点计数的逻辑起点。
+    std::size_t end = 0;                            // 本步计划计算的终点，覆盖区间 [begin, end)。
+    bool sample = false;                            // Prefill 末块或 Decode 步采样输出，中间 chunk 为 false。
+    std::vector<std::size_t> compute_domains = {0}; // 本步计算落点（DP 域编号列表，按 Step 可变，默认域 0）。
 
     bool operator==(const ScheduledItem&) const = default;
 };
@@ -52,10 +53,19 @@ struct ItemResult {
     bool operator==(const ItemResult&) const = default;
 };
 
+// 本地 L1 <-> L2 异步搬运（如 MigrationLease）的完成回执，经 WorkerOutput -> StepResult 透传回控制面。
+struct TransferResult {
+    std::uint64_t transfer_id = 0;
+    bool success = true;
+
+    bool operator==(const TransferResult&) const = default;
+};
+
 // Engine 汇总各 rank 结果后交回 Scheduler 的单步执行回包。
 struct StepResult {
     std::uint64_t step_id = 0;
     std::vector<ItemResult> items;
+    std::vector<TransferResult> completed_transfers = {};
 
     bool operator==(const StepResult&) const = default;
 };

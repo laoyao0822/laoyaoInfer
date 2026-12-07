@@ -51,12 +51,12 @@ void wire_codec_round_trips_all_message_types() {
         .rank = 1,
         .page_size = 16,
         .groups = {{CacheGroupKind::Full}, {CacheGroupKind::Swa, 64, 0}, {CacheGroupKind::LinearState, 0, 32}},
-        .pools = {{0, 128, {0}}, {1, 64, {1, 2}}},
+        .pools = {{0, 128, {0}, PoolTier::DeviceHBM, false}, {1, 64, {1, 2}, PoolTier::HostDRAM, true}},
     };
     const auto spec_frame = wire::encode_worker_spec(spec);
     CHECK(wire::decode_worker_spec(std::span(spec_frame).subspan(wire::kFrameHeaderBytes)) == spec);
 
-    const KVInitPlan init{1, "ns-1", 16, {{0, 100}, {1, 50}}};
+    const KVInitPlan init{1, "ns-1", 16, {{0, 100, PoolTier::DeviceHBM}, {1, 50, PoolTier::HostDRAM}}};
     const auto init_frame = wire::encode_kv_init_plan(init);
     CHECK(wire::decode_kv_init_plan(std::span(init_frame).subspan(wire::kFrameHeaderBytes)) == init);
 
@@ -90,11 +90,12 @@ void wire_codec_round_trips_all_message_types() {
             .slot_deltas = {{2, 2, LinearStateDelta{std::nullopt, std::nullopt, true}}},
         }},
         .finished_request_ids = {"old-a", "old-b"},
+        .transfers = {{77, 0, 5, 1, 12}, {78, 1, 13, 0, 6}},
     };
     const auto plan_frame = wire::encode_execution_plan(plan);
     CHECK(wire::decode_execution_plan(std::span(plan_frame).subspan(wire::kFrameHeaderBytes)) == plan);
 
-    const WorkerOutput output{42, 0, {{"r1", 3, {7, 8}, false}, {"r2", 0, {}, true}}};
+    const WorkerOutput output{42, 0, {{"r1", 3, {7, 8}, false}, {"r2", 0, {}, true}}, {{77, true}, {78, false}}};
     const auto out_frame = wire::encode_worker_output(output);
     CHECK(wire::decode_worker_output(std::span(out_frame).subspan(wire::kFrameHeaderBytes)) == output);
 
@@ -247,6 +248,71 @@ void ipc_sigkill_non_output_rank_fails_in_flight_and_exits(const std::string& py
     CHECK(!runtime.engine()->healthy() && runtime.engine()->error().has_value());
 }
 
+// 5. 真实 4 进程 DP=2×TP=2 + 共享 DRAM 测试：双 output_rank(0, 2) 并发回包聚合、单 DP 步及强杀 DP1 rank 3 容错。
+void ipc_dp2_tp2_four_python_workers_with_shared_dram(const std::string& python_root,
+                                                      const std::string& worker_script) {
+    WorkerLaunchConfig cfg;
+    cfg.topology = ParallelTopology({.tp_size = 2, .dp_size = 2});
+    cfg.command = {"python3", worker_script};
+    cfg.env = {{"PYTHONPATH", python_root}, {"PYTHONDONTWRITEBYTECODE", "1"}, {"FAKE_WORKER_MODE", "dp2_dram"}};
+    cfg.handshake_timeout_ms = 10000;
+    cfg.shutdown_timeout_ms = 3000;
+
+    auto channel = std::make_unique<IpcWorkerChannel>(cfg);
+    auto* ipc = channel.get();
+    Engine engine(cfg.topology, std::move(channel), "ipc-dp2-dram");
+
+    const auto layout = engine.start();
+    // 4 个真实 Python 进程握手产出：pool 0 = DP0 HBM(12), pool 1 = Shared DRAM(64, tp_shared), pool 2 = DP1 HBM(18)。
+    CHECK(layout.pool_sizes == (std::vector<std::size_t>{12, 64, 18}));
+    CHECK(layout.pool_metas.size() == 3);
+    CHECK(layout.pool_metas[0].tier == PoolTier::DeviceHBM && layout.pool_metas[0].domain_id == 0 &&
+          layout.pool_metas[0].demote_pool == PoolId{1});
+    CHECK(layout.pool_metas[1].tier == PoolTier::HostDRAM && layout.pool_metas[1].tp_shared);
+    CHECK(layout.pool_metas[2].tier == PoolTier::DeviceHBM && layout.pool_metas[2].domain_id == 1 &&
+          layout.pool_metas[2].demote_pool == PoolId{1});
+
+    KVManager kv(layout);
+    const std::vector<TokenId> pa{1, 2, 3, 4};
+    const std::vector<TokenId> pb{5, 6, 7, 8};
+    (void)kv.exchange(std::array{KVManager::Request{"A", pa}, KVManager::Request{"B", pb}});
+    CHECK(kv.prepare("A", 4, std::array<PoolId, 1>{0}));
+    CHECK(kv.prepare("B", 4, std::array<PoolId, 1>{2}));
+
+    // Step 1: 双 DP 并发（A -> DP0 output_rank 0, B -> DP1 output_rank 2），验证 Engine 跨进程双口汇聚。
+    engine.submit({.step_id = 1,
+                   .kind = StepKind::Prefill,
+                   .items = {{"A", 0, 4, true, {0}}, {"B", 0, 4, true, {1}}},
+                   .new_requests = {{"A", pa, 4, {}}, {"B", pb, 4, {}}}},
+                  kv);
+    std::optional<StepResult> r1;
+    CHECK(wait_until([&] {
+        r1 = engine.poll_result();
+        return r1.has_value();
+    }));
+    CHECK(r1->step_id == 1 && r1->items.size() == 2);
+    CHECK(r1->items[0] == (ItemResult{"A", 4, {10}, false}));
+    CHECK(r1->items[1] == (ItemResult{"B", 4, {110}, false}));
+
+    // Step 2: 仅 DP1 执行 Decode -> 只唤醒 ranks 2,3，output_rank 2 独立回包。
+    kv.confirm("B", pb);
+    CHECK(kv.prepare("B", 5, std::array<PoolId, 1>{2}));
+    engine.submit({.step_id = 2, .kind = StepKind::Decode, .items = {{"B", 4, 5, true, {1}}}}, kv);
+    std::optional<StepResult> r2;
+    CHECK(wait_until([&] {
+        r2 = engine.poll_result();
+        return r2.has_value();
+    }));
+    CHECK(r2->step_id == 2 && r2->items.size() == 1 && r2->items[0] == (ItemResult{"B", 5, {120}, false}));
+
+    // 强杀 DP1 非输出 rank 3，验证 monitor 线程实时感知异常并标记不健康。
+    const auto pids = ipc->worker_pids();
+    CHECK(pids.size() == 4 && pids[3] > 0);
+    CHECK(::kill(pids[3], SIGKILL) == 0);
+    CHECK(wait_until([&] { return !engine.healthy(); }));
+    engine.shutdown();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -258,5 +324,6 @@ int main(int argc, char** argv) {
     ipc_tp2_hybrid_engine_lifecycle(python_root, worker_script);
     ipc_real_grpc_end_to_end_with_two_python_workers(python_root, worker_script);
     ipc_sigkill_non_output_rank_fails_in_flight_and_exits(python_root, worker_script);
+    ipc_dp2_tp2_four_python_workers_with_shared_dram(python_root, worker_script);
     return 0;
 }

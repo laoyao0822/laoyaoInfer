@@ -16,7 +16,9 @@ from laoyao_infer.ipc.wire_codec import (
     LinearStateDelta,
     LocalPoolSpec,
     MsgType,
+    PoolTier,
     SwaSlotDelta,
+    TransferResult,
     WorkerItemOutput,
     WorkerOutput,
     WorkerSpec,
@@ -31,41 +33,73 @@ from laoyao_infer.ipc.wire_codec import (
 def main() -> int:
     rank = int(os.environ["LAOYAO_RANK"])
     output_rank = int(os.environ["LAOYAO_OUTPUT_RANK"])
+    dp_rank = int(os.environ.get("LAOYAO_DP_RANK", "0"))
     ipc_fd = int(os.environ["LAOYAO_IPC_FD"])
     mode = os.environ.get("FAKE_WORKER_MODE", "normal")
 
     sock = IpcSocket(ipc_fd)
     try:
-        # 故意构造跨 rank 非对称可用块数，验证 C++ KVPoolBuilder 对齐后下发的 KVInitPlan。
-        full_blocks = 16 if rank == 0 else 12
-        swa_blocks = 16 if rank == 0 else 14
-        kda_blocks = 10 if rank == 0 else 8
-        spec = WorkerSpec(
-            rank=rank,
-            page_size=4,
-            groups=[
-                CacheGroupSpec(CacheGroupKind.FULL),
-                CacheGroupSpec(CacheGroupKind.SWA, window_tokens=4),
-                CacheGroupSpec(CacheGroupKind.LINEAR_STATE, checkpoint_interval=4),
-            ],
-            pools=[
-                LocalPoolSpec(0, full_blocks, [0]),
-                LocalPoolSpec(1, swa_blocks, [1]),
-                LocalPoolSpec(2, kda_blocks, [2]),
-            ],
-        )
-        sock.send_frame(encode_worker_spec(spec))
+        if mode == "dp2_dram":
+            # 多 DP + 共享 DRAM 模式：DP0 HBM {16, 12} -> 12，DP1 HBM {20, 18} -> 18，共享 DRAM -> 64。
+            hbm_by_rank = [16, 12, 20, 18]
+            spec = WorkerSpec(
+                rank=rank,
+                page_size=4,
+                groups=[CacheGroupSpec(CacheGroupKind.FULL)],
+                pools=[
+                    LocalPoolSpec(0, hbm_by_rank[rank], [0], PoolTier.DEVICE_HBM, False),
+                    LocalPoolSpec(1, 64, [0], PoolTier.HOST_DRAM, True),
+                ],
+            )
+            sock.send_frame(encode_worker_spec(spec))
 
-        msg = sock.recv_frame()
-        if msg is None or msg[0] != MsgType.INIT_KV:
-            return 2
-        init_plan = decode_kv_init_plan(msg[1])
-        expected = {0: 12, 1: 14, 2: 8}
-        actual = {p.local_pool_id: p.num_blocks for p in init_plan.pools}
-        if init_plan.rank != rank or init_plan.page_size != 4 or actual != expected:
-            sock.send_frame(encode_init_ack(InitAck(False, f"unexpected init_plan: {actual}")))
-            return 3
-        sock.send_frame(encode_init_ack(InitAck(True, "")))
+            msg = sock.recv_frame()
+            if msg is None or msg[0] != MsgType.INIT_KV:
+                return 2
+            init_plan = decode_kv_init_plan(msg[1])
+            expected_hbm = 12 if dp_rank == 0 else 18
+            expected = {
+                0: (expected_hbm, PoolTier.DEVICE_HBM),
+                1: (64, PoolTier.HOST_DRAM),
+            }
+            actual = {p.local_pool_id: (p.num_blocks, p.tier) for p in init_plan.pools}
+            if init_plan.rank != rank or init_plan.page_size != 4 or actual != expected:
+                sock.send_frame(encode_init_ack(InitAck(False, f"unexpected dp2 init_plan: {actual}")))
+                return 3
+            sock.send_frame(encode_init_ack(InitAck(True, "")))
+            expected_groups = 1
+        else:
+            # 故意构造跨 rank 非对称可用块数，验证 C++ KVPoolBuilder 对齐后下发的 KVInitPlan。
+            full_blocks = 16 if rank == 0 else 12
+            swa_blocks = 16 if rank == 0 else 14
+            kda_blocks = 10 if rank == 0 else 8
+            spec = WorkerSpec(
+                rank=rank,
+                page_size=4,
+                groups=[
+                    CacheGroupSpec(CacheGroupKind.FULL),
+                    CacheGroupSpec(CacheGroupKind.SWA, window_tokens=4),
+                    CacheGroupSpec(CacheGroupKind.LINEAR_STATE, checkpoint_interval=4),
+                ],
+                pools=[
+                    LocalPoolSpec(0, full_blocks, [0]),
+                    LocalPoolSpec(1, swa_blocks, [1]),
+                    LocalPoolSpec(2, kda_blocks, [2]),
+                ],
+            )
+            sock.send_frame(encode_worker_spec(spec))
+
+            msg = sock.recv_frame()
+            if msg is None or msg[0] != MsgType.INIT_KV:
+                return 2
+            init_plan = decode_kv_init_plan(msg[1])
+            expected = {0: 12, 1: 14, 2: 8}
+            actual = {p.local_pool_id: p.num_blocks for p in init_plan.pools}
+            if init_plan.rank != rank or init_plan.page_size != 4 or actual != expected:
+                sock.send_frame(encode_init_ack(InitAck(False, f"unexpected init_plan: {actual}")))
+                return 3
+            sock.send_frame(encode_init_ack(InitAck(True, "")))
+            expected_groups = 3
 
         active_reqs: set[str] = set()
         scripted_tokens = [10, 20, 99]
@@ -86,11 +120,12 @@ def main() -> int:
                 active_reqs.discard(rid)
 
             for req in plan.new_requests:
-                if len(req.slots) != 3:
-                    raise RuntimeError(f"expected 3 initial group deltas for {req.request_id}")
+                if len(req.slots) != expected_groups:
+                    raise RuntimeError(f"expected {expected_groups} initial group deltas for {req.request_id}")
                 assert isinstance(req.slots[0].payload, FullSlotDelta) and req.slots[0].payload.appended_pages
-                assert isinstance(req.slots[1].payload, SwaSlotDelta) and req.slots[1].payload.appended_pages
-                assert isinstance(req.slots[2].payload, LinearStateDelta) and req.slots[2].payload.working_slot is not None
+                if expected_groups == 3:
+                    assert isinstance(req.slots[1].payload, SwaSlotDelta) and req.slots[1].payload.appended_pages
+                    assert isinstance(req.slots[2].payload, LinearStateDelta) and req.slots[2].payload.working_slot is not None
                 active_reqs.add(req.request_id)
 
             for req in plan.cached_requests:
@@ -111,9 +146,12 @@ def main() -> int:
                     if req.sample:
                         idx = sample_counts.get(req.request_id, 0)
                         sample_counts[req.request_id] = idx + 1
-                        tokens = [scripted_tokens[idx] if idx < len(scripted_tokens) else 99]
+                        base = 100 * dp_rank if mode == "dp2_dram" else 0
+                        tok = scripted_tokens[idx] if idx < len(scripted_tokens) else 99
+                        tokens = [base + tok]
                     items.append(WorkerItemOutput(req.request_id, req.end, tokens, False))
-                sock.send_frame(encode_worker_output(WorkerOutput(plan.step_id, rank, items)))
+                done_xfers = [TransferResult(x.transfer_id, True) for x in plan.transfers]
+                sock.send_frame(encode_worker_output(WorkerOutput(plan.step_id, rank, items, done_xfers)))
     finally:
         sock.close()
 

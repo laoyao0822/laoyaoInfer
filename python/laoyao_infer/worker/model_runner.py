@@ -18,6 +18,7 @@ from laoyao_infer.ipc.wire_codec import (
     KVInitPlan,
     LocalPoolSpec,
     NewRequestExec,
+    PoolTier,
     WorkerItemOutput,
     WorkerOutput,
     WorkerSpec,
@@ -173,7 +174,7 @@ class ModelRunner:
         if init_plan.page_size != self.config.page_size:
             raise ValueError(f"KVInitPlan page_size ({init_plan.page_size}) != config ({self.config.page_size})")
 
-        alloc_by_pool = {p.local_pool_id: p.num_blocks for p in init_plan.pools}
+        alloc_by_pool = {p.local_pool_id: p.num_blocks for p in init_plan.pools if p.tier == PoolTier.DEVICE_HBM}
         if len(alloc_by_pool) != len(self.attn_backends):
             raise ValueError(
                 f"KVInitPlan pool count ({len(alloc_by_pool)}) != backend count ({len(self.attn_backends)})"

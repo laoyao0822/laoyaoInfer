@@ -9,11 +9,12 @@
 
 ```text
 csrc/engine/
-├── engine.{h,cpp}               # 对外总控：启动握手、异步派发、回包/MTP 规整与停机
+├── engine.{h,cpp}               # 对外总控：启动握手、串联去程规划、回程汇聚与优雅停机
 ├── types/                       # 共享值类型 DTO（worker_handshake.h / kv_delta.h）
-├── plan/                        # 单步执行计划、规划草稿与回包（execution_plan.h / step_plan_draft.h）
-├── topology/                    # 并行拓扑（TP/PP/CP/EP 坐标与 output_rank）与启动期 KVPoolBuilder
-├── planner/                     # 运行期 per-step 规划流水线（StepPlanPipeline / StepPlanner / KvDeltaPlanner）
+├── plan/                        # 单步执行计划、规划草稿与回包纯数据结构（execution_plan.h / step_plan_draft.h）
+├── topology/                    # 并行拓扑（DP/PP/CP/TP/EP 坐标与多 output_ranks）与启动期 KVPoolBuilder
+├── planner/                     # 去程：StepPlan -> per-rank ExecutionPlan[]（StepPlanPipeline / KvDeltaPlanner）
+├── result/                      # 回程：per-rank WorkerOutput[] -> StepResult（StepResultCollector，多域攒包/校验/未来 MTP 与 Grammar 规整）
 └── worker_channel/              # Worker 进程管理、异步 IPC/TCP 传输与死亡监控
 ```
 
@@ -21,7 +22,8 @@ csrc/engine/
 flowchart TD
     RT["InstanceRuntime<br/>控制循环 + WakeupSignal"] -->|"start() → KVLayout<br/>submit(StepPlan) / poll_result()"| ENG["Engine"]
     ENG --> TOPO["topology/<br/>并行坐标与 KVLayout 规划"]
-    ENG --> PL["planner/<br/>StepPlanPipeline + KvDeltaPlanner 等按需挂载 Planner"]
+    ENG --> PL["planner/<br/>去程：StepPlanPipeline + KvDeltaPlanner"]
+    ENG --> RES["result/<br/>回程：StepResultCollector（多 DP 攒包与规整）"]
     ENG --> CH["worker_channel/<br/>异步收发与死亡监控"]
     CH --> W["Python Worker (Rank 0..N-1)<br/>GPU Forward / NCCL / Verify+Draft / Sampler"]
     W -.异步回包 + wakeup.notify().-> CH
@@ -31,11 +33,13 @@ flowchart TD
 
 实例启动时先由 `Engine` 探测真实 GPU 显存，再构造 `KVManager` 与 `Scheduler`，最后才启动 `RequestServer` 对外接流量：[实例运行时](../runtime/instance-runtime.md)
 
-1. **探测上报**：`Engine` 拉起全部 rank 的 Python Worker，各 Worker 加载权重并探测本卡可用 HBM 显存与共享 DRAM 池容量，上报 `WorkerSpec`（本 rank 持有的缓存组规格及带 `PoolTier` 的各池可用容量）。
-2. **跨卡规划**：`topology/` 按 `(dp, pp, cp, tp)` 拓扑汇总全部 `WorkerSpec`：
-   - **L1 HBM 池**：同 `(dp, pp, cp)` 的 TP 组共用 1 个逻辑 `PoolId`（容量取组内 `min_num_blocks`）；不同 DP 域 / PP stage / CP 分片各自拥有独立 HBM `PoolId`；
-   - **L2 整机共享 DRAM 池**：同节点全部 DP / TP / PP / CP 共享统一 `HostDRAM` `PoolId`（不按 GPU rank 静态切配额）；对 MLA/DSA 等 TP 复制型组标记 `tp_shared`，由单写者 rank 去重写回。
-3. **下发分配与反建**：将核定的 `KVInitPlan` 下发各 Worker 分配真实 GPU KV/State Tensor、共同 `mmap` 共享 `/dev/shm` DRAM 池并完成 warmup / CUDA Graph 捕获；同时返回实例级 `KVLayout` 给 `InstanceRuntime` 构造全局 `KVManager`。[容量预留与物理页分配](../kv_manager/kv-allocator.md)
+1. **探测上报**：`Engine` 拉起全部 rank 的 Python Worker，各 Worker 加载权重并探测本卡可用 HBM 显存与共享 DRAM 池容量，上报 `WorkerSpec`（本 rank 持有的缓存组规格及带 `PoolTier` / `tp_shared` 的各池可用容量）。
+2. **跨卡规划（`KVPoolBuilder`）**：按 **`dp → pp → cp → tp`** 拓扑展开（`dp_size = 1` 时与单 DP 编号完全一致）汇总全部 `WorkerSpec`：
+   - **L1 `DeviceHBM` 池**：同 `(dp, pp, cp)` 的 TP 组共用 1 个逻辑 `PoolId`（容量取组内 `min`、`domain_id = dp`）；跨 PP/CP 仅在**同一 DP 域的 HBM 池间**对齐最小块数，绝不误压缩 `HostDRAM` 容量；
+   - **L2 整机共享 `HostDRAM` 池**：跨全部 `(dp, pp, cp, tp)` 按相同全局缓存组集合合并为**整机唯一共享 `PoolId`**（`domain_id = 0`），自动把同组各 HBM 池的 `PoolMeta::demote_pool` 指向它；对 MLA/DSA 等 TP 复制型组标记 `tp_shared`，由单写者 rank 去重写回。
+3. **下发分配与反建**：将核定的 `KVInitPlan`（各本地池含 `PoolTier`）下发各 Worker 分配真实 GPU KV/State Tensor、共同 `mmap` 共享 `/dev/shm` DRAM 池并完成 warmup / CUDA Graph 捕获；同时将带完整 `pool_metas` 的实例级 `KVLayout` 交给 `InstanceRuntime` 构造全局 `KVManager`。[容量预留与物理页分配](../kv_manager/kv-allocator.md)
+
+> **与 `KVManager` 的职责边界**：`Engine` **不感知也不管理** L2 DRAM 的容量分配、水位、冷热判断与淘汰（全部归 `KVManager`）；`Engine` 仅做两层纯协议透传——启动期帮 `KVManager` 探测建出多级 `KVLayout`，运行期将上层搬运指令翻译成 `ExecutionPlan.transfers` 发给 Worker 并把 `completed_transfers` 原样透传进 `StepResult`。
 
 ## 并行拓扑分区
 
@@ -50,6 +54,6 @@ flowchart TD
 
 ## 回包、MTP 规整与容错
 
-- **异步回包**：Worker 后台线程完成 D2H 拷贝后经 `WorkerChannel` 回传 `WorkerOutput`，触发 `WakeupSignal::notify()` 唤醒 `InstanceRuntime`，由 `Engine::poll_result()` 按提交顺序交回 `StepResult`。
+- **异步回包与多 DP 聚合（`result/StepResultCollector`）**：各 DP 域的 `output_rank(dp)`（末 PP stage、CP=0、TP=0）完成 D2H 拷贝后经 `WorkerChannel` 回传 `WorkerOutput`，触发 `WakeupSignal::notify()` 唤醒 `InstanceRuntime`；`StepResultCollector` 为每个在途步记录本步实际参与计算的 `expected_output_ranks`，按 `(step_id, rank)` 暂存并在队首步的全部参与域回包齐备后，统一合并所有 `items`（保持 `StepPlan::items` 顺序）与 `completed_transfers`，完成协议校验后按提交顺序交回 `StepResult`。
 - **MTP 与 Grammar 落点**：MTP 的 `1 + K` Verify 与 Draft 留在末 PP stage GPU 端完成，`Engine` 负责将实际接受的 token 列表与 `confirmed_end` 规整进标准 `StepResult`；后续结构化输出（Grammar）状态推进、MTP rollback 与 `vocab_bitmask` 生成亦下放在 `Engine`/末 stage 侧与 GPU 前向重叠执行。
 - **故障监控**：任一 Worker 进程异常退出或通道断开时，`Engine` 将在途步标记失败并通知 `InstanceRuntime` 停机，不静默卡死。[执行计划与通道协议](execution-plan.md) · [单步调度](../scheduler/scheduler-step.md)

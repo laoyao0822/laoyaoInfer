@@ -327,6 +327,81 @@ void custom_planners_compose_before_and_after_kv_delta_planner() {
     }));
 }
 
+// 5. 验证 DP=2×TP=2 + 共享 DRAM：按 compute_domains 精准路由、非 EP 空闲域跳过、EP>1 空闲域自动 Dummy 且跳过 DRAM 绑定。
+void multi_dp_compute_domains_routing_ep_dummy_and_dram_binding() {
+    const std::vector<CacheGroupSpec> full{{.kind = CacheGroupKind::Full}};
+    const std::vector<WorkerSpec> specs{
+        {0, 4, full, {{0, 12, {0}, PoolTier::DeviceHBM}, {1, 32, {0}, PoolTier::HostDRAM, true}}},
+        {1, 4, full, {{0, 12, {0}, PoolTier::DeviceHBM}, {1, 32, {0}, PoolTier::HostDRAM, true}}},
+        {2, 4, full, {{0, 12, {0}, PoolTier::DeviceHBM}, {1, 32, {0}, PoolTier::HostDRAM, true}}},
+        {3, 4, full, {{0, 12, {0}, PoolTier::DeviceHBM}, {1, 32, {0}, PoolTier::HostDRAM, true}}},
+    };
+
+    // 5a. ep_size=1（独立 DP）：仅 DP0 有请求时，不给 DP1 下发计算计划；双 DP 均有请求时各域只看本域 HBM 增量。
+    const ParallelTopology topo_dp2({.tp_size = 2, .dp_size = 2, .ep_size = 1});
+    const auto built = KVPoolBuilder::build(topo_dp2, "dp2-pipe", specs);
+    KVManager kv(built.kv_layout);
+    std::vector<std::unique_ptr<StepPlanner>> planners;
+    planners.push_back(std::make_unique<KvDeltaPlanner>(built.bindings));
+    StepPlanPipeline pipeline(topo_dp2, std::move(planners));
+
+    const std::vector<TokenId> pa{1, 2, 3, 4};
+    const std::vector<TokenId> pb{5, 6, 7, 8};
+    (void)kv.exchange(std::array{KVManager::Request{"A", pa}, KVManager::Request{"B", pb}});
+    CHECK(kv.prepare("A", 4, std::array<PoolId, 1>{0}));
+    CHECK(kv.prepare("B", 4, std::array<PoolId, 1>{2}));
+
+    const StepPlan dp0_only{
+        .step_id = 1,
+        .kind = StepKind::Prefill,
+        .items = {{"A", 0, 4, true, {0}}},
+        .new_requests = {{"A", pa, 4, {}}},
+    };
+    const auto exec1 = pipeline.plan_step(dp0_only, kv);
+    CHECK(exec1.size() == 2 && exec1[0].rank == 0 && exec1[1].rank == 1);
+    CHECK(exec1[0].new_requests.size() == 1 && exec1[0].new_requests[0].slots.size() == 1);
+    CHECK(exec1[0].new_requests[0].slots[0].local_pool_id == 0);
+
+    const StepPlan both_dps{
+        .step_id = 2,
+        .kind = StepKind::Prefill,
+        .items = {{"A", 0, 4, true, {0}}, {"B", 0, 4, true, {1}}},
+        .new_requests = {{"B", pb, 4, {}}},
+    };
+    const auto exec2 = pipeline.plan_step(both_dps, kv);
+    CHECK(exec2.size() == 4);
+    CHECK(exec2[0].cached_requests.size() == 1 && exec2[0].cached_requests[0].request_id == "A");
+    CHECK(exec2[2].new_requests.size() == 1 && exec2[2].new_requests[0].request_id == "B" &&
+          exec2[2].new_requests[0].slots.size() == 1);
+
+    // 非法 compute_domains（空、越界、重复）均抛异常。
+    CHECK(rejects<std::invalid_argument>([&] {
+        (void)pipeline.plan_step({.step_id = 3, .kind = StepKind::Decode, .items = {{"A", 0, 4, true, {}}}}, kv);
+    }));
+    CHECK(rejects<std::out_of_range>([&] {
+        (void)pipeline.plan_step({.step_id = 3, .kind = StepKind::Decode, .items = {{"A", 0, 4, true, {2}}}}, kv);
+    }));
+    CHECK(rejects<std::invalid_argument>([&] {
+        (void)pipeline.plan_step({.step_id = 3, .kind = StepKind::Decode, .items = {{"A", 0, 4, true, {0, 0}}}}, kv);
+    }));
+
+    // 5b. ep_size=2（EP 锁步）：仅 DP0 有请求时，空闲 DP1（ranks 2,3）必须自动生成 ExecutionKind::Dummy。
+    const ParallelTopology topo_ep({.tp_size = 2, .dp_size = 2, .ep_size = 2});
+    const auto built_ep = KVPoolBuilder::build(topo_ep, "ep-pipe", specs);
+    KVManager kv_ep(built_ep.kv_layout);
+    (void)kv_ep.exchange(std::array{KVManager::Request{"A", pa}});
+    CHECK(kv_ep.prepare("A", 4, std::array<PoolId, 1>{0}));
+    std::vector<std::unique_ptr<StepPlanner>> ep_planners;
+    ep_planners.push_back(std::make_unique<KvDeltaPlanner>(built_ep.bindings));
+    StepPlanPipeline ep_pipeline(topo_ep, std::move(ep_planners));
+
+    const auto exec_ep = ep_pipeline.plan_step(dp0_only, kv_ep);
+    CHECK(exec_ep.size() == 4);
+    CHECK(exec_ep[0].kind == ExecutionKind::Prefill && exec_ep[1].kind == ExecutionKind::Prefill);
+    CHECK(exec_ep[2].kind == ExecutionKind::Dummy && exec_ep[2].new_requests.empty());
+    CHECK(exec_ep[3].kind == ExecutionKind::Dummy && exec_ep[3].new_requests.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -334,5 +409,6 @@ int main() {
     pp_extracts_only_stage_local_pools();
     pipeline_runs_prefill_decode_reuse_cleanup_and_dummy();
     custom_planners_compose_before_and_after_kv_delta_planner();
+    multi_dp_compute_domains_routing_ep_dummy_and_dram_binding();
     return 0;
 }

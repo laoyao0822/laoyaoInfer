@@ -9,10 +9,10 @@
 
 | 阶段 | 方向 | 消息 | 核心字段 |
 | --- | --- | --- | --- |
-| **启动握手** | Worker → Engine | `WorkerSpec` | `rank`、本 rank 缓存组规格（Full / SWA / KDA 及页长）、各本地池可用容量与 `PoolTier`（`DeviceHBM` / `HostDRAM`、`tp_shared`） |
-| | Engine → Worker | `KVInitPlan` | 各本地 HBM 池与整机共享 L2 DRAM 池的最终分配块数/槽数及实例 `cache_namespace` |
-| **单步执行** | Engine → Worker | `ExecutionPlan` | `step_id`、类型（Prefill / Decode / Cleanup / Dummy）、`new_requests`（首次全量）、`cached_requests`（续步增量）、`finished_request_ids`（排序清理列表），以及预留的可选 `transfers`（承载 per-layer L2↔L1 搬运与未来冷热迁址） |
-| | Worker → Engine | `WorkerOutput` | `step_id`、各 DP 域 `output_rank` 回传的每条请求实际确认终点 `confirmed_end`、采样/MTP 新 token 列表、失败标记（及预留的传输完成确认） |
+| **启动握手** | Worker → Engine | `WorkerSpec` | `rank`、本 rank 缓存组规格（Full / SWA / KDA 及页长）、各 `LocalPoolSpec`（`local_pool_id`、`available_blocks`、`group_indices`、`PoolTier`、`tp_shared`） |
+| | Engine → Worker | `KVInitPlan` | 各 `LocalPoolAllocation`（`local_pool_id`、`num_blocks`、`PoolTier`，分别覆盖本卡 HBM 池与整机共享 L2 DRAM 池）及实例 `cache_namespace` |
+| **单步执行** | Engine → Worker | `ExecutionPlan` | `step_id`、`rank`、类型（Prefill / Decode / Cleanup / Dummy）、`new_requests`（首次全量）、`cached_requests`（续步增量）、`finished_request_ids`（排序清理列表），以及 `transfers: vector<KVTransferOp>`（`{transfer_id, src_local_pool_id, src_page_id, dst_local_pool_id, dst_page_id}`，承载 L2↔L1 迁址与 per-layer 搬运，无搬运时为空零开销） |
+| | Worker → Engine | `WorkerOutput` | `step_id`、各 DP 域 `output_rank(dp)` 回传的每条请求实际确认终点 `confirmed_end`、采样/MTP 新 token 列表、失败标记，以及 `completed_transfers: vector<TransferResult>`（`{transfer_id, success}`，透传归还 `MigrationLease` 等搬运回执） |
 
 ## 按 rank 块表增量与规划流水线（`KvDeltaPlanner`）
 
@@ -32,5 +32,5 @@
 - **统一抽象**：向上提供 `send(rank, payload)`、异步回包接收（落入结果队列并触发 `WakeupSignal::notify()`）与 Worker 异常退出回调。
 - **分级实现**：
   - **内存通道（单测）**：进程内直连 Mock Worker，毫秒级覆盖握手、多 rank 增量 diff、双步流水线与崩溃容错；
-  - **单机通道（首版生产）**：拉起并监管本机 Python Worker 子进程，热路径采用 **POSIX SHM RingBuffer + UDS 通知**（或 UDS 二进制帧演进至 SHM），零 gRPC 拷贝开销；
+  - **单机通道（首版生产，`IpcWorkerChannel`）**：拉起并监管本机全部 `dp × pp × cp × tp` Python Worker 子进程，注入 `LAOYAO_RANK`、`LAOYAO_WORLD_SIZE`、`LAOYAO_DP_SIZE`、`LAOYAO_DP_RANK`、`LAOYAO_TP_SIZE`、`LAOYAO_PP_SIZE`、`LAOYAO_CP_SIZE`、`LAOYAO_EP_SIZE` 与各域对应的 `LAOYAO_OUTPUT_RANK = topology.output_rank(dp_rank)`；单监控线程通过 `poll` 并发接收全部 `is_output_rank(r)` 的 `WorkerOutput`，同时实时捕获任意非输出 rank 的异常退出；热路径采用 AF_UNIX socketpair 二进制帧（可演进至 POSIX SHM RingBuffer），零 gRPC 拷贝开销；
   - **多机扩展**：主节点本地 rank 走 SHM/UDS，从节点由节点守护进程（`laoyaoDaemon`）拉起 Worker 并经 **TCP / ZMQ** 连回主节点 `Engine`，上层 `Engine` 代码零改动。

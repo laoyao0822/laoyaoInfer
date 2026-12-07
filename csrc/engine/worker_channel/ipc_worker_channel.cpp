@@ -147,7 +147,6 @@ void IpcWorkerChannel::spawn_workers() {
     set_nonblock(stop_pipe_[1]);
 
     const auto world_size = config_.topology.world_size();
-    const auto output_rank = config_.topology.output_rank();
     const auto& pargs = config_.topology.args();
     workers_.assign(world_size, {});
 
@@ -157,6 +156,8 @@ void IpcWorkerChannel::spawn_workers() {
     argv.push_back(nullptr);
 
     for (std::size_t r = 0; r < world_size; ++r) {
+        const auto coord = config_.topology.coord_of(r);
+        const auto domain_output_rank = config_.topology.output_rank(coord.dp_rank);
         int fds[2]{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
             stop_and_reap_workers();
@@ -176,17 +177,23 @@ void IpcWorkerChannel::spawn_workers() {
             ::close(fds[0]);
             const std::string rank_s = std::to_string(r);
             const std::string world_s = std::to_string(world_size);
-            const std::string out_s = std::to_string(output_rank);
+            const std::string out_s = std::to_string(domain_output_rank);
+            const std::string dp_s = std::to_string(pargs.dp_size);
+            const std::string dp_rank_s = std::to_string(coord.dp_rank);
             const std::string tp_s = std::to_string(pargs.tp_size);
             const std::string pp_s = std::to_string(pargs.pp_size);
             const std::string cp_s = std::to_string(pargs.cp_size);
+            const std::string ep_s = std::to_string(pargs.ep_size);
             const std::string fd_s = std::to_string(fds[1]);
             ::setenv("LAOYAO_RANK", rank_s.c_str(), 1);
             ::setenv("LAOYAO_WORLD_SIZE", world_s.c_str(), 1);
             ::setenv("LAOYAO_OUTPUT_RANK", out_s.c_str(), 1);
+            ::setenv("LAOYAO_DP_SIZE", dp_s.c_str(), 1);
+            ::setenv("LAOYAO_DP_RANK", dp_rank_s.c_str(), 1);
             ::setenv("LAOYAO_TP_SIZE", tp_s.c_str(), 1);
             ::setenv("LAOYAO_PP_SIZE", pp_s.c_str(), 1);
             ::setenv("LAOYAO_CP_SIZE", cp_s.c_str(), 1);
+            ::setenv("LAOYAO_EP_SIZE", ep_s.c_str(), 1);
             ::setenv("LAOYAO_IPC_FD", fd_s.c_str(), 1);
             for (const auto& [k, v] : config_.env) ::setenv(k.c_str(), v.c_str(), 1);
             ::execvp(argv[0], argv.data());
@@ -381,7 +388,6 @@ void IpcWorkerChannel::shutdown() {
 
 void IpcWorkerChannel::monitor_loop() {
     const auto world_size = workers_.size();
-    const auto output_rank = config_.topology.output_rank();
     std::vector<pollfd> pfds(world_size + 1);
 
     while (true) {
@@ -402,7 +408,7 @@ void IpcWorkerChannel::monitor_loop() {
             const short revents = pfds[r + 1].revents;
             if (revents == 0) continue;
 
-            if (r == output_rank) {
+            if (config_.topology.is_output_rank(r)) {
                 wire::MsgType type{};
                 std::vector<std::uint8_t> payload;
                 const auto st = recv_frame(workers_[r].fd, stop_pipe_[0], std::nullopt, type, payload);
@@ -417,6 +423,10 @@ void IpcWorkerChannel::monitor_loop() {
                 }
                 try {
                     auto out = wire::decode_worker_output(payload);
+                    if (out.rank != r) {
+                        set_error("mismatched rank in WorkerOutput from rank " + std::to_string(r));
+                        return;
+                    }
                     WakeupCallback cb;
                     {
                         std::lock_guard lock(mutex_);

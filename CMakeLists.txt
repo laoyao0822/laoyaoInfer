@@ -31,6 +31,7 @@ add_library(laoyao_engine STATIC
     csrc/engine/topology/kv_pool_builder.cpp
     csrc/engine/planner/kv_delta_planner.cpp
     csrc/engine/planner/step_plan_pipeline.cpp
+    csrc/engine/result/step_result_collector.cpp
     csrc/engine/worker_channel/in_process_worker_channel.cpp
     csrc/engine/worker_channel/wire_codec.cpp
 )

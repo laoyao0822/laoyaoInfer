@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/types/kv_delta.h"
+#include "scheduler/plan/step_plan.h"
 #include "scheduler/request/request_io/gateway_request.h"
 
 #include <cstddef>
@@ -37,6 +38,17 @@ struct CachedRequestExec {
     bool operator==(const CachedRequestExec&) const = default;
 };
 
+// 下发给单个 rank Worker 的本地池间单页搬运指令（例如 L1 HBM <-> L2 共享 DRAM）。
+struct KVTransferOp {
+    std::uint64_t transfer_id = 0;
+    PoolId src_local_pool_id = 0;
+    PageId src_page_id = 0;
+    PoolId dst_local_pool_id = 0;
+    PageId dst_page_id = 0;
+
+    bool operator==(const KVTransferOp&) const = default;
+};
+
 // Engine 翻译并下发给单个 rank Worker 的单步物理执行计划。
 struct ExecutionPlan {
     std::uint64_t step_id = 0;
@@ -45,6 +57,7 @@ struct ExecutionPlan {
     std::vector<NewRequestExec> new_requests = {};
     std::vector<CachedRequestExec> cached_requests = {};
     std::vector<std::string> finished_request_ids = {};  // 排序后的退场清理列表，保证各 TP rank 槽位回收一致。
+    std::vector<KVTransferOp> transfers = {};            // 可选本地池间搬运指令，无搬运时为空。
 
     bool operator==(const ExecutionPlan&) const = default;
 };
@@ -63,6 +76,7 @@ struct WorkerOutput {
     std::uint64_t step_id = 0;
     std::size_t rank = 0;
     std::vector<WorkerItemOutput> items = {};
+    std::vector<TransferResult> completed_transfers = {};
 
     bool operator==(const WorkerOutput&) const = default;
 };

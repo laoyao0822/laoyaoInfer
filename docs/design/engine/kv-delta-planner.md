@@ -15,7 +15,7 @@ flowchart LR
 ```
 
 - **省通信与显存写入**：32K 上下文对应数千页号；稳态 Decode 留在尾页内推进时，差量为空（0 页号传输）。
-- **按卡隔离**：结合启动期 `KVPoolBuilder` 产出的 `PoolBindingTable`，每个 rank 只提取本卡显存池的本地 `PageId`；前置 Planner（如未来的 `DPPlanner` / `CPPlanner`）未分配给某 rank 的请求不会被追踪。
+- **按卡隔离与纯 HBM 差量**：结合启动期 `KVPoolBuilder` 产出的 `PoolBindingTable`（每条绑定携带 `PoolTier`），`KvDeltaPlanner` 仅对 `DeviceHBM` 绑定提取本卡 GPU 块表增量（跳过 `HostDRAM` 绑定避免误报错；全局→本地池反查表 `find_local_pool` 另供搬运指令翻译使用）；未按 `compute_domains` 分配给某 rank 的请求不会被追踪。
 - **天然兼容 MTP 复用**：MTP 部分拒绝后，提前多领的尾页仍留在 `RequestKV` 与 Worker 块表里供下一步覆写，`KvDeltaPlanner` 无需回滚已发页号也不会重复发送。
 
 ## StepPlanPipeline 与接口边界
@@ -24,7 +24,7 @@ flowchart LR
 
 | 组件 | 核心方法 | 职责 |
 | --- | --- | --- |
-| **`StepPlanPipeline`** | `plan_step` / `plan_cleanup` / `plan_dummy` | 排序退场列表、先触发全部 `on_finish()`，再按序执行已挂载的 `StepPlanner::plan_step()`，最后冻结为 `world_size` 份 `ExecutionPlan` |
+| **`StepPlanPipeline`** | `plan_step` / `plan_cleanup` / `plan_dummy` | 排序退场列表、先触发全部 `on_finish()`，再按每条请求的 `compute_domains` 仅将请求派发到目标 DP 域 rank（多域 CP 仅首域采样）；本步无请求的空闲 DP 域在 `ep_size > 1` 时自动切为 `Dummy` 配合 EP 锁步，`ep_size == 1` 时有清理/搬运切为 `Cleanup`、全空则跳过不下发；按序执行已挂载的 `StepPlanner::plan_step()` 并冻结为目标 rank 的 `ExecutionPlan` |
 | **`KvDeltaPlanner`** | `plan_step(draft)` / `on_finish(ids)` | 作为 `StepPlanner` 接入流水线：对本步实际参与的 `(rank, req)` 设置 `is_new` 并填入增量；退场时清除全部 rank 游标 |
 | | `diff(rank, id, kv)` / `erase(ids)` | 底层纯差量入口：首次返回全量初始槽位，后续仅返回发生变化的组；可脱离流水线独立单测 |
 
