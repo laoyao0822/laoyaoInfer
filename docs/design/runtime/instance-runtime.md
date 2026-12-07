@@ -30,6 +30,6 @@ flowchart LR
 
 ## 启停与优雅收尾
 
-1. **启动**：`start()` 先执行 `Engine::start()` 握手建池并反建 `KVManager`、`Scheduler` 与 `InstanceMonitor`，再启动 `RequestServer`（gRPC 数据面），若配置了 `monitor.monitor_address` 则同步拉起旁路 `MonitorHttpServer` 线程（`/health`、`/load`、`/metrics`）；`run()` 在主控线程进入事件循环。
+1. **启动**：`main.cpp` 根据 `engine.model_path` 是否非空决定是否经 `build_worker_launch_config()` + `IpcWorkerChannel` 装配完整多卡 `Engine`；`start()` 先执行 `Engine::start()` 握手建池并反建 `KVManager`、`Scheduler` 与 `InstanceMonitor`，再启动 `RequestServer`（gRPC 数据面），若配置了 `monitor.monitor_address` 则同步拉起旁路 `MonitorHttpServer` 线程（`/health`、`/load`、`/metrics`）；`run()` 在主控线程进入事件循环。
 2. **停机**：信号线程通过 POSIX `sigwait` 捕获 `SIGINT`/`SIGTERM` 后只调用 `stop()` 唤醒控制循环；运行中检测到 Worker 崩溃时立即置 `InstanceMonitor::set_healthy(false)`、排空在途失败结果并触发停机。
 3. **收尾**：控制循环退出后，主控线程先将 `InstanceMonitor::set_healthy(false)`（通知 `/health` 返回 `503` 摘流），再依次调用 `RequestServer::stop()`（结束在途 RPC 并补发断线取消）、排空已有结果并执行 `Engine::shutdown()`，最后停止旁路 `MonitorHttpServer` 并干净退出进程。[唤醒信号](../../../csrc/runtime/wakeup_signal.h) · [运行时接口](../../../csrc/runtime/instance_runtime.h) · [运行态观测](../monitor/instance-monitor.md) · [Engine 总览](../engine/engine.md) · [单步调度](../scheduler/scheduler-step.md) · [请求收发](../scheduler/request/request-io.md)

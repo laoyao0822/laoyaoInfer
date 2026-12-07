@@ -1,5 +1,6 @@
 #pragma once
 
+#include "config/groups/engine_args.h"
 #include "config/groups/monitor_args.h"
 #include "config/groups/parallel_args.h"
 #include "config/groups/scheduler_args.h"
@@ -15,6 +16,7 @@ struct ServerArgs {
     SchedulerArgs scheduler;
     ParallelArgs parallel;
     MonitorArgs monitor;
+    EngineArgs engine;
 
     [[nodiscard]] static ServerArgs parse(int argc, const char* const argv[]);
 };

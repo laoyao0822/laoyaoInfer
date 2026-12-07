@@ -135,5 +135,13 @@ if(BUILD_TESTING)
         add_test(NAME scheduler.instance COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/scheduler/run_instance_test.sh"
             "$<TARGET_FILE:laoyao-infer>" "$<TARGET_FILE:scheduler_test>")
         set_tests_properties(scheduler.instance PROPERTIES TIMEOUT 30)
+
+        add_executable(main_binary_e2e_test tests/runtime/main_binary_e2e_test.cpp)
+        target_link_libraries(main_binary_e2e_test PRIVATE laoyao_runtime laoyao_request_proto)
+        add_dependencies(main_binary_e2e_test laoyao-infer)
+        add_test(NAME runtime.main_binary COMMAND main_binary_e2e_test
+            "$<TARGET_FILE:laoyao-infer>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine:${CMAKE_CURRENT_SOURCE_DIR}/python")
+        set_tests_properties(runtime.main_binary PROPERTIES TIMEOUT 30)
     endif()
 endif()

@@ -1,0 +1,22 @@
+#include "config/groups/engine_args.h"
+#include "config/options.h"
+
+namespace laoyao::infer {
+
+void register_engine_args(Options& options, EngineArgs& args) {
+    options.add_arg("engine", "model_path", args.model_path);
+    options.add_arg("engine", "page_size", args.page_size);
+    options.add_arg("engine", "gpu_memory_utilization", args.gpu_memory_utilization);
+    options.add_arg("engine", "max_model_len", args.max_model_len);
+    options.add_arg("engine", "max_blocks", args.max_blocks);
+    options.add_arg("engine", "dtype", args.dtype);
+    options.add_arg("engine", "cache_namespace", args.cache_namespace);
+    options.add_arg("engine", "worker_python", args.worker_python);
+    options.add_env("LAOYAO_WORKER_MODULE", args.worker_module);
+    options.add_arg("engine", "master_addr", args.master_addr);
+    options.add_arg("engine", "master_port", args.master_port);
+    options.add_arg("engine", "handshake_timeout_ms", args.handshake_timeout_ms);
+    options.add_arg("engine", "shutdown_timeout_ms", args.shutdown_timeout_ms);
+}
+
+}  // namespace laoyao::infer

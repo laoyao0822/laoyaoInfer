@@ -5,9 +5,13 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <memory>
+#include <stdexcept>
 #include <thread>
 
 #if defined(__unix__) || defined(__APPLE__)
+#include "engine/worker_channel/ipc_worker_channel.h"
+
 #include <csignal>
 #include <pthread.h>
 #endif
@@ -54,18 +58,37 @@ int main(int argc, char** argv) {
 
     try {
         const auto args = ServerArgs::parse(argc, argv);
-        InstanceRuntime runtime(args);
+        std::unique_ptr<InstanceRuntime> runtime;
+        if (args.engine.model_path.empty()) {
+            runtime = std::make_unique<InstanceRuntime>(args);
+        } else {
 #if defined(__unix__) || defined(__APPLE__)
-        SignalWatcher signals(runtime);
+            auto channel = std::make_unique<IpcWorkerChannel>(build_worker_launch_config(args));
+            runtime = std::make_unique<InstanceRuntime>(args, std::move(channel), args.engine.cache_namespace);
+#else
+            throw std::runtime_error("IpcWorkerChannel requires a POSIX platform");
 #endif
-        if (!runtime.start()) {
-            std::cerr << "Failed to listen on " << args.listen_address << '\n';
+        }
+#if defined(__unix__) || defined(__APPLE__)
+        SignalWatcher signals(*runtime);
+#endif
+        int grpc_port = 0;
+        int monitor_port = 0;
+        if (!runtime->start(&grpc_port, &monitor_port)) {
+            std::cerr << "Failed to start server on " << args.listen_address << '\n';
             return EXIT_FAILURE;
         }
+        std::clog << "laoyao-infer ready: listen=" << args.listen_address << " (port=" << grpc_port << ")";
+        if (monitor_port > 0) std::clog << " monitor_port=" << monitor_port;
+        if (!args.engine.model_path.empty()) {
+            std::clog << " model=" << args.engine.model_path << " dp=" << args.parallel.dp_size
+                      << " tp=" << args.parallel.tp_size << " ep=" << args.parallel.ep_size;
+        }
+        std::clog << std::endl;
 #if defined(__unix__) || defined(__APPLE__)
         signals.start();
 #endif
-        runtime.run();
+        runtime->run();
     } catch (const std::exception& error) {
         std::cerr << "laoyao-infer: " << error.what() << '\n';
         return EXIT_FAILURE;

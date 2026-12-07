@@ -1,5 +1,6 @@
 #include "engine/worker_channel/ipc_worker_channel.h"
 
+#include "config/server_args.h"
 #include "engine/worker_channel/wire_codec.h"
 
 #include <algorithm>
@@ -9,7 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <iomanip>
 #include <poll.h>
+#include <sstream>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -174,6 +177,9 @@ void IpcWorkerChannel::spawn_workers() {
             throw std::runtime_error("failed to fork worker rank " + std::to_string(r));
         }
         if (pid == 0) {
+            sigset_t empty{};
+            sigemptyset(&empty);
+            ::sigprocmask(SIG_SETMASK, &empty, nullptr);
             ::close(fds[0]);
             const std::string rank_s = std::to_string(r);
             const std::string world_s = std::to_string(world_size);
@@ -543,6 +549,51 @@ void IpcWorkerChannel::stop_and_reap_workers() {
 
     close_fd(stop_pipe_[0]);
     close_fd(stop_pipe_[1]);
+}
+
+WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
+    const auto& e = args.engine;
+    if (e.model_path.empty()) throw std::invalid_argument("engine.model_path must not be empty");
+    validate_engine_args(e);
+
+    std::ostringstream util;
+    util << std::fixed << std::setprecision(4) << e.gpu_memory_utilization;
+
+    WorkerLaunchConfig cfg;
+    cfg.topology = ParallelTopology(args.parallel);
+    cfg.command = {
+        e.worker_python,
+        "-m",
+        e.worker_module,
+        "--model-path",
+        e.model_path,
+        "--page-size",
+        std::to_string(e.page_size),
+        "--gpu-memory-utilization",
+        util.str(),
+        "--max-reqs",
+        std::to_string(args.scheduler.max_batch_size),
+    };
+    if (e.max_model_len > 0) {
+        cfg.command.push_back("--max-model-len");
+        cfg.command.push_back(std::to_string(e.max_model_len));
+    }
+    if (e.max_blocks > 0) {
+        cfg.command.push_back("--max-blocks");
+        cfg.command.push_back(std::to_string(e.max_blocks));
+    }
+    if (!e.dtype.empty()) {
+        cfg.command.push_back("--dtype");
+        cfg.command.push_back(e.dtype);
+    }
+    cfg.env = {
+        {"PYTHONDONTWRITEBYTECODE", "1"},
+        {"MASTER_ADDR", e.master_addr},
+        {"MASTER_PORT", std::to_string(e.master_port)},
+    };
+    cfg.handshake_timeout_ms = e.handshake_timeout_ms;
+    cfg.shutdown_timeout_ms = e.shutdown_timeout_ms;
+    return cfg;
 }
 
 }  // namespace laoyao::infer

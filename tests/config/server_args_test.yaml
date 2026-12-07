@@ -16,3 +16,12 @@ parallel:
 monitor:
   monitor_address: '127.0.0.1:9090'
   enable_metrics: false
+engine:
+  model_path: '/models/llama'
+  page_size: 8
+  gpu_memory_utilization: 0.75
+  max_model_len: 4096
+  max_blocks: 128
+  dtype: 'bfloat16'
+  cache_namespace: 'llama-prod'
+  master_port: 29600

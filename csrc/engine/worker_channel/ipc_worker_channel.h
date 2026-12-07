@@ -16,6 +16,8 @@
 
 namespace laoyao::infer {
 
+struct ServerArgs;
+
 // 单机多进程 Worker 启动配置：通过匿名 socketpair 与环境变量传入 rank / fd 信息。
 struct WorkerLaunchConfig {
     ParallelTopology topology{};
@@ -24,6 +26,9 @@ struct WorkerLaunchConfig {
     int handshake_timeout_ms = 30000;
     int shutdown_timeout_ms = 3000;
 };
+
+// 将 ServerArgs（engine + parallel + scheduler）转换为单机多进程 WorkerLaunchConfig。
+[[nodiscard]] WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args);
 
 // 单机跨进程 WorkerChannel：基于 POSIX socketpair(AF_UNIX) + fork/exec + poll 后台监控线程。
 class IpcWorkerChannel final : public WorkerChannel {
