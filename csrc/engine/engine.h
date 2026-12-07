@@ -6,6 +6,7 @@
 #include "engine/topology/parallel_topology.h"
 #include "engine/worker_channel/worker_channel.h"
 #include "kv_manager/kv_layout.h"
+#include "monitor/observer/engine_observer.h"
 #include "scheduler/plan/step_plan.h"
 
 #include <cstddef>
@@ -29,7 +30,7 @@ public:
         std::function<std::vector<std::unique_ptr<StepPlanner>>(const ParallelTopology&, PoolBindingTable)>;
 
     Engine(ParallelTopology topology, std::unique_ptr<WorkerChannel> channel, std::string cache_namespace = "default",
-           PlannerFactory planner_factory = {});
+           PlannerFactory planner_factory = {}, EngineObserver* observer = nullptr);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -56,6 +57,8 @@ public:
     [[nodiscard]] const ParallelTopology& topology() const { return topology_; }
     [[nodiscard]] bool started() const { return started_; }
     [[nodiscard]] bool healthy() const { return !error().has_value(); }
+    // 线程安全查询底层 Worker 通道是否无故障（可供异步唤醒回调安全调用）。
+    [[nodiscard]] bool worker_healthy() const { return !channel_->worker_error().has_value(); }
     [[nodiscard]] std::optional<std::string> error() const;
     [[nodiscard]] std::size_t in_flight_count() const { return results_.in_flight_count(); }
 
@@ -67,6 +70,7 @@ private:
     std::unique_ptr<WorkerChannel> channel_;
     std::string cache_namespace_;
     PlannerFactory planner_factory_;
+    EngineObserver* observer_ = nullptr;
     std::optional<StepPlanPipeline> pipeline_;
     StepResultCollector results_;
     std::optional<std::string> fatal_error_;

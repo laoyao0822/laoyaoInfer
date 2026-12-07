@@ -9,8 +9,11 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, KVManager* kv_manager)
     : args_(std::move(args)),
       io_([this] { wakeup_.notify(); }),
       server_(io_),
+      monitor_(args_.parallel.dp_size, args_.monitor.enable_metrics),
       kv_manager_(kv_manager) {
-    scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_);
+    SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
+    scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs);
+    sync_monitor();
 }
 
 InstanceRuntime::InstanceRuntime(ServerArgs args, std::unique_ptr<WorkerChannel> worker_channel,
@@ -18,29 +21,49 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, std::unique_ptr<WorkerChannel>
     : args_(std::move(args)),
       io_([this] { wakeup_.notify(); }),
       server_(io_),
+      monitor_(args_.parallel.dp_size, args_.monitor.enable_metrics),
       engine_(std::make_unique<Engine>(ParallelTopology(args_.parallel), std::move(worker_channel),
-                                       std::move(cache_namespace), std::move(planner_factory))) {
-    engine_->set_wakeup([this] { wakeup_.notify(); });
+                                       std::move(cache_namespace), std::move(planner_factory), &monitor_)) {
+    engine_->set_wakeup([this] {
+        if (!engine_->worker_healthy()) monitor_.set_healthy(false);
+        wakeup_.notify();
+    });
 }
 
 InstanceRuntime::~InstanceRuntime() {
+    monitor_.set_healthy(false);
+    if (monitor_http_) monitor_http_->stop();
+    server_.stop();
     if (engine_) engine_->shutdown();
 }
 
 void InstanceRuntime::start_engine() {
     if (engine_ && !engine_->started()) {
         auto layout = engine_->start();
-        owned_kv_manager_ = std::make_unique<KVManager>(std::move(layout));
+        KVObserver* kv_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
+        SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
+        owned_kv_manager_ = std::make_unique<KVManager>(std::move(layout), kv_obs);
         kv_manager_ = owned_kv_manager_.get();
-        scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_);
+        scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs);
+        sync_monitor();
     }
 }
 
-bool InstanceRuntime::start(int* bound_port) {
+bool InstanceRuntime::start(int* bound_port, int* monitor_bound_port) {
+    if (monitor_bound_port) *monitor_bound_port = 0;
     start_engine();
     if (!server_.start(args_.listen_address, bound_port)) {
         if (engine_) engine_->shutdown();
         return false;
+    }
+    if (!args_.monitor.monitor_address.empty()) {
+        auto http = std::make_unique<MonitorHttpServer>(monitor_);
+        if (!http->start(args_.monitor.monitor_address, monitor_bound_port)) {
+            server_.stop();
+            if (engine_) engine_->shutdown();
+            return false;
+        }
+        monitor_http_ = std::move(http);
     }
     return true;
 }
@@ -57,6 +80,7 @@ bool InstanceRuntime::drain_engine_results() {
 
 bool InstanceRuntime::stop_if_unhealthy() {
     if (!engine_ || engine_->healthy()) return false;
+    monitor_.set_healthy(false);
     (void)drain_engine_results();
     wakeup_.stop();
     return true;
@@ -66,7 +90,6 @@ bool InstanceRuntime::drive_once() {
     bool progressed = drain_engine_results();
     if (stop_if_unhealthy()) return true;
     if (!scheduler_) return progressed;
-
     if (!engine_) return scheduler_->step().has_value() || progressed;
 
     while (auto plan = scheduler_->step()) {
@@ -82,14 +105,25 @@ bool InstanceRuntime::drive_once() {
     return progressed;
 }
 
+void InstanceRuntime::sync_monitor() {
+    if (scheduler_) monitor_.update_scheduler_load(scheduler_->load());
+    if (kv_manager_) monitor_.update_kv_load(kv_manager_->capacities(), kv_manager_->pool_metas());
+    if (engine_) monitor_.update_engine_load(engine_->healthy(), engine_->in_flight_count());
+    monitor_.publish();
+}
+
 void InstanceRuntime::run() {
     if (engine_ && !engine_->started()) {
         throw std::logic_error("InstanceRuntime::start() must succeed before run()");
     }
     while (!wakeup_.stopped()) {
         wakeup_.clear();
-        if (!drive_once()) wakeup_.wait();
+        const bool progressed = drive_once();
+        sync_monitor();
+        if (!progressed) wakeup_.wait();
     }
+    monitor_.set_healthy(false);
+    sync_monitor();
     server_.stop();
     if (engine_) {
         (void)drain_engine_results();
@@ -97,8 +131,13 @@ void InstanceRuntime::run() {
     } else if (scheduler_) {
         (void)scheduler_->step();
     }
+    sync_monitor();
+    if (monitor_http_) monitor_http_->stop();
 }
 
-void InstanceRuntime::stop() { wakeup_.stop(); }
+void InstanceRuntime::stop() {
+    monitor_.set_healthy(false);
+    wakeup_.stop();
+}
 
 }  // namespace laoyao::infer

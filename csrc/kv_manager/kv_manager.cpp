@@ -8,12 +8,13 @@
 namespace laoyao::infer {
 
 // 空链只计算一次根哈希，每个新请求从同一命名空间和页大小开始。
-KVManager::KVManager(KVLayout layout)
+KVManager::KVManager(KVLayout layout, KVObserver* observer)
     : empty_chain_(layout.page_size, layout.cache_namespace),
       allocator_(layout.pool_sizes, layout.pool_metas),
       prefixes_(layout.page_size, std::move(layout.groups), std::move(layout.policy_factory)),
       pool_map_(detail::KVPoolMap::build(prefixes_.group_count(), layout.pool_sizes.size(),
                                          std::move(layout.group_pools), allocator_.metas())),
+      observer_(observer),
       migration_rollback_(std::make_shared<MigrationLease::RollbackBridge>(MigrationLease::RollbackBridge{
           [this](std::span<const PhysicalPage> pages) {
               if (has_pools()) release_physical_pages(pages);
@@ -215,6 +216,9 @@ KVManager::Grant KVManager::acquire(const Request& request) {
     auto& grant = local.grant;
     if (grant.matched_tokens < local.chain.pages().size() * local.chain.page_size()) {
         if (auto match = prefixes_.match_and_pin(local.chain, grant.matched_tokens); match.matched_tokens > 0) {
+            if (observer_ && match.matched_tokens > grant.matched_tokens) {
+                observer_->on_prefix_hit(match.matched_tokens - grant.matched_tokens);
+            }
             grant.pin = std::make_shared<PrefixPin>(std::move(match.pin));
             grant.matched_tokens = match.matched_tokens;
             if (grant.matched_tokens > local.confirmed_tokens) {
@@ -309,6 +313,7 @@ bool KVManager::settle_migration(const MigrationCompletion& completion) {
     // 目标页引用已正式转交给前缀索引；解除回滚钩子并立即归还旧池索引引用。
     lease->state_ = MigrationLease::State::Committed;
     lease->rollback_.reset();
+    if (observer_ && !lease->dst_pages_.empty()) observer_->on_watermark_demote(lease->dst_pages_.size());
     if (has_pools()) release_physical_pages(*old_pages);
     return true;
 }
@@ -325,6 +330,7 @@ void KVManager::apply_watermark(std::vector<std::shared_ptr<const MigrationLease
 
         for (const auto& drop : decision.drops) {
             if (auto evicted = prefixes_.evict_key({drop.key, g})) {
+                if (observer_ && !evicted->pages.empty()) observer_->on_watermark_drop(evicted->pages.size());
                 release_physical_pages(evicted->pages);
             }
         }

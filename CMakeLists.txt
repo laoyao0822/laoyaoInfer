@@ -41,10 +41,21 @@ endif()
 target_link_libraries(laoyao_engine PUBLIC laoyao_scheduler laoyao_kv_manager Threads::Threads)
 set_target_properties(laoyao_engine PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(laoyao_monitor STATIC
+    csrc/monitor/instance_monitor.cpp
+)
+if(UNIX)
+    target_sources(laoyao_monitor PRIVATE csrc/monitor/monitor_http_server.cpp)
+endif()
+target_compile_features(laoyao_monitor PUBLIC cxx_std_20)
+target_include_directories(laoyao_monitor PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/csrc")
+target_link_libraries(laoyao_monitor PRIVATE Threads::Threads)
+set_target_properties(laoyao_monitor PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(laoyao_runtime STATIC
     csrc/runtime/instance_runtime.cpp
 )
-target_link_libraries(laoyao_runtime PUBLIC laoyao_scheduler laoyao_engine laoyao_request_server Threads::Threads)
+target_link_libraries(laoyao_runtime PUBLIC laoyao_scheduler laoyao_engine laoyao_request_server laoyao_monitor Threads::Threads)
 set_target_properties(laoyao_runtime PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(laoyao-infer csrc/main.cpp)
@@ -91,6 +102,11 @@ if(BUILD_TESTING)
     set_tests_properties(scheduler.request_io PROPERTIES TIMEOUT 30)
 
     if(UNIX)
+        add_executable(monitor_test tests/monitor/monitor_test.cpp)
+        target_link_libraries(monitor_test PRIVATE laoyao_runtime laoyao_request_proto)
+        add_test(NAME monitor.instance COMMAND monitor_test)
+        set_tests_properties(monitor.instance PROPERTIES TIMEOUT 30)
+
         add_executable(ipc_worker_channel_test tests/engine/ipc_worker_channel_test.cpp)
         target_link_libraries(ipc_worker_channel_test PRIVATE laoyao_runtime laoyao_request_proto)
         add_test(NAME engine.ipc_worker COMMAND ipc_worker_channel_test

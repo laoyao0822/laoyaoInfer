@@ -10,11 +10,13 @@
 
 namespace laoyao::infer {
 
-Scheduler::Scheduler(RequestIO& request_io, SchedulerArgs args, InstanceRole role, KVManager* kv_manager)
+Scheduler::Scheduler(RequestIO& request_io, SchedulerArgs args, InstanceRole role, KVManager* kv_manager,
+                     SchedulerObserver* observer)
     : request_io_(request_io),
       args_(args),
       role_(role),
       kv_manager_(kv_manager),
+      observer_(observer),
       policy_(role, args.schedule_policy) {
     validate_scheduler_args(args_);
 }
@@ -43,12 +45,16 @@ void Scheduler::apply_result(StepResult result) {
         auto* request = active_requests_.find(item.request_id);
         if (!request) continue;
         if (item.failed) {
-            if (auto update = request->fail(); update.output) request_io_.enqueue_output(std::move(*update.output));
+            if (auto update = request->fail(); update.output) {
+                if (observer_) observer_->on_request_failed();
+                request_io_.enqueue_output(std::move(*update.output));
+            }
             in_flight_.mark_draining(item.request_id);
             continue;
         }
         auto update = request->confirm_computation(item.confirmed_end, item.output_tokens);
         if (!update.accepted) continue;
+        if (observer_ && !item.output_tokens.empty()) observer_->on_tokens_generated(item.output_tokens.size());
         if (kv_manager_) confirm_kv(*request, item.confirmed_end);
         if (update.output) request_io_.enqueue_output(std::move(*update.output));
         if (request->finish_reason()) in_flight_.mark_draining(item.request_id);
@@ -76,21 +82,37 @@ void Scheduler::retire_and_admit() {
                     request_io_.enqueue_output(std::move(*update.output));
                 }
             }
-            if (request.finish_after_cleanup()) released.push_back(id);
+            if (request.finish_after_cleanup()) {
+                if (observer_) {
+                    if (request.finish_reason() == FinishReason::Cancelled) {
+                        observer_->on_request_cancelled();
+                    } else if (request.finish_reason() != FinishReason::Error) {
+                        observer_->on_request_finished();
+                    }
+                }
+                released.push_back(id);
+            }
             continue;
         }
         if (role_ == InstanceRole::Prefill && request.state() == RequestState::PromptLast) {
             if (in_flight_.has_in_flight(id)) continue;
             request_io_.enqueue_output(RequestOutput{id, {}, std::nullopt, true});
-            if (request.finish_after_handoff()) released.push_back(id);
+            if (request.finish_after_handoff()) {
+                if (observer_) observer_->on_request_finished();
+                released.push_back(id);
+            }
             continue;
         }
         if (request.state() == RequestState::Waiting) {
             if (request.input().max_new_tokens == 0) {
+                if (observer_) observer_->on_request_admitted(request.input().prompt_token_ids.size());
                 if (auto update = request.admit(0); update.output) {
                     request_io_.enqueue_output(std::move(*update.output));
                 }
-                if (request.finish_after_cleanup()) released.push_back(id);
+                if (request.finish_after_cleanup()) {
+                    if (observer_) observer_->on_request_finished();
+                    released.push_back(id);
+                }
             } else if (kv_manager_) {
                 kv_requests.push_back({id, request.input().prompt_token_ids});
             }
@@ -111,10 +133,12 @@ void Scheduler::retire_and_admit() {
             if (role_ == InstanceRole::Prefill) {
                 // 全量命中时保留最后 1 个 token，确保 Prefill 末块能采样出首 token。
                 const auto ready = prompt_size == 0 ? 0 : std::min(matched, prompt_size - 1);
+                if (observer_) observer_->on_request_admitted(prompt_size);
                 if (auto update = request->admit(ready); update.output) {
                     request_io_.enqueue_output(std::move(*update.output));
                 }
             } else if (matched == prompt_size) {
+                if (observer_) observer_->on_request_admitted(prompt_size);
                 if (auto update = request->admit(prompt_size); update.output) {
                     request_io_.enqueue_output(std::move(*update.output));
                 }
@@ -189,6 +213,23 @@ void Scheduler::confirm_kv(const ActiveRequest& request, std::size_t confirmed_e
     const auto extra = std::min(confirmed_end - prompt.size(), generated.size());
     inputs.insert(inputs.end(), generated.begin(), generated.begin() + static_cast<std::ptrdiff_t>(extra));
     kv_manager_->confirm(request.input().request_id, inputs);
+}
+
+SchedulerLoad Scheduler::load() const {
+    SchedulerLoad out;
+    std::size_t running_reqs = 0;
+    std::size_t running_tokens = 0;
+    for (const auto& [_, req] : active_requests_) {
+        if (req.state() == RequestState::Waiting) {
+            ++out.waiting_requests;
+        } else {
+            ++running_reqs;
+            running_tokens += req.input().prompt_token_ids.size() + req.generated_tokens().size();
+        }
+    }
+    out.active_requests = active_requests_.size();
+    out.domain_activity.push_back({running_reqs, running_tokens});
+    return out;
 }
 
 }  // namespace laoyao::infer

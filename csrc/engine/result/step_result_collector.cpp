@@ -6,10 +6,12 @@
 
 namespace laoyao::infer {
 
-StepResultCollector::StepResultCollector(ParallelTopology topology) : topology_(topology) {}
+StepResultCollector::StepResultCollector(ParallelTopology topology, EngineObserver* observer)
+    : topology_(topology), observer_(observer) {}
 
 void StepResultCollector::track_step(const StepPlan& plan, std::span<const ExecutionPlan> dispatched_plans) {
     PendingStep pending{.step_id = plan.step_id};
+    if (observer_) pending.submitted_at = std::chrono::steady_clock::now();
     pending.items.reserve(plan.items.size());
     for (const auto& item : plan.items) {
         const auto primary_dp = item.compute_domains.empty() ? std::size_t{0} : item.compute_domains.front();
@@ -99,6 +101,7 @@ StepResult StepResultCollector::assemble(const PendingStep& step,
     }
 
     result.items.reserve(step.items.size());
+    std::size_t mtp_accepted = 0;
     for (const auto& expected : step.items) {
         const auto rank_it = by_rank_id.find(expected.primary_output_rank);
         if (rank_it == by_rank_id.end()) {
@@ -117,12 +120,25 @@ StepResult StepResultCollector::assemble(const PendingStep& step,
             result.items.push_back(ItemResult{expected.request_id, 0, {}, /*failed=*/true});
             continue;
         }
+        if (!failed && item.output_tokens.size() > 1) {
+            mtp_accepted += (item.output_tokens.size() - 1);
+        }
         result.items.push_back(ItemResult{
             .request_id = expected.request_id,
             .confirmed_end = failed ? 0 : item.confirmed_end,
             .output_tokens = failed ? std::vector<TokenId>{} : std::move(item.output_tokens),
             .failed = failed,
         });
+    }
+
+    if (observer_) {
+        const auto elapsed = std::chrono::steady_clock::now() - step.submitted_at;
+        const auto latency_us = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
+        std::vector<std::size_t> dp_domains;
+        dp_domains.reserve(step.expected_output_ranks.size());
+        for (const auto rank : step.expected_output_ranks) dp_domains.push_back(topology_.coord_of(rank).dp_rank);
+        observer_->on_step_completed(dp_domains, latency_us, mtp_accepted);
     }
     return result;
 }

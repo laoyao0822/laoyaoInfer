@@ -12,3 +12,6 @@ parallel:
   cp_size: 1
   dp_size: 2
   ep_size: 8
+monitor:
+  monitor_address: '127.0.0.1:9090'
+  enable_metrics: false

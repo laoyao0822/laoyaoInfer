@@ -33,6 +33,7 @@ ServerArgs ServerArgs::parse(int argc, const char* const argv[]) {
     options.add_arg("role", args.role);
     register_scheduler_args(options, args.scheduler);
     register_parallel_args(options, args.parallel);
+    register_monitor_args(options, args.monitor);
     options.parse(argc, argv);
     if (args.listen_address.empty()) {
         throw std::invalid_argument("listen must not be empty");

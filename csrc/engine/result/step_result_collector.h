@@ -2,9 +2,11 @@
 
 #include "engine/plan/execution_plan.h"
 #include "engine/topology/parallel_topology.h"
+#include "monitor/observer/engine_observer.h"
 #include "scheduler/plan/step_plan.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -21,7 +23,7 @@ namespace laoyao::infer {
 // 在队首步全部参与域回包齐备后按 StepPlan 顺序规整为逻辑 StepResult（含协议校验与故障排空）。
 class StepResultCollector {
 public:
-    explicit StepResultCollector(ParallelTopology topology);
+    explicit StepResultCollector(ParallelTopology topology, EngineObserver* observer = nullptr);
     StepResultCollector(const StepResultCollector&) = delete;
     StepResultCollector& operator=(const StepResultCollector&) = delete;
 
@@ -49,6 +51,7 @@ private:
 
     struct PendingStep {
         std::uint64_t step_id = 0;
+        std::chrono::steady_clock::time_point submitted_at{};
         std::vector<ExpectedItem> items;
         std::vector<std::size_t> expected_output_ranks;
     };
@@ -58,6 +61,7 @@ private:
     void record_protocol_error(std::string message);
 
     ParallelTopology topology_;
+    EngineObserver* observer_ = nullptr;
     std::deque<PendingStep> pending_steps_;
     std::atomic<std::size_t> in_flight_count_{0};
     std::unordered_map<std::uint64_t, std::unordered_map<std::size_t, WorkerOutput>> ready_outputs_;

@@ -6,6 +6,7 @@
 #include "kv_manager/prefix_manager/prefix_manager.h"
 #include "kv_manager/request_kv.h"
 #include "kv_manager/types/kv_exchange.h"
+#include "monitor/observer/kv_observer.h"
 
 #include <cstdint>
 #include <memory>
@@ -26,8 +27,8 @@ public:
     using MigrationCompletion = kv::MigrationCompletion;
     using BatchResult = kv::BatchResult;
 
-    // 按实例 KV 布局初始化前缀索引、多级物理池及组-池映射。
-    explicit KVManager(KVLayout layout);
+    // 按实例 KV 布局初始化前缀索引、多级物理池及组-池映射；observer 留空时零监控开销。
+    explicit KVManager(KVLayout layout, KVObserver* observer = nullptr);
     // 控制线程读取容量快照，数组下标即 PoolId。
     [[nodiscard]] std::vector<PoolCapacity> capacities() const { return allocator_.capacities(); }
     // 读取各物理池静态元信息（PoolTier、所属域、配对降级池与 TP 共享标记）。
@@ -86,6 +87,7 @@ private:
     std::shared_ptr<PendingKV::Producers> producers_ = std::make_shared<PendingKV::Producers>();
     std::uint64_t next_production_id_ = 1;
     std::uint64_t next_migration_id_ = 1;
+    KVObserver* observer_ = nullptr;
     // 置于最后声明以便 ~KVManager() 优先失效弱引用，保证外层 MigrationLease 晚于实例销毁时绝不悬空。
     std::shared_ptr<MigrationLease::RollbackBridge> migration_rollback_;
 };

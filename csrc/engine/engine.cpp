@@ -8,12 +8,13 @@
 namespace laoyao::infer {
 
 Engine::Engine(ParallelTopology topology, std::unique_ptr<WorkerChannel> channel, std::string cache_namespace,
-               PlannerFactory planner_factory)
+               PlannerFactory planner_factory, EngineObserver* observer)
     : topology_(topology),
       channel_(std::move(channel)),
       cache_namespace_(std::move(cache_namespace)),
       planner_factory_(std::move(planner_factory)),
-      results_(topology) {
+      observer_(observer),
+      results_(topology, observer) {
     if (!channel_) throw std::invalid_argument("Engine requires non-null WorkerChannel");
 }
 
@@ -51,6 +52,13 @@ void Engine::submit(const StepPlan& plan, const KVManager& kv_manager) {
     std::vector<ExecutionPlan> exec_plans;
     if (!fatal_error_) {
         exec_plans = pipeline_->plan_step(plan, kv_manager);
+        if (observer_) {
+            std::size_t dummy_count = 0;
+            for (const auto& exec : exec_plans) {
+                if (topology_.is_output_rank(exec.rank) && exec.kind == ExecutionKind::Dummy) ++dummy_count;
+            }
+            if (dummy_count > 0) observer_->on_dummy_steps(dummy_count);
+        }
         dispatch_safe(exec_plans);
     }
     results_.track_step(plan, exec_plans);
@@ -69,7 +77,10 @@ void Engine::submit_dummy(std::uint64_t step_id, std::span<const std::string> fi
     if (shutdown_) return;
 
     record_channel_error();
-    if (!fatal_error_) dispatch_safe(pipeline_->plan_dummy(step_id, finished_ids));
+    if (!fatal_error_) {
+        if (observer_) observer_->on_dummy_steps(topology_.dp_size());
+        dispatch_safe(pipeline_->plan_dummy(step_id, finished_ids));
+    }
 }
 
 std::optional<StepResult> Engine::poll_result() {

@@ -35,6 +35,7 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(defaults.scheduler.chunked_prefill_size == 16384);
     CHECK(defaults.scheduler.max_in_flight_steps == 2);
     CHECK(defaults.parallel == (ParallelArgs{1, 1, 1, 1, 1}));
+    CHECK(defaults.monitor == (MonitorArgs{"", true}));
     const auto configured = parse({"infer", "--config", config_path});
     CHECK(configured.listen_address == "127.0.0.1:0");
     CHECK(configured.role == InstanceRole::Decode);
@@ -44,16 +45,19 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(configured.scheduler.chunked_prefill_size == 2048);
     CHECK(configured.scheduler.max_in_flight_steps == 1);
     CHECK(configured.parallel == (ParallelArgs{4, 2, 1, 2, 8}));
+    CHECK(configured.monitor == (MonitorArgs{"127.0.0.1:9090", false}));
     CHECK(parse({"infer", "--config", grouped_path}).listen_address == "127.0.0.1:7001");
     const auto overridden = parse({"infer", "--listen", "[::1]:9001", "--role", "prefill",
                                    "--schedule_policy=fcfs", "--max_batch_size=32", "--max_in_flight_steps=3",
-                                   "--tp_size=8", "--pp_size=1", "--config", config_path});
+                                   "--tp_size=8", "--pp_size=1", "--monitor_address=0.0.0.0:9191",
+                                   "--enable_metrics=true", "--config", config_path});
     CHECK(overridden.listen_address == "[::1]:9001");
     CHECK(overridden.role == InstanceRole::Prefill);
     CHECK(overridden.scheduler.schedule_policy == SchedulePolicyKind::Fcfs);
     CHECK(overridden.scheduler.max_batch_size == 32);
     CHECK(overridden.scheduler.max_in_flight_steps == 3);
     CHECK(overridden.parallel == (ParallelArgs{8, 1, 1, 2, 8}));
+    CHECK(overridden.monitor == (MonitorArgs{"0.0.0.0:9191", true}));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "other"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "fcfs-maxbatch"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--max_batch_size", "0"}); }));

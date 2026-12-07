@@ -5,7 +5,7 @@
 
 ## 模块装配
 
-`InstanceRuntime` 按无环依赖顺序持有实例组件：`WakeupSignal` → `RequestIO` → `RequestServer` → `Engine` → `KVManager` → `Scheduler` → `InstanceMonitor`（同时保留无 `Engine` 轻量构造兼容纯调度测试，后续 `TransferManager` 亦直接在此装配）。
+`InstanceRuntime` 按无环依赖与安全析构顺序持有实例组件：`WakeupSignal` → `RequestIO` → `RequestServer` → `InstanceMonitor` → `MonitorHttpServer` → `Engine` → `KVManager` → `Scheduler`（确保业务模块先销毁、`InstanceMonitor` 后销毁，观察者指针不悬空；同时保留无 `Engine` 轻量构造兼容纯调度测试，后续 `TransferManager` 亦直接在此装配）。
 
 ```mermaid
 flowchart LR
@@ -30,6 +30,6 @@ flowchart LR
 
 ## 启停与优雅收尾
 
-1. **启动**：`start()` 先执行 `Engine::start()` 握手建池并反建 `KVManager`、`Scheduler` 与 `InstanceMonitor`，再启动 `RequestServer`（gRPC 数据面），若配置了 `monitor.listen` 则同步拉起旁路 `MonitorHttpServer` 线程（`/health`、`/load`、`/metrics`）；`run()` 在主控线程进入事件循环。
+1. **启动**：`start()` 先执行 `Engine::start()` 握手建池并反建 `KVManager`、`Scheduler` 与 `InstanceMonitor`，再启动 `RequestServer`（gRPC 数据面），若配置了 `monitor.monitor_address` 则同步拉起旁路 `MonitorHttpServer` 线程（`/health`、`/load`、`/metrics`）；`run()` 在主控线程进入事件循环。
 2. **停机**：信号线程通过 POSIX `sigwait` 捕获 `SIGINT`/`SIGTERM` 后只调用 `stop()` 唤醒控制循环；运行中检测到 Worker 崩溃时立即置 `InstanceMonitor::set_healthy(false)`、排空在途失败结果并触发停机。
 3. **收尾**：控制循环退出后，主控线程先将 `InstanceMonitor::set_healthy(false)`（通知 `/health` 返回 `503` 摘流），再依次调用 `RequestServer::stop()`（结束在途 RPC 并补发断线取消）、排空已有结果并执行 `Engine::shutdown()`，最后停止旁路 `MonitorHttpServer` 并干净退出进程。[唤醒信号](../../../csrc/runtime/wakeup_signal.h) · [运行时接口](../../../csrc/runtime/instance_runtime.h) · [运行态观测](../monitor/instance-monitor.md) · [Engine 总览](../engine/engine.md) · [单步调度](../scheduler/scheduler-step.md) · [请求收发](../scheduler/request/request-io.md)

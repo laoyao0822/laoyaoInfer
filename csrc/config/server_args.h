@@ -1,5 +1,6 @@
 #pragma once
 
+#include "config/groups/monitor_args.h"
 #include "config/groups/parallel_args.h"
 #include "config/groups/scheduler_args.h"
 #include "config/instance_role.h"
@@ -13,6 +14,7 @@ struct ServerArgs {
     InstanceRole role = InstanceRole::Prefill;
     SchedulerArgs scheduler;
     ParallelArgs parallel;
+    MonitorArgs monitor;
 
     [[nodiscard]] static ServerArgs parse(int argc, const char* const argv[]);
 };
