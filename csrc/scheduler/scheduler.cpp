@@ -1,24 +1,29 @@
 #include "scheduler/scheduler.h"
 
+#include "kv_manager/kv_lease/migration_lease.h"
 #include "kv_manager/kv_manager.h"
 #include "scheduler/request/request_io/request_io.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
 namespace laoyao::infer {
 
 Scheduler::Scheduler(RequestIO& request_io, SchedulerArgs args, InstanceRole role, KVManager* kv_manager,
-                     SchedulerObserver* observer, std::size_t dp_size)
+                     SchedulerObserver* observer, std::size_t dp_size, bool enable_watermark)
     : request_io_(request_io),
       args_(args),
       role_(role),
       kv_manager_(kv_manager),
       observer_(observer),
       policy_(role, args.schedule_policy),
-      router_(role, args.dp_balance_policy, dp_size, kv_manager ? kv_manager->pool_metas() : std::span<const PoolMeta>{}) {
+      router_(role, args.dp_balance_policy, dp_size,
+              kv_manager ? kv_manager->pool_metas() : std::span<const PoolMeta>{}),
+      enable_watermark_(enable_watermark) {
     validate_scheduler_args(args_);
 }
 
@@ -36,13 +41,18 @@ std::optional<StepPlan> Scheduler::step(std::span<const DomainLoad> domain_loads
     router_.validate_loads(domain_loads);
     const auto step_id = next_step_id_++;
     take_inbound(step_id);
-    retire_and_admit(domain_loads);
-    if (!kv_manager_ || in_flight_.step_count() >= args_.max_in_flight_steps) return std::nullopt;
-    return build_step_plan(step_id);
+    const bool can_dispatch = kv_manager_ && in_flight_.step_count() < args_.max_in_flight_steps;
+    auto migrations = retire_and_admit(domain_loads, can_dispatch);
+    if (!can_dispatch) return std::nullopt;
+    return build_step_plan(step_id, std::move(migrations));
 }
 
 void Scheduler::apply_result(StepResult result) {
-    const auto accepted = in_flight_.complete(std::move(result));
+    std::vector<std::shared_ptr<const MigrationLease>> leases;
+    const auto accepted = in_flight_.complete(std::move(result), &leases);
+    if (!leases.empty() || !accepted.completed_transfers.empty()) {
+        settle_migrations(std::move(leases), accepted.completed_transfers);
+    }
     for (const auto& item : accepted.items) {
         auto* request = active_requests_.find(item.request_id);
         if (!request) continue;
@@ -73,7 +83,29 @@ void Scheduler::take_inbound(std::uint64_t step_id) {
     }
 }
 
-void Scheduler::retire_and_admit(std::span<const DomainLoad> domain_loads) {
+void Scheduler::settle_migrations(std::vector<std::shared_ptr<const MigrationLease>> leases,
+                                  std::span<const TransferResult> results) {
+    std::unordered_map<std::uint64_t, bool> by_id;
+    by_id.reserve(results.size());
+    for (const auto& done : results) {
+        if (!by_id.emplace(done.transfer_id, done.success).second) {
+            throw std::logic_error("duplicate transfer_id in StepResult");
+        }
+    }
+    std::vector<KVManager::MigrationCompletion> completions;
+    completions.reserve(leases.size());
+    for (auto& lease : leases) {
+        const auto it = by_id.find(lease->migration_id());
+        if (it == by_id.end()) throw std::logic_error("missing transfer_id in StepResult");
+        completions.push_back({std::move(lease), it->second});
+        by_id.erase(it);
+    }
+    if (!by_id.empty()) throw std::logic_error("unknown transfer_id in StepResult");
+    if (!completions.empty()) (void)kv_manager_->exchange({}, {}, {}, completions);
+}
+
+std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(std::span<const DomainLoad> domain_loads,
+                                                                               bool allow_watermark) {
     std::vector<std::string> released;
     std::vector<const ActiveRequest*> waiting_kv;
     for (auto& [id, request] : active_requests_) {
@@ -130,8 +162,11 @@ void Scheduler::retire_and_admit(std::span<const DomainLoad> domain_loads) {
                            ? router_.route_waiting(std::move(waiting_kv), domain_loads, *kv_manager_)
                            : std::vector<KVManager::Request>{};
 
-    if (kv_manager_ && (!kv_requests.empty() || !released.empty())) {
-        const auto batch = kv_manager_->exchange(kv_requests, {}, released);
+    const bool plan_watermark =
+        enable_watermark_ && allow_watermark && in_flight_.in_flight_migration_count() == 0;
+
+    if (kv_manager_ && (!kv_requests.empty() || !released.empty() || plan_watermark)) {
+        auto batch = kv_manager_->exchange(kv_requests, {}, released, {}, plan_watermark);
         for (const auto& id : released) (void)active_requests_.erase_finished(id);
         for (std::size_t i = 0; i < kv_requests.size(); ++i) {
             auto* request = active_requests_.find(kv_requests[i].request_id);
@@ -153,12 +188,14 @@ void Scheduler::retire_and_admit(std::span<const DomainLoad> domain_loads) {
                 (void)request->confirm_prefix(matched);
             }
         }
-        return;
+        return std::move(batch.migrations);
     }
     for (const auto& id : released) (void)active_requests_.erase_finished(id);
+    return {};
 }
 
-std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id) {
+std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id,
+                                                   std::vector<std::shared_ptr<const MigrationLease>> migrations) {
     const auto dp_size = router_.dp_size();
     std::vector<std::vector<Candidate>> candidates_by_domain(dp_size);
     const auto chunk_limit = std::min(args_.chunked_prefill_size, args_.max_batch_tokens);
@@ -181,7 +218,7 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id) {
             any_candidate = true;
         }
     }
-    if (!any_candidate) return std::nullopt;
+    if (!any_candidate && migrations.empty()) return std::nullopt;
 
     StepPlan plan{step_id, role_ == InstanceRole::Prefill ? StepKind::Prefill : StepKind::Decode, {}};
     for (std::size_t dp = 0; dp < dp_size; ++dp) {
@@ -196,7 +233,8 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id) {
             plan.items.push_back({id, item.begin, item.end, sample, {dp}});
         }
     }
-    if (plan.items.empty()) return std::nullopt;
+    plan.migrations = std::move(migrations);
+    if (plan.items.empty() && plan.migrations.empty()) return std::nullopt;
 
     for (const auto& item : plan.items) {
         auto* request = active_requests_.find(item.request_id);

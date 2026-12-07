@@ -4,12 +4,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace laoyao::infer {
 
 class KVManager;
+class MigrationLease;
 class ParallelTopology;
 struct NewRequestMeta;
 
@@ -40,6 +43,7 @@ struct StepPlanDraft {
     std::uint64_t step_id = 0;
     const ParallelTopology* topology = nullptr;
     const KVManager* kv_manager = nullptr;
+    std::span<const std::shared_ptr<const MigrationLease>> migrations = {};
     std::vector<RankPlanDraft> ranks = {};
 };
 

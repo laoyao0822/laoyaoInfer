@@ -53,6 +53,7 @@ private:
         std::uint64_t step_id = 0;
         std::chrono::steady_clock::time_point submitted_at{};
         std::vector<ExpectedItem> items;
+        std::vector<std::uint64_t> expected_transfer_ids;
         std::vector<std::size_t> expected_output_ranks;
     };
 

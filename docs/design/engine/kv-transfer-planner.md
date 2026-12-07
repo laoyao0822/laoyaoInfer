@@ -33,7 +33,7 @@ flowchart LR
 ## 与 `StepResultCollector` 的回执协同
 
 - `StepResultCollector::track_step()` 除 `Prefill` / `Decode` 外，也将携带 `!exec.transfers.empty()` 的 `output_rank` 纳入 `expected_output_ranks`。
-- 即使某 DP 域本步处于 `Dummy`（无计算请求但捎带了冷页降级搬运），其 `output_rank` 回报的 `completed_transfers` 仍会按步收齐并透传至 `StepResult::completed_transfers`，由 `Scheduler` 的 `MigrationTracker` 在下一轮 `KVManager::exchange()` 统一结算。
+- 即使某 DP 域本步处于 `Dummy`（无计算请求但捎带了冷页降级搬运），其 `output_rank` 回报的 `completed_transfers` 仍会按步收齐并透传至 `StepResult::completed_transfers`，在 `Scheduler::apply_result()` 中与 `InFlightSteps` 弹出的本步 `MigrationLease` 列表配对并立即经 `KVManager::exchange()` 结算。
 - 未来接入 L2 DRAM → L1 HBM 升迁复用（Ascend）时，反向搬运翻译直接扩展在此 Planner 内（Worker 按「H2D → Forward → D2H」顺序执行），`Scheduler` 与 `StepPlanPipeline` 无需改架构。
 
-[StepPlanPipeline](step-plan-pipeline.md) · [KvDeltaPlanner](kv-delta-planner.md) · [执行计划协议](execution-plan.md) · [迁址租约](../kv_manager/migration-lease.md) · [StepPlan](../scheduler/step-plan.md)
+[KvTransferPlanner](../../../csrc/engine/planner/kv_transfer_planner.h) · [StepPlanPipeline](step-plan-pipeline.md) · [KvDeltaPlanner](kv-delta-planner.md) · [执行计划协议](execution-plan.md) · [迁址租约](../kv_manager/migration-lease.md) · [StepPlan](../scheduler/step-plan.md)

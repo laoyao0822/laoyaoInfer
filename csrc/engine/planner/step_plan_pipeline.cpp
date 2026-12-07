@@ -13,6 +13,9 @@ StepPlanPipeline::StepPlanPipeline(ParallelTopology topology, std::vector<std::u
     for (const auto& planner : planners_) {
         if (!planner) throw std::invalid_argument("StepPlanner in StepPlanPipeline must not be null");
     }
+    std::ranges::stable_sort(planners_, [](const auto& a, const auto& b) {
+        return static_cast<std::uint8_t>(a->phase()) < static_cast<std::uint8_t>(b->phase());
+    });
 }
 
 std::vector<std::string> StepPlanPipeline::retire_finished(std::span<const std::string> primary,
@@ -33,7 +36,7 @@ StepPlanDraft StepPlanPipeline::make_draft(std::uint64_t step_id, ExecutionKind 
                                            const std::vector<std::string>& finished,
                                            const KVManager* kv_manager) const {
     const auto world_size = topology_.world_size();
-    StepPlanDraft draft{step_id, &topology_, kv_manager, std::vector<RankPlanDraft>(world_size)};
+    StepPlanDraft draft{step_id, &topology_, kv_manager, {}, std::vector<RankPlanDraft>(world_size)};
     for (std::size_t r = 0; r < world_size; ++r) {
         draft.ranks[r].rank = r;
         draft.ranks[r].kind = kind;
@@ -107,8 +110,12 @@ std::vector<ExecutionPlan> StepPlanPipeline::plan_step(const StepPlan& step_plan
     }
 
     const auto finished = retire_finished(step_plan.finished_request_ids, extra_finished);
-    const auto kind = step_plan.kind == StepKind::Prefill ? ExecutionKind::Prefill : ExecutionKind::Decode;
+    const bool has_compute = !step_plan.items.empty();
+    const auto kind = !has_compute                          ? ExecutionKind::Cleanup
+                      : step_plan.kind == StepKind::Prefill ? ExecutionKind::Prefill
+                                                            : ExecutionKind::Decode;
     auto draft = make_draft(step_plan.step_id, kind, finished, &kv_manager);
+    draft.migrations = step_plan.migrations;
 
     std::unordered_map<std::string, const NewRequestMeta*> new_meta;
     new_meta.reserve(step_plan.new_requests.size());
@@ -130,8 +137,8 @@ std::vector<ExecutionPlan> StepPlanPipeline::plan_step(const StepPlan& step_plan
             });
         }
         if (rank_draft.requests.empty()) {
-            if (ep_lockstep) {
-                // MoE EP 锁步：空闲 DP 域自动切为 Dummy 参与集合通信。
+            if (has_compute && ep_lockstep) {
+                // MoE EP 锁步：仅在全实例存在计算任务时，空闲 DP 域自动切为 Dummy 参与集合通信。
                 rank_draft.kind = ExecutionKind::Dummy;
                 rank_draft.emit = true;
             } else if (!rank_draft.finished_request_ids.empty()) {

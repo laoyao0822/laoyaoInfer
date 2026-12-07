@@ -40,6 +40,10 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(defaults.engine.model_path.empty() && defaults.engine.page_size == 16 &&
           defaults.engine.gpu_memory_utilization == 0.85 && defaults.engine.cache_namespace == "default" &&
           defaults.engine.handshake_timeout_ms == 600000 && defaults.engine.shutdown_timeout_ms == 20000);
+    CHECK(defaults.kv_manager == KVManagerArgs{});
+    CHECK(!defaults.kv_manager.enable_watermark && defaults.kv_manager.hbm_high_watermark == 0.85 &&
+          defaults.kv_manager.hbm_low_watermark == 0.75 && defaults.kv_manager.max_demote_per_step == 32 &&
+          defaults.kv_manager.max_drop_per_step == 64);
     const auto configured = parse({"infer", "--config", config_path});
     CHECK(configured.listen_address == "127.0.0.1:0");
     CHECK(configured.role == InstanceRole::Decode);
@@ -55,12 +59,14 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
           configured.engine.gpu_memory_utilization == 0.75 && configured.engine.max_model_len == 4096 &&
           configured.engine.max_blocks == 128 && configured.engine.dtype == "bfloat16" &&
           configured.engine.cache_namespace == "llama-prod" && configured.engine.master_port == 29600);
+    CHECK(configured.kv_manager == (KVManagerArgs{true, 0.80, 0.60, 0.88, 0.70, 16, 32}));
     CHECK(parse({"infer", "--config", grouped_path}).listen_address == "127.0.0.1:7001");
     const auto overridden = parse({"infer", "--listen", "[::1]:9001", "--role", "prefill",
                                    "--schedule_policy=fcfs", "--dp_balance_policy=round_robin",
                                    "--max_batch_size=32", "--max_in_flight_steps=3",
                                    "--tp_size=8", "--pp_size=1", "--monitor_address=0.0.0.0:9191",
                                    "--enable_metrics=true", "--model_path=/tmp/override", "--page_size=32",
+                                   "--enable_watermark=false", "--hbm_high_watermark=0.90", "--max_demote_per_step=8",
                                    "--config", config_path});
     CHECK(overridden.listen_address == "[::1]:9001");
     CHECK(overridden.role == InstanceRole::Prefill);
@@ -71,6 +77,8 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(overridden.parallel == (ParallelArgs{8, 1, 1, 2, 8}));
     CHECK(overridden.monitor == (MonitorArgs{"0.0.0.0:9191", true}));
     CHECK(overridden.engine.model_path == "/tmp/override" && overridden.engine.page_size == 32);
+    CHECK(!overridden.kv_manager.enable_watermark && overridden.kv_manager.hbm_high_watermark == 0.90 &&
+          overridden.kv_manager.hbm_low_watermark == 0.60 && overridden.kv_manager.max_demote_per_step == 8);
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "other"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dp_balance_policy", "invalid"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "fcfs-maxbatch"}); }));
@@ -87,6 +95,10 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--gpu_memory_utilization=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--master_port=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--handshake_timeout_ms=0"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--hbm_low_watermark=0.9", "--hbm_high_watermark=0.8"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dram_high_watermark=1.2"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--max_demote_per_step=0"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--max_drop_per_step=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role", "other"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--listen="}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--unknown", "value"}); }));

@@ -7,7 +7,7 @@
 namespace laoyao::infer {
 
 void InFlightSteps::submit(StepPlan plan) {
-    if (plan.items.empty()) throw std::invalid_argument("StepPlan must not be empty");
+    if (plan.items.empty() && plan.migrations.empty()) throw std::invalid_argument("StepPlan must not be empty");
     if (last_submitted_step_ && plan.step_id <= *last_submitted_step_) {
         throw std::invalid_argument("StepPlan step_id must be strictly increasing");
     }
@@ -28,10 +28,12 @@ void InFlightSteps::submit(StepPlan plan) {
         ++tracking.count;
         tracking.submitted_end = item.end;
     }
+    in_flight_migrations_ += plan.migrations.size();
     pending_.push_back(std::move(plan));
 }
 
-StepResult InFlightSteps::complete(StepResult result) {
+StepResult InFlightSteps::complete(StepResult result,
+                                   std::vector<std::shared_ptr<const MigrationLease>>* completed_migrations) {
     if (pending_.empty() || result.step_id != pending_.front().step_id ||
         result.items.size() != pending_.front().items.size()) {
         throw std::invalid_argument("StepResult does not match earliest in-flight StepPlan");
@@ -46,7 +48,9 @@ StepResult InFlightSteps::complete(StepResult result) {
 
     auto plan = std::move(pending_.front());
     pending_.pop_front();
-    StepResult accepted{.step_id = plan.step_id};
+    in_flight_migrations_ -= plan.migrations.size();
+    if (completed_migrations) *completed_migrations = std::move(plan.migrations);
+    StepResult accepted{.step_id = plan.step_id, .completed_transfers = std::move(result.completed_transfers)};
     accepted.items.reserve(plan.items.size());
 
     for (std::size_t i = 0; i < plan.items.size(); ++i) {

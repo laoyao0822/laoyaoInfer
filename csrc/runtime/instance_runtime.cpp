@@ -22,8 +22,10 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, KVManager* kv_manager)
       monitor_(args_.parallel.dp_size, args_.monitor.enable_metrics),
       kv_manager_(kv_manager) {
     validate_runtime_parallel(args_.parallel);
+    validate_kv_manager_args(args_.kv_manager);
     SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
-    scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size);
+    scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size,
+                       args_.kv_manager.enable_watermark);
     sync_monitor();
 }
 
@@ -36,6 +38,7 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, std::unique_ptr<WorkerChannel>
       engine_(std::make_unique<Engine>(ParallelTopology(args_.parallel), std::move(worker_channel),
                                        std::move(cache_namespace), std::move(planner_factory), &monitor_)) {
     validate_runtime_parallel(args_.parallel);
+    validate_kv_manager_args(args_.kv_manager);
     engine_->set_wakeup([this] {
         if (!engine_->worker_healthy()) monitor_.set_healthy(false);
         wakeup_.notify();
@@ -52,11 +55,23 @@ InstanceRuntime::~InstanceRuntime() {
 void InstanceRuntime::start_engine() {
     if (engine_ && !engine_->started()) {
         auto layout = engine_->start();
+        if (args_.kv_manager.enable_watermark) {
+            const WatermarkConfig wm{
+                .hbm_high_watermark = args_.kv_manager.hbm_high_watermark,
+                .hbm_low_watermark = args_.kv_manager.hbm_low_watermark,
+                .dram_high_watermark = args_.kv_manager.dram_high_watermark,
+                .dram_low_watermark = args_.kv_manager.dram_low_watermark,
+                .max_demote_per_step = args_.kv_manager.max_demote_per_step,
+                .max_drop_per_step = args_.kv_manager.max_drop_per_step,
+            };
+            layout.policy_factory = [wm] { return make_watermark_lru_policy(wm); };
+        }
         KVObserver* kv_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
         SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
         owned_kv_manager_ = std::make_unique<KVManager>(std::move(layout), kv_obs);
         kv_manager_ = owned_kv_manager_.get();
-        scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size);
+        scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size,
+                           args_.kv_manager.enable_watermark);
         sync_monitor();
     }
 }

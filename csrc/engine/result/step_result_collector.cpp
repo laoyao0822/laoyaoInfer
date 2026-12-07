@@ -1,5 +1,7 @@
 #include "engine/result/step_result_collector.h"
 
+#include "kv_manager/kv_lease/migration_lease.h"
+
 #include <algorithm>
 #include <unordered_set>
 #include <utility>
@@ -19,10 +21,14 @@ void StepResultCollector::track_step(const StepPlan& plan, std::span<const Execu
             primary_dp < topology_.dp_size() ? topology_.output_rank(primary_dp) : topology_.output_rank(0);
         pending.items.push_back({item.request_id, item.end, primary_rank});
     }
+    pending.expected_transfer_ids.reserve(plan.migrations.size());
+    for (const auto& lease : plan.migrations) {
+        if (lease) pending.expected_transfer_ids.push_back(lease->migration_id());
+    }
 
     for (const auto& exec : dispatched_plans) {
         if (exec.rank < topology_.world_size() && topology_.is_output_rank(exec.rank) &&
-            (exec.kind == ExecutionKind::Prefill || exec.kind == ExecutionKind::Decode)) {
+            (exec.kind == ExecutionKind::Prefill || exec.kind == ExecutionKind::Decode || !exec.transfers.empty())) {
             pending.expected_output_ranks.push_back(exec.rank);
         }
     }
@@ -84,6 +90,8 @@ StepResult StepResultCollector::assemble(const PendingStep& step,
     // 按 (rank, request_id) 建立索引：同 rank 内禁止重复 request_id；多域 CP 取主域输出并汇聚失败标记。
     std::unordered_map<std::size_t, std::unordered_map<std::string, WorkerItemOutput*>> by_rank_id;
     std::unordered_set<std::string> failed_anywhere;
+    std::vector<std::uint64_t> transfer_order;
+    std::unordered_map<std::uint64_t, bool> transfer_ok;
     StepResult result{.step_id = step.step_id};
 
     for (const auto rank : step.expected_output_ranks) {
@@ -97,7 +105,21 @@ StepResult StepResultCollector::assemble(const PendingStep& step,
             }
             if (item.failed) failed_anywhere.insert(item.request_id);
         }
-        for (const auto& done : out.completed_transfers) result.completed_transfers.push_back(done);
+        for (const auto& done : out.completed_transfers) {
+            auto [it, inserted] = transfer_ok.emplace(done.transfer_id, done.success);
+            if (inserted) {
+                transfer_order.push_back(done.transfer_id);
+            } else {
+                it->second = it->second && done.success;
+            }
+        }
+    }
+    result.completed_transfers.reserve(transfer_order.size() + step.expected_transfer_ids.size());
+    for (const auto id : transfer_order) result.completed_transfers.push_back(TransferResult{id, transfer_ok.at(id)});
+    for (const auto expected_id : step.expected_transfer_ids) {
+        if (!transfer_ok.contains(expected_id)) {
+            result.completed_transfers.push_back(TransferResult{expected_id, /*success=*/false});
+        }
     }
 
     result.items.reserve(step.items.size());
@@ -131,7 +153,7 @@ StepResult StepResultCollector::assemble(const PendingStep& step,
         });
     }
 
-    if (observer_) {
+    if (observer_ && !step.items.empty()) {
         const auto elapsed = std::chrono::steady_clock::now() - step.submitted_at;
         const auto latency_us = static_cast<std::uint64_t>(
             std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
@@ -148,6 +170,10 @@ StepResult StepResultCollector::make_failed_result(const PendingStep& step) {
     result.items.reserve(step.items.size());
     for (const auto& expected : step.items) {
         result.items.push_back(ItemResult{expected.request_id, 0, {}, /*failed=*/true});
+    }
+    result.completed_transfers.reserve(step.expected_transfer_ids.size());
+    for (const auto transfer_id : step.expected_transfer_ids) {
+        result.completed_transfers.push_back(TransferResult{transfer_id, /*success=*/false});
     }
     return result;
 }

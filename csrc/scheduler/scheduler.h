@@ -26,7 +26,7 @@ class Scheduler {
 public:
     explicit Scheduler(RequestIO& request_io, SchedulerArgs args = {}, InstanceRole role = InstanceRole::Prefill,
                        KVManager* kv_manager = nullptr, SchedulerObserver* observer = nullptr,
-                       std::size_t dp_size = 1);
+                       std::size_t dp_size = 1, bool enable_watermark = false);
     // 执行一轮调度：取件、收尾释放、多 DP 路由准入与前缀匹配，并在未满在途上限时分域选批备齐 KV 产出全局 StepPlan。
     // dp_size > 1 时必须传入与 dp_size 等长的实时 DomainLoad 快照（通常来自 InstanceMonitor::domains()）。
     [[nodiscard]] std::optional<StepPlan> step(std::span<const DomainLoad> domain_loads = {});
@@ -38,6 +38,7 @@ public:
 
     [[nodiscard]] std::size_t active_request_count() const { return active_requests_.size(); }
     [[nodiscard]] std::size_t in_flight_step_count() const { return in_flight_.step_count(); }
+    [[nodiscard]] std::size_t in_flight_migration_count() const { return in_flight_.in_flight_migration_count(); }
     [[nodiscard]] std::uint64_t step_count() const { return next_step_id_; }
     [[nodiscard]] std::size_t dp_size() const { return router_.dp_size(); }
     [[nodiscard]] std::optional<std::size_t> domain_of(const std::string& request_id) const {
@@ -47,8 +48,12 @@ public:
 
 private:
     void take_inbound(std::uint64_t step_id);
-    void retire_and_admit(std::span<const DomainLoad> domain_loads);
-    std::optional<StepPlan> build_step_plan(std::uint64_t step_id);
+    std::vector<std::shared_ptr<const MigrationLease>> retire_and_admit(std::span<const DomainLoad> domain_loads,
+                                                                        bool allow_watermark);
+    std::optional<StepPlan> build_step_plan(std::uint64_t step_id,
+                                            std::vector<std::shared_ptr<const MigrationLease>> migrations);
+    void settle_migrations(std::vector<std::shared_ptr<const MigrationLease>> leases,
+                           std::span<const TransferResult> results);
     void confirm_kv(const ActiveRequest& request, std::size_t confirmed_end);
 
     RequestIO& request_io_;
@@ -60,6 +65,7 @@ private:
     DpRouter router_;
     ActiveRequestTable active_requests_;
     InFlightSteps in_flight_;
+    bool enable_watermark_ = false;
     std::unordered_set<std::string> dispatched_requests_;
     std::vector<std::string> pending_finished_;
     std::uint64_t next_step_id_ = 0;

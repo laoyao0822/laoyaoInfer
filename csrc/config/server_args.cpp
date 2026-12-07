@@ -35,6 +35,7 @@ ServerArgs ServerArgs::parse(int argc, const char* const argv[]) {
     register_parallel_args(options, args.parallel);
     register_monitor_args(options, args.monitor);
     register_engine_args(options, args.engine);
+    register_kv_manager_args(options, args.kv_manager);
     options.parse(argc, argv);
     if (args.listen_address.empty()) {
         throw std::invalid_argument("listen must not be empty");
@@ -42,6 +43,7 @@ ServerArgs ServerArgs::parse(int argc, const char* const argv[]) {
     validate_scheduler_args(args.scheduler);
     validate_parallel_args(args.parallel);
     validate_engine_args(args.engine);
+    validate_kv_manager_args(args.kv_manager);
     if (args.parallel.dp_size > 1 && args.parallel.ep_size == 1) {
         throw std::invalid_argument("multi-DP requires ep_size > 1 (EP lockstep)");
     }

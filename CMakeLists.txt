@@ -33,6 +33,7 @@ add_library(laoyao_engine STATIC
     csrc/engine/topology/parallel_topology.cpp
     csrc/engine/topology/kv_pool_builder.cpp
     csrc/engine/planner/kv_delta_planner.cpp
+    csrc/engine/planner/kv_transfer_planner.cpp
     csrc/engine/planner/step_plan_pipeline.cpp
     csrc/engine/result/step_result_collector.cpp
     csrc/engine/worker_channel/in_process_worker_channel.cpp
@@ -98,6 +99,10 @@ if(BUILD_TESTING)
     add_executable(kv_delta_planner_test tests/engine/kv_delta_planner_test.cpp)
     target_link_libraries(kv_delta_planner_test PRIVATE laoyao_engine)
     add_test(NAME engine.kv_delta_planner COMMAND kv_delta_planner_test)
+
+    add_executable(kv_transfer_planner_test tests/engine/kv_transfer_planner_test.cpp)
+    target_link_libraries(kv_transfer_planner_test PRIVATE laoyao_engine laoyao_monitor)
+    add_test(NAME engine.kv_transfer_planner COMMAND kv_transfer_planner_test)
 
     add_executable(engine_test tests/engine/engine_test.cpp)
     target_link_libraries(engine_test PRIVATE laoyao_engine)

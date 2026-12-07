@@ -132,7 +132,13 @@ def main() -> int:
                 if req.request_id not in active_reqs:
                     raise RuntimeError(f"cached request not tracked: {req.request_id}")
 
+            if mode == "dp2_dram" and plan.transfers and rank != output_rank:
+                raise RuntimeError(f"tp_shared single-writer violated on non-output rank {rank}")
+
             if plan.kind in (ExecutionKind.CLEANUP, ExecutionKind.DUMMY):
+                if plan.transfers and rank == output_rank:
+                    done_xfers = [TransferResult(x.transfer_id, True) for x in plan.transfers]
+                    sock.send_frame(encode_worker_output(WorkerOutput(plan.step_id, rank, [], done_xfers)))
                 continue
 
             if mode == "hang_on_exec":

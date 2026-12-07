@@ -8,11 +8,11 @@ Scheduler 生成硬件无关的逻辑 `StepPlan` 交给 Engine 异步执行，En
 ## 逻辑计划与执行回包
 
 - **`StepPlan`**：描述单步逻辑批次，包含递增的 `step_id`、本步类型（Prefill / Decode）、每条入选请求的计算区间 `[begin, end)`、是否采样输出、本步的**计算落点（`ScheduledItem::compute_domains`，默认 `{0}`，按 Step 可变）**，以及可选的本步随路搬运租约句柄列表 `migrations: vector<shared_ptr<const MigrationLease>>`（`step_plan.h` 仅前向声明 `MigrationLease`，保持零 `PoolId`/`PageId`/rank 泄漏，由 `Engine` 侧 `KvTransferPlanner` 统一翻译为物理 `KVTransferOp`）。
-- **`StepResult`**：按提交顺序返回对应 `step_id` 的执行结果，每条请求携带实际确认完成的 KV 终点 `confirmed_end`、采样出的新 token 列表和失败标记，并透传本步完成的本地搬运回执列表 `completed_transfers: vector<TransferResult>{transfer_id, success}`；`Scheduler` 经 `MigrationTracker` 暂存回执并在下一轮 `KVManager::exchange()` 边界统一结算。[迁址租约](../kv_manager/migration-lease.md) · [KvTransferPlanner](../engine/kv-transfer-planner.md) · [StepPlanPipeline](../engine/step-plan-pipeline.md)
+- **`StepResult`**：按提交顺序返回对应 `step_id` 的执行结果，每条请求携带实际确认完成的 KV 终点 `confirmed_end`、采样出的新 token 列表和失败标记，并透传本步完成的本地搬运回执列表 `completed_transfers: vector<TransferResult>{transfer_id, success}`；`InFlightSteps::complete()` 弹出队首 `StepPlan` 时同步交回本步持有的 `migrations`，由 `Scheduler::apply_result()` 按 `transfer_id` 配对立即经 `KVManager::exchange()` 结算。[迁址租约](../kv_manager/migration-lease.md) · [KvTransferPlanner](../engine/kv-transfer-planner.md) · [StepPlanPipeline](../engine/step-plan-pipeline.md)
 
 ## 流水线与在途步追踪
 
-在 `max_in_flight_steps` 上限内，GPU 执行第 `N` 步期间 Scheduler 可提前提交第 `N+1` 步；`InFlightSteps` 维护所有未回报的在途计划与请求在途状态：[计划接口](../../../csrc/scheduler/plan/step_plan.h) · [在途追踪](../../../csrc/scheduler/in_flight_steps.h)
+在 `max_in_flight_steps` 上限内，GPU 执行第 `N` 步期间 Scheduler 可提前提交第 `N+1` 步；`InFlightSteps` 维护所有未回报的在途计划（含随路 `MigrationLease` 生命周期保活）与请求在途状态：[计划接口](../../../csrc/scheduler/plan/step_plan.h) · [在途追踪](../../../csrc/scheduler/in_flight_steps.h)
 
 ```mermaid
 flowchart LR

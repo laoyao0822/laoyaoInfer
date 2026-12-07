@@ -1,0 +1,389 @@
+#include "../scheduler/check.h"
+#include "engine/engine.h"
+#include "engine/planner/kv_delta_planner.h"
+#include "engine/planner/kv_transfer_planner.h"
+#include "engine/planner/step_plan_pipeline.h"
+#include "engine/topology/kv_pool_builder.h"
+#include "engine/worker_channel/in_process_worker_channel.h"
+#include "kv_manager/kv_lease/migration_lease.h"
+#include "kv_manager/kv_manager.h"
+#include "monitor/instance_monitor.h"
+#include "scheduler/request/request_io/request_io.h"
+#include "scheduler/scheduler.h"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace laoyao::infer;
+
+namespace {
+
+template <class Error, class Operation>
+bool rejects(Operation operation) {
+    try {
+        operation();
+    } catch (const Error&) {
+        return true;
+    }
+    return false;
+}
+
+std::vector<TokenId> make_tokens(TokenId start, std::size_t count) {
+    std::vector<TokenId> out(count);
+    for (std::size_t i = 0; i < count; ++i) out[i] = start + static_cast<TokenId>(i);
+    return out;
+}
+
+// 1. 验证 StepPlanPipeline 构造期按 PlannerPhase 自动 stable_sort（同 Phase 保持注册顺序）。
+void pipeline_sorts_planners_by_phase_stably() {
+    struct RecordingPlanner final : StepPlanner {
+        RecordingPlanner(PlannerPhase p, std::string name, std::vector<std::string>& log)
+            : phase_(p), name_(std::move(name)), log_(log) {}
+        PlannerPhase phase() const override { return phase_; }
+        void plan_step(StepPlanDraft&) override { log_.push_back(name_); }
+
+        PlannerPhase phase_;
+        std::string name_;
+        std::vector<std::string>& log_;
+    };
+
+    std::vector<std::string> log;
+    std::vector<std::unique_ptr<StepPlanner>> planners;
+    planners.push_back(std::make_unique<RecordingPlanner>(PlannerPhase::ExecutionMeta, "meta-1", log));
+    planners.push_back(std::make_unique<RecordingPlanner>(PlannerPhase::Resource, "res-1", log));
+    planners.push_back(std::make_unique<RecordingPlanner>(PlannerPhase::Topology, "topo-1", log));
+    planners.push_back(std::make_unique<RecordingPlanner>(PlannerPhase::Resource, "res-2", log));
+    planners.push_back(std::make_unique<RecordingPlanner>(PlannerPhase::ExecutionMeta, "meta-2", log));
+    planners.push_back(std::make_unique<RecordingPlanner>(PlannerPhase::Topology, "topo-2", log));
+
+    ParallelTopology topo({.tp_size = 1});
+    StepPlanPipeline pipeline(topo, std::move(planners));
+
+    KVLayout layout{.page_size = 4, .cache_namespace = "phase", .groups = {CacheGroup::full()}};
+    KVManager kv(layout);
+    (void)pipeline.plan_step({.step_id = 1, .kind = StepKind::Prefill, .items = {{"r1", 0, 4, true, {0}}}}, kv);
+    CHECK(log == (std::vector<std::string>{"topo-1", "topo-2", "res-1", "res-2", "meta-1", "meta-2"}));
+}
+
+// 2. 验证 KvTransferPlanner 的多 DP 过滤、tp_shared 单写者、tp_shared=false 全 TP 分片搬运、多源折叠与零匹配报错。
+void transfer_planner_filters_by_dp_and_tp_shared() {
+    // 2a. DP=2 × TP=2，共享 DRAM tp_shared=true：DP0 仅 rank 0 写，DP1 仅 rank 2 写。
+    {
+        const ParallelTopology topo({.tp_size = 2, .dp_size = 2, .ep_size = 2});
+        const std::vector<CacheGroupSpec> groups{{.kind = CacheGroupKind::Full}};
+        std::vector<WorkerSpec> specs;
+        for (std::size_t r = 0; r < 4; ++r) {
+            specs.push_back({r, 4, groups, {{0, 8, {0}, PoolTier::DeviceHBM, false}, {1, 16, {0}, PoolTier::HostDRAM, true}}});
+        }
+        auto built = KVPoolBuilder::build(topo, "xfer-dp2", specs);
+        WatermarkConfig wm{.hbm_high_watermark = 0.50, .hbm_low_watermark = 0.25, .max_demote_per_step = 4};
+        built.kv_layout.policy_factory = [wm] { return make_watermark_lru_policy(wm); };
+        KVManager kv(built.kv_layout);
+
+        // 填充 DP0 (pool 0) 6 页 (> 50%)，DP1 (pool 2) 6 页 (> 50%)，释放使全部页变为可降级冷页。
+        const auto p0 = make_tokens(1, 24);
+        const auto p1 = make_tokens(100, 24);
+        (void)kv.exchange(std::array{KVManager::Request{"a", p0}, KVManager::Request{"b", p1}});
+        CHECK(kv.prepare("a", 24, std::array<PoolId, 1>{0}));
+        CHECK(kv.prepare("b", 24, std::array<PoolId, 1>{2}));
+        kv.confirm("a", p0);
+        kv.confirm("b", p1);
+
+        const auto batch = kv.exchange({}, {}, std::array<std::string, 2>{"a", "b"}, {}, /*plan_watermark=*/true);
+        // 每个 DP 域各需要从 6 降到 2（受 max_demote_per_step=4 限制，首批 4 条属于 pool 0）。
+        CHECK(batch.migrations.size() == 4);
+
+        std::vector<std::unique_ptr<StepPlanner>> planners;
+        planners.push_back(std::make_unique<KvTransferPlanner>(built.bindings));
+        StepPlanPipeline pipeline(topo, std::move(planners));
+
+        const auto plans = pipeline.plan_step({.step_id = 1, .migrations = batch.migrations}, kv);
+        // 仅 rank 0 持有 pool 0 + pool 1 且 tp_rank == 0 -> 仅下发给 rank 0（Cleanup 步，无无效 Dummy）。
+        CHECK(plans.size() == 1);
+        CHECK(plans[0].rank == 0 && plans[0].kind == ExecutionKind::Cleanup);
+        CHECK(plans[0].transfers.size() == 4);
+        for (std::size_t i = 0; i < 4; ++i) {
+            CHECK(plans[0].transfers[i].transfer_id == batch.migrations[i]->migration_id());
+            CHECK(plans[0].transfers[i].src_local_pool_id == 0);
+            CHECK(plans[0].transfers[i].dst_local_pool_id == 1);
+            CHECK(plans[0].transfers[i].src_page_id == batch.migrations[i]->src_pages()[0].page_id);
+            CHECK(plans[0].transfers[i].dst_page_id == batch.migrations[i]->dst_pages()[0].page_id);
+        }
+
+        // 结算 DP0 的 4 条后再次触发水位，应轮到 DP1 (pool 2) -> 仅下发给 rank 2。
+        std::vector<KVManager::MigrationCompletion> done;
+        for (const auto& lease : batch.migrations) done.push_back({lease, true});
+        const auto batch2 = kv.exchange({}, {}, {}, done, /*plan_watermark=*/true);
+        CHECK(batch2.migrations.size() == 4);
+        const auto plans2 = pipeline.plan_step({.step_id = 2, .migrations = batch2.migrations}, kv);
+        CHECK(plans2.size() == 1 && plans2[0].rank == 2 && plans2[0].transfers.size() == 4);
+    }
+
+    // 2b. TP=2 且 DRAM tp_shared=false：两个 TP rank 均收到分片搬运指令。
+    {
+        const ParallelTopology topo({.tp_size = 2});
+        const std::vector<CacheGroupSpec> groups{{.kind = CacheGroupKind::Full}};
+        const std::vector<WorkerSpec> specs{
+            {0, 4, groups, {{0, 6, {0}, PoolTier::DeviceHBM, false}, {1, 12, {0}, PoolTier::HostDRAM, false}}},
+            {1, 4, groups, {{0, 6, {0}, PoolTier::DeviceHBM, false}, {1, 12, {0}, PoolTier::HostDRAM, false}}},
+        };
+        auto built = KVPoolBuilder::build(topo, "xfer-tp-sharded", specs);
+        WatermarkConfig wm{.hbm_high_watermark = 0.50, .hbm_low_watermark = 0.25, .max_demote_per_step = 2};
+        built.kv_layout.policy_factory = [wm] { return make_watermark_lru_policy(wm); };
+        KVManager kv(built.kv_layout);
+
+        const auto p = make_tokens(1, 16);
+        (void)kv.exchange(std::array{KVManager::Request{"r", p}});
+        CHECK(kv.prepare("r", 16));
+        kv.confirm("r", p);
+        const auto batch = kv.exchange({}, {}, std::array<std::string, 1>{"r"}, {}, /*plan_watermark=*/true);
+        CHECK(batch.migrations.size() == 2);
+
+        std::vector<std::unique_ptr<StepPlanner>> planners;
+        planners.push_back(std::make_unique<KvTransferPlanner>(built.bindings));
+        StepPlanPipeline pipeline(topo, std::move(planners));
+
+        const auto plans = pipeline.plan_step({.step_id = 1, .migrations = batch.migrations}, kv);
+        CHECK(plans.size() == 2);
+        CHECK(plans[0].rank == 0 && plans[0].transfers.size() == 2);
+        CHECK(plans[1].rank == 1 && plans[1].transfers.size() == 2);
+        CHECK(plans[0].transfers == plans[1].transfers);
+    }
+
+    // 2c. 多源 HBM 折叠到单个 tp_shared=true DRAM 页（src_pages.size()=2 > dst_pages.size()=1）与零匹配 fail-fast。
+    {
+        // 手动构造 2 个 HBM 池 (pool 0, pool 1) 均指向同一个共享 DRAM 池 (pool 2, tp_shared=true)。
+        WatermarkConfig wm{.hbm_high_watermark = 0.50, .hbm_low_watermark = 0.25, .max_demote_per_step = 2};
+        KVLayout layout{
+            .page_size = 4,
+            .cache_namespace = "multi-src",
+            .groups = {CacheGroup::full()},
+            .policy_factory = [wm] { return make_watermark_lru_policy(wm); },
+            .pool_sizes = {4, 4, 8},
+            .group_pools = {{0, 1, 2}},
+            .pool_metas = {
+                {PoolTier::DeviceHBM, 0, PoolId{2}, false},
+                {PoolTier::DeviceHBM, 0, PoolId{2}, false},
+                {PoolTier::HostDRAM, 0, std::nullopt, true},
+            },
+        };
+        KVManager kv(layout);
+        const auto p = make_tokens(1, 12);
+        (void)kv.exchange(std::array{KVManager::Request{"m", p}});
+        CHECK(kv.prepare("m", 12, std::array<PoolId, 2>{0, 1}));
+        kv.confirm("m", p);
+        const auto batch = kv.exchange({}, {}, std::array<std::string, 1>{"m"}, {}, /*plan_watermark=*/true);
+        CHECK(batch.migrations.size() == 2);
+        CHECK(batch.migrations[0]->src_pages().size() == 2 && batch.migrations[0]->dst_pages().size() == 1);
+
+        const ParallelTopology topo({.tp_size = 1});
+        PoolBindingTable bindings{.by_rank = {{
+            {0, 0, 0, 10, CacheGroupKind::Full, PoolTier::DeviceHBM},
+            {0, 2, 0, 20, CacheGroupKind::Full, PoolTier::HostDRAM},
+        }}};
+        std::vector<std::unique_ptr<StepPlanner>> planners;
+        planners.push_back(std::make_unique<KvTransferPlanner>(bindings));
+        StepPlanPipeline pipeline(topo, std::move(planners));
+        const auto plans = pipeline.plan_step({.step_id = 1, .migrations = batch.migrations}, kv);
+        CHECK(plans.size() == 1 && plans[0].transfers.size() == 2);
+        CHECK(plans[0].transfers[0].src_local_pool_id == 10 && plans[0].transfers[0].dst_local_pool_id == 20);
+
+        // 零匹配 fail-fast：绑定表不包含共享 DRAM 池 -> 必须立即抛 logic_error。
+        PoolBindingTable broken{.by_rank = {{{0, 0, 0, 10, CacheGroupKind::Full, PoolTier::DeviceHBM}}}};
+        std::vector<std::unique_ptr<StepPlanner>> broken_planners;
+        broken_planners.push_back(std::make_unique<KvTransferPlanner>(broken));
+        StepPlanPipeline broken_pipeline(topo, std::move(broken_planners));
+        CHECK(rejects<std::logic_error>(
+            [&] { (void)broken_pipeline.plan_step({.step_id = 2, .migrations = batch.migrations}, kv); }));
+    }
+}
+
+// 3. 验证 Scheduler + InFlightSteps + Engine 全闭环：限流多步空闲降级（7 -> 5 -> 3，零过冲）与指标观测。
+void scheduler_engine_watermark_idle_draining_closed_loop() {
+    const ParallelTopology topo({.tp_size = 2});
+    const std::vector<CacheGroupSpec> groups{{.kind = CacheGroupKind::Full}};
+    const std::vector<WorkerSpec> specs{
+        {0, 4, groups, {{0, 8, {0}, PoolTier::DeviceHBM, false}, {1, 16, {0}, PoolTier::HostDRAM, true}}},
+        {1, 4, groups, {{0, 8, {0}, PoolTier::DeviceHBM, false}, {1, 16, {0}, PoolTier::HostDRAM, true}}},
+    };
+
+    std::vector<std::vector<ExecutionPlan>> dispatched;
+    auto ch_ptr = std::make_unique<InProcessWorkerChannel>(specs);
+    auto* ch = ch_ptr.get();
+    ch->set_dispatch_handler([&](std::span<const ExecutionPlan> plans) {
+        dispatched.emplace_back(plans.begin(), plans.end());
+        for (const auto& p : plans) {
+            if (p.rank != 0) {
+                CHECK(p.transfers.empty());  // tp_shared=true 单写者：rank 1 永不收搬运指令。
+                continue;
+            }
+            if (p.kind == ExecutionKind::Cleanup && p.transfers.empty()) continue;
+            WorkerOutput out{.step_id = p.step_id, .rank = p.rank};
+            for (const auto& req : p.new_requests) out.items.push_back({req.request_id, req.end, {42}, false});
+            for (const auto& req : p.cached_requests) out.items.push_back({req.request_id, req.end, {42}, false});
+            for (const auto& x : p.transfers) out.completed_transfers.push_back({x.transfer_id, true});
+            ch->push_output(std::move(out));
+        }
+    });
+
+    InstanceMonitor monitor(1, true);
+    Engine engine(topo, std::move(ch_ptr), "wm-idle", {}, &monitor);
+    auto layout = engine.start();
+    WatermarkConfig wm{.hbm_high_watermark = 0.50, .hbm_low_watermark = 0.25, .max_demote_per_step = 2};
+    layout.policy_factory = [wm] { return make_watermark_lru_policy(wm); };
+    KVManager kv(std::move(layout), &monitor);
+
+    RequestIO io;
+    SchedulerArgs sargs{.max_in_flight_steps = 2};
+    Scheduler scheduler(io, sargs, InstanceRole::Prefill, &kv, &monitor, 1, /*enable_watermark=*/true);
+
+    // 提交 28-token 请求（7 页 / 8 页 = 87.5% > 50%）。
+    CHECK(io.try_submit(GatewayRequest{"r1", make_tokens(1, 28), 4, {}}));
+    const auto p1 = scheduler.step();
+    CHECK(p1 && p1->items.size() == 1 && p1->migrations.empty());
+    engine.submit(*p1, kv);
+    const auto r1 = engine.poll_result();
+    CHECK(r1.has_value());
+    scheduler.apply_result(*r1);
+    CHECK(kv.capacities()[0].used() == 7 && kv.capacities()[1].used() == 0);
+
+    // 下一轮：r1 退场解 pin -> 水位触发首批 2 页降级（受 max_demote_per_step=2 限流），生成纯搬运 StepPlan。
+    const auto p2 = scheduler.step();
+    CHECK(p2 && p2->items.empty() && p2->migrations.size() == 2);
+    CHECK(p2->finished_request_ids == (std::vector<std::string>{"r1"}));
+    CHECK(scheduler.in_flight_migration_count() == 2);
+    // 在途搬运未回报前再次调用 step() 不得重复颁发新租约（防止过冲低水位）。
+    CHECK(!scheduler.step().has_value());
+
+    engine.submit(*p2, kv);
+    const auto r2 = engine.poll_result();
+    CHECK(r2 && r2->items.empty() && r2->completed_transfers.size() == 2);
+    scheduler.apply_result(*r2);
+    // apply_result() 当场结算首批：HBM 7 -> 5，DRAM 2 已提交，在途搬运归零。
+    CHECK(scheduler.in_flight_migration_count() == 0);
+    CHECK(kv.capacities()[0].used() == 5 && kv.capacities()[1].used() == 2);
+
+    // 下一轮 step() 检测到 HBM 5/8 仍 > 50%，自动颁发第 2 批 2 页降级（DRAM = 2 已提交 + 2 在途预占 = 4）。
+    const auto p3 = scheduler.step();
+    CHECK(p3 && p3->items.empty() && p3->migrations.size() == 2);
+    CHECK(kv.capacities()[0].used() == 5 && kv.capacities()[1].used() == 4);
+
+    engine.submit(*p3, kv);
+    const auto r3 = engine.poll_result();
+    CHECK(r3 && r3->completed_transfers.size() == 2);
+    scheduler.apply_result(*r3);
+    // apply_result() 当场结算第 2 批：HBM 5 -> 3 <= 50%，DRAM = 4，后续不再发新搬运步。
+    CHECK(kv.capacities()[0].used() == 3 && kv.capacities()[1].used() == 4);
+    CHECK(!scheduler.step().has_value());
+    monitor.publish();
+    CHECK(monitor.metrics_snapshot()->watermark_demote_pages_total == 4);
+}
+
+// 4. 验证异常/冲突场景安全回滚：Worker 失败回执、搬运中途热点命中冲突、以及 Worker 崩溃排空。
+void watermark_migration_rollback_on_failure_conflict_and_crash() {
+    const ParallelTopology topo({.tp_size = 1});
+    const std::vector<CacheGroupSpec> groups{{.kind = CacheGroupKind::Full}};
+    const std::vector<WorkerSpec> specs{
+        {0, 4, groups, {{0, 8, {0}, PoolTier::DeviceHBM, false}, {1, 16, {0}, PoolTier::HostDRAM, true}}},
+    };
+
+    enum class Mode { ComputeOk, TransferFail, TransferOk, DropTransfer } mode = Mode::ComputeOk;
+    auto ch_ptr = std::make_unique<InProcessWorkerChannel>(specs);
+    auto* ch = ch_ptr.get();
+    ch->set_dispatch_handler([&](std::span<const ExecutionPlan> plans) {
+        for (const auto& p : plans) {
+            if (mode == Mode::DropTransfer && !p.transfers.empty()) return;  // 模拟在途崩溃前未回包。
+            WorkerOutput out{.step_id = p.step_id, .rank = p.rank};
+            for (const auto& req : p.new_requests) out.items.push_back({req.request_id, req.end, {42}, false});
+            for (const auto& x : p.transfers) {
+                out.completed_transfers.push_back({x.transfer_id, mode != Mode::TransferFail});
+            }
+            if (!out.items.empty() || !out.completed_transfers.empty()) ch->push_output(std::move(out));
+        }
+    });
+
+    InstanceMonitor monitor(1, true);
+    Engine engine(topo, std::move(ch_ptr), "wm-rollback", {}, &monitor);
+    auto layout = engine.start();
+    WatermarkConfig wm{.hbm_high_watermark = 0.50, .hbm_low_watermark = 0.25, .max_demote_per_step = 2};
+    layout.policy_factory = [wm] { return make_watermark_lru_policy(wm); };
+    KVManager kv(std::move(layout), &monitor);
+
+    {
+        RequestIO io;
+        Scheduler scheduler(io, {.max_in_flight_steps = 2}, InstanceRole::Prefill, &kv, &monitor, 1, true);
+
+        // 预热 6 页进 HBM (75% > 50%)。
+        const auto prompt = make_tokens(1, 24);
+        CHECK(io.try_submit(GatewayRequest{"seed", prompt, 4, {}}));
+        const auto s1 = scheduler.step();
+        CHECK(s1.has_value());
+        engine.submit(*s1, kv);
+        scheduler.apply_result(*engine.poll_result());
+        CHECK(kv.capacities()[0].used() == 6 && kv.capacities()[1].used() == 0);
+
+        // 4a. Worker 返回 TransferResult{id, false} -> apply_result() 当场回滚 DRAM 预领页，HBM 保持 6 页，demote 指标为 0。
+        mode = Mode::TransferFail;
+        const auto m1 = scheduler.step();
+        CHECK(m1 && m1->items.empty() && m1->migrations.size() == 2);
+        CHECK(kv.capacities()[1].used() == 2);  // 在途期间预占 2 页 DRAM。
+        engine.submit(*m1, kv);
+        scheduler.apply_result(*engine.poll_result());
+        CHECK(kv.capacities()[0].used() == 6 && kv.capacities()[1].used() == 0);
+
+        // 4b. 新发 2 页迁址 m2；在途期间新请求 "hot" 命中同前缀变热 -> 即使回执 ok 也当场拒绝迁址并退回 DRAM。
+        mode = Mode::TransferOk;
+        const auto m2 = scheduler.step();
+        CHECK(m2 && m2->migrations.size() == 2);
+        CHECK(kv.capacities()[0].used() == 6 && kv.capacities()[1].used() == 2);
+
+        CHECK(io.try_submit(GatewayRequest{"hot", prompt, 4, {}}));
+        const auto hot_step = scheduler.step();
+        CHECK(hot_step && hot_step->items.size() == 1 && hot_step->migrations.empty());
+
+        // 先按 FIFO 顺序完成 m2（回执 ok，但 "hot" 仍持有 pin -> relocate 拒绝并立即退回 DRAM），再完成 hot_step。
+        engine.submit(*m2, kv);
+        scheduler.apply_result(*engine.poll_result());
+        CHECK(kv.capacities()[0].used() == 6 && kv.capacities()[1].used() == 0);
+        monitor.publish();
+        CHECK(monitor.metrics_snapshot()->watermark_demote_pages_total == 0);
+
+        engine.submit(*hot_step, kv);
+        scheduler.apply_result(*engine.poll_result());
+
+        // 4c. 释放 "hot" 后触发新一轮降级 m3，模拟 Worker 崩溃排空失败回执 -> 当场回滚 DRAM。
+        mode = Mode::DropTransfer;
+        const auto m3 = scheduler.step();
+        CHECK(m3 && m3->items.empty() && m3->migrations.size() == 2);
+        CHECK(kv.capacities()[1].used() == 2);
+
+        engine.submit(*m3, kv);
+        ch->report_error("simulated worker crash during D2H");
+        const auto crash_res = engine.poll_result();
+        CHECK(crash_res && crash_res->completed_transfers.size() == 2);
+        CHECK(!crash_res->completed_transfers[0].success && !crash_res->completed_transfers[1].success);
+        scheduler.apply_result(*crash_res);
+        CHECK(kv.capacities()[0].used() == 6 && kv.capacities()[1].used() == 0);
+
+        // 4d. 再发起一轮 m4 不做任何结算直接离开作用域销毁 Scheduler/InFlightSteps，验证 RAII 自动回滚。
+        const auto m4 = scheduler.step();
+        CHECK(m4 && m4->migrations.size() == 2 && kv.capacities()[1].used() == 2);
+    }
+    CHECK(kv.capacities()[0].used() == 6 && kv.capacities()[1].used() == 0);
+    monitor.publish();
+    CHECK(monitor.metrics_snapshot()->watermark_demote_pages_total == 0);
+}
+
+}  // namespace
+
+int main() {
+    pipeline_sorts_planners_by_phase_stably();
+    transfer_planner_filters_by_dp_and_tp_shared();
+    scheduler_engine_watermark_idle_draining_closed_loop();
+    watermark_migration_rollback_on_failure_conflict_and_crash();
+    return 0;
+}

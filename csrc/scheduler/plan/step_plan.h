@@ -4,10 +4,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace laoyao::infer {
+
+class MigrationLease;
 
 enum class StepKind { Prefill, Decode };
 
@@ -39,6 +42,8 @@ struct StepPlan {
     std::vector<ScheduledItem> items;
     std::vector<NewRequestMeta> new_requests = {};
     std::vector<std::string> finished_request_ids = {};
+    // 可选本步随路下发的本地池间迁址租约（不透明只读句柄，零物理页泄漏，由 Engine 的 KvTransferPlanner 翻译）。
+    std::vector<std::shared_ptr<const MigrationLease>> migrations = {};
 
     bool operator==(const StepPlan&) const = default;
 };

@@ -446,6 +446,81 @@ void ipc_dp2_tp2_ep2_instance_runtime_end_to_end_grpc_and_monitor(const std::str
     loop.join();
 }
 
+// 7. 真实 4 进程 DP=2×TP=2×EP=2 水位降级闭环：HBM 触达高水位 -> 自动颁发 MigrationLease -> IPC KVTransferOp
+//    (tp_shared 单写者仅下发 rank 0/2) -> TransferResult 回执 relocate 释放 HBM -> HTTP /load & /metrics 实时可观测。
+void ipc_dp2_tp2_ep2_watermark_demote_closed_loop(const std::string& python_root,
+                                                  const std::string& worker_script) {
+    ServerArgs args;
+    args.listen_address = "127.0.0.1:0";
+    args.monitor.monitor_address = "127.0.0.1:0";
+    args.monitor.enable_metrics = true;
+    args.role = InstanceRole::Prefill;
+    args.scheduler.dp_balance_policy = DpBalancePolicy::RoundRobin;
+    args.parallel = {.tp_size = 2, .pp_size = 1, .cp_size = 1, .dp_size = 2, .ep_size = 2};
+    args.kv_manager = {
+        .enable_watermark = true,
+        .hbm_high_watermark = 0.50,
+        .hbm_low_watermark = 0.25,
+        .dram_high_watermark = 0.90,
+        .dram_low_watermark = 0.80,
+        .max_demote_per_step = 3,
+        .max_drop_per_step = 16,
+    };
+
+    WorkerLaunchConfig cfg;
+    cfg.topology = ParallelTopology(args.parallel);
+    cfg.command = {"python3", worker_script};
+    cfg.env = {{"PYTHONPATH", python_root}, {"PYTHONDONTWRITEBYTECODE", "1"}, {"FAKE_WORKER_MODE", "dp2_dram"}};
+    cfg.handshake_timeout_ms = 10000;
+    cfg.shutdown_timeout_ms = 3000;
+
+    InstanceRuntime runtime(args, std::make_unique<IpcWorkerChannel>(cfg), "ipc-dp2-wm");
+    int grpc_port = 0;
+    int monitor_port = 0;
+    CHECK(runtime.start(&grpc_port, &monitor_port) && grpc_port > 0 && monitor_port > 0);
+    std::thread loop([&] { runtime.run(); });
+
+    auto make_seq = [](TokenId base, std::size_t count) {
+        std::vector<TokenId> out(count);
+        for (std::size_t i = 0; i < count; ++i) out[i] = base + static_cast<TokenId>(i);
+        return out;
+    };
+
+    // 请求 1（RoundRobin -> DP 0，总 HBM 12 页）：40 token = 10 页 (> 50%)，退场后经 2 步限流自动降级 6 页至 DRAM。
+    CHECK(run_grpc_prefill_one(grpc_port, "wm-r1", make_seq(1000, 40)) == 10);
+    CHECK(wait_until([&] {
+        const auto m = runtime.monitor().metrics_snapshot();
+        const auto l = runtime.monitor().load_snapshot();
+        return m && l && m->watermark_demote_pages_total == 6 && l->dram_free_pages == 58 &&
+               l->domains[0].hbm_free_pages == 8 && l->domains[1].hbm_free_pages == 18;
+    }));
+
+    // 请求 2（RoundRobin -> DP 1，总 HBM 18 页）：48 token = 12 页 (66.7% > 50%)，经限流自动降级 3 页 (12 -> 9 == 50%)。
+    CHECK(run_grpc_prefill_one(grpc_port, "wm-r2", make_seq(2000, 48)) == 110);
+    CHECK(wait_until([&] {
+        const auto m = runtime.monitor().metrics_snapshot();
+        const auto l = runtime.monitor().load_snapshot();
+        return m && l && m->watermark_demote_pages_total == 9 && l->dram_free_pages == 55 &&
+               l->domains[0].hbm_free_pages == 8 && l->domains[1].hbm_free_pages == 9;
+    }));
+
+    const auto load_resp = http_get(monitor_port, "/load");
+    CHECK(load_resp.find("200 OK") != std::string::npos);
+    CHECK(load_resp.find("\"dram_free_pages\":55") != std::string::npos);
+    CHECK(load_resp.find("\"dram_total_pages\":64") != std::string::npos);
+
+    const auto metrics_resp = http_get(monitor_port, "/metrics");
+    CHECK(metrics_resp.find("200 OK") != std::string::npos);
+    CHECK(metrics_resp.find("laoyao_watermark_demote_pages_total 9\n") != std::string::npos);
+    CHECK(metrics_resp.find("laoyao_dram_free_pages 55\n") != std::string::npos);
+    CHECK(metrics_resp.find("laoyao_domain_hbm_free_pages{domain=\"0\"} 8\n") != std::string::npos);
+    CHECK(metrics_resp.find("laoyao_domain_hbm_free_pages{domain=\"1\"} 9\n") != std::string::npos);
+
+    runtime.stop();
+    loop.join();
+    CHECK(runtime.engine()->healthy());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -459,5 +534,6 @@ int main(int argc, char** argv) {
     ipc_sigkill_non_output_rank_fails_in_flight_and_exits(python_root, worker_script);
     ipc_dp2_tp2_four_python_workers_with_shared_dram(python_root, worker_script);
     ipc_dp2_tp2_ep2_instance_runtime_end_to_end_grpc_and_monitor(python_root, worker_script);
+    ipc_dp2_tp2_ep2_watermark_demote_closed_loop(python_root, worker_script);
     return 0;
 }

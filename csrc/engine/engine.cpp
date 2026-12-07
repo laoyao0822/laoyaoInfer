@@ -1,6 +1,7 @@
 #include "engine/engine.h"
 
 #include "engine/planner/kv_delta_planner.h"
+#include "engine/planner/kv_transfer_planner.h"
 
 #include <stdexcept>
 #include <utility>
@@ -33,7 +34,8 @@ KVLayout Engine::start() {
     if (planner_factory_) {
         planners = planner_factory_(topology_, std::move(built.bindings));
     } else {
-        planners.push_back(std::make_unique<KvDeltaPlanner>(std::move(built.bindings)));
+        planners.push_back(std::make_unique<KvDeltaPlanner>(built.bindings));
+        planners.push_back(std::make_unique<KvTransferPlanner>(std::move(built.bindings)));
     }
     StepPlanPipeline pipeline(topology_, std::move(planners));
 
@@ -46,7 +48,7 @@ KVLayout Engine::start() {
 void Engine::submit(const StepPlan& plan, const KVManager& kv_manager) {
     if (!started_ || !pipeline_) throw std::logic_error("Engine must be started before submit");
     if (shutdown_) throw std::logic_error("Engine has already shut down");
-    if (plan.items.empty()) throw std::invalid_argument("StepPlan must not be empty");
+    if (plan.items.empty() && plan.migrations.empty()) throw std::invalid_argument("StepPlan must not be empty");
 
     record_channel_error();
     std::vector<ExecutionPlan> exec_plans;

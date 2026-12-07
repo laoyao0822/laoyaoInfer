@@ -25,3 +25,11 @@ engine:
   dtype: 'bfloat16'
   cache_namespace: 'llama-prod'
   master_port: 29600
+kv_manager:
+  enable_watermark: true
+  hbm_high_watermark: 0.80
+  hbm_low_watermark: 0.60
+  dram_high_watermark: 0.88
+  dram_low_watermark: 0.70
+  max_demote_per_step: 16
+  max_drop_per_step: 32

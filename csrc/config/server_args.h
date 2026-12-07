@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config/groups/engine_args.h"
+#include "config/groups/kv_manager_args.h"
 #include "config/groups/monitor_args.h"
 #include "config/groups/parallel_args.h"
 #include "config/groups/scheduler_args.h"
@@ -17,6 +18,7 @@ struct ServerArgs {
     ParallelArgs parallel;
     MonitorArgs monitor;
     EngineArgs engine;
+    KVManagerArgs kv_manager;
 
     [[nodiscard]] static ServerArgs parse(int argc, const char* const argv[]);
 };
