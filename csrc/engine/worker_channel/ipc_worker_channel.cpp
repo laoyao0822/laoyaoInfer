@@ -325,7 +325,8 @@ void IpcWorkerChannel::init_kv(std::span<const KVInitPlan> plans,
                 throw std::invalid_argument("SharedRegionSpec region_id must match index");
             }
             regions.push_back(SharedMemoryRegion::create("laoyao_kv_r" + std::to_string(i),
-                                                         shared_regions[i].num_bytes));
+                                                         shared_regions[i].num_bytes,
+                                                         config_.dram_hugepage_bytes));
         }
 
         for (const auto& plan : plans) {
@@ -657,6 +658,7 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
         {"MASTER_ADDR", e.master_addr},
         {"MASTER_PORT", std::to_string(e.master_port)},
     };
+    cfg.dram_hugepage_bytes = static_cast<std::size_t>(e.dram_kv_hugepage_size);
     cfg.handshake_timeout_ms = e.handshake_timeout_ms;
     cfg.shutdown_timeout_ms = e.shutdown_timeout_ms;
     return cfg;

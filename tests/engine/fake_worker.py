@@ -67,10 +67,11 @@ def main() -> int:
                 return 3
             shm_fd = fds[0]
             expected_bytes = dram_allocs[0].num_blocks * dram_allocs[0].bytes_per_block
-            if os.fstat(shm_fd).st_size != expected_bytes:
-                sock.send_frame(encode_init_ack(InitAck(False, f"shm size mismatch: {os.fstat(shm_fd).st_size}")))
+            st_size = os.fstat(shm_fd).st_size
+            if st_size < expected_bytes:
+                sock.send_frame(encode_init_ack(InitAck(False, f"shm size too small: {st_size} < {expected_bytes}")))
                 return 3
-            shm_mm = mmap.mmap(shm_fd, expected_bytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            shm_mm = mmap.mmap(shm_fd, st_size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
             sock.send_frame(encode_init_ack(InitAck(True, "")))
             expected_groups = 1
         elif mode == "dp2_dram":

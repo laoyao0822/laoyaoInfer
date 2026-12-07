@@ -1,4 +1,4 @@
-"""Cross-process shared pinned host memory backed by memfd + mmap + cudaHostRegister + mlock."""
+"""Cross-process shared pinned host memory backed by memfd + mmap + aligned chunked cudaHostRegister."""
 
 from __future__ import annotations
 
@@ -7,12 +7,11 @@ import functools
 import math
 import mmap
 import os
+import sys
 from typing import Optional
 
 import torch
 
-# Linux 5.14+ MADV_POPULATE_WRITE pre-faults shared pages without modifying existing data.
-_MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
 _DEFAULT_REGISTER_CHUNK_BYTES = 64 << 30  # 64 GiB per cudaHostRegister chunk
 
 
@@ -26,23 +25,30 @@ def _libc() -> ctypes.CDLL:
     return lib
 
 
+def _detect_backing_page_size(fd: int) -> int:
+    if sys.platform == "linux":
+        bsize = int(os.fstatvfs(fd).f_bsize)
+        if bsize > mmap.PAGESIZE:
+            return bsize
+    return mmap.PAGESIZE
+
+
 def _compute_register_ranges(
     base_ptr: int,
-    num_bytes: int,
+    mapped_bytes: int,
     align_granularity: int,
     max_chunk_bytes: int,
+    page_size: int = mmap.PAGESIZE,
 ) -> list[tuple[int, int]]:
-    if num_bytes <= 0:
-        raise ValueError("num_bytes must be positive")
     if max_chunk_bytes <= 0:
         raise ValueError("max_chunk_bytes must be positive")
 
-    step_align = math.lcm(mmap.PAGESIZE, max(1, align_granularity))
+    step_align = math.lcm(page_size, max(1, align_granularity))
     chunk = max(step_align, (max_chunk_bytes // step_align) * step_align)
     ranges: list[tuple[int, int]] = []
     offset = 0
-    while offset < num_bytes:
-        size = min(chunk, num_bytes - offset)
+    while offset < mapped_bytes:
+        size = min(chunk, mapped_bytes - offset)
         ranges.append((base_ptr + offset, size))
         offset += size
     return ranges
@@ -51,8 +57,10 @@ def _compute_register_ranges(
 class SharedPinnedBuffer:
     """Owns a shared mmap region and its CUDA page-locked registration for one worker process.
 
-    Takes ownership of `fd` and closes all resources in reverse order on `close()`:
-    `munlock -> cudaHostUnregister -> mmap.close() -> os.close(fd)`.
+    Auto-detects backing page size via `os.fstatvfs(fd).f_bsize` (4 KiB / 2 MiB / 1 GiB), aligns
+    HugeTLB mappings and `cudaHostRegister` chunks to the backing page boundary, skips redundant
+    `mlock` on HugeTLB pages (already non-swappable in Linux), and exposes the exact `[:num_bytes]`
+    logical slice. Closes all resources in reverse order on `close()`.
     """
 
     def __init__(
@@ -72,6 +80,8 @@ class SharedPinnedBuffer:
 
         self._fd = fd
         self._num_bytes = num_bytes
+        self._backing_page_size = mmap.PAGESIZE
+        self._mapped_bytes = num_bytes
         self._mm: Optional[mmap.mmap] = None
         self._base_ptr = 0
         self._registered_ranges: list[tuple[int, int]] = []
@@ -79,13 +89,25 @@ class SharedPinnedBuffer:
         self._tensor: Optional[torch.Tensor] = None
 
         try:
-            st_size = os.fstat(fd).st_size
-            if st_size < num_bytes:
-                raise RuntimeError(f"shared memory fd size ({st_size}) < requested num_bytes ({num_bytes})")
+            self._backing_page_size = _detect_backing_page_size(fd)
+            is_hugetlb = self._backing_page_size > mmap.PAGESIZE
+            if is_hugetlb:
+                self._mapped_bytes = (
+                    (num_bytes + self._backing_page_size - 1) // self._backing_page_size
+                ) * self._backing_page_size
 
-            self._mm = mmap.mmap(fd, num_bytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
-            if hasattr(self._mm, "madvise"):
-                self._mm.madvise(_MADV_POPULATE_WRITE, 0, num_bytes)
+            st_size = os.fstat(fd).st_size
+            if st_size < self._mapped_bytes:
+                raise RuntimeError(
+                    f"shared memory fd size ({st_size}) < required mapped_bytes ({self._mapped_bytes})"
+                )
+
+            self._mm = mmap.mmap(
+                fd,
+                self._mapped_bytes,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+            )
 
             probe = ctypes.c_char.from_buffer(self._mm)
             self._base_ptr = ctypes.addressof(probe)
@@ -94,7 +116,11 @@ class SharedPinnedBuffer:
             if register_cuda:
                 cudart = torch.cuda.cudart()
                 for addr, size in _compute_register_ranges(
-                    self._base_ptr, num_bytes, align_granularity, max_chunk_bytes
+                    self._base_ptr,
+                    self._mapped_bytes,
+                    align_granularity,
+                    max_chunk_bytes,
+                    page_size=self._backing_page_size,
                 ):
                     err = int(cudart.cudaHostRegister(addr, size, 0))
                     if err != 0:
@@ -103,12 +129,14 @@ class SharedPinnedBuffer:
                         )
                     self._registered_ranges.append((addr, size))
 
-                if _libc().mlock(self._base_ptr, num_bytes) != 0:
-                    err_no = ctypes.get_errno()
-                    raise OSError(err_no, f"mlock({num_bytes} bytes) failed: {os.strerror(err_no)}")
-                self._mlocked = True
+                # HugeTLB 页在 Linux 内核中天然不可换出，仅 4 KiB 常规页需要额外 mlock 防换出。
+                if not is_hugetlb:
+                    if _libc().mlock(self._base_ptr, self._mapped_bytes) != 0:
+                        err_no = ctypes.get_errno()
+                        raise OSError(err_no, f"mlock({self._mapped_bytes} bytes) failed: {os.strerror(err_no)}")
+                    self._mlocked = True
 
-            self._tensor = torch.frombuffer(self._mm, dtype=torch.uint8)
+            self._tensor = torch.frombuffer(self._mm, dtype=torch.uint8)[:num_bytes]
         except Exception:
             self.close()
             raise
@@ -130,8 +158,20 @@ class SharedPinnedBuffer:
         return self._num_bytes
 
     @property
+    def mapped_bytes(self) -> int:
+        return self._mapped_bytes
+
+    @property
+    def backing_page_size(self) -> int:
+        return self._backing_page_size
+
+    @property
     def is_cuda_registered(self) -> bool:
         return bool(self._registered_ranges)
+
+    @property
+    def is_mlocked(self) -> bool:
+        return self._mlocked
 
     @property
     def is_closed(self) -> bool:
@@ -141,9 +181,9 @@ class SharedPinnedBuffer:
         # 1. 先解除 PyTorch Tensor 对 mmap 缓冲区的引用，避免 mmap.close() 触发 BufferError。
         self._tensor = None
 
-        # 2. 逆序解钉：munlock -> cudaHostUnregister -> mmap.close -> close(fd)。
+        # 2. 逆序解钉：munlock（若曾 mlock）-> cudaHostUnregister -> mmap.close -> close(fd)。
         if self._mlocked:
-            _libc().munlock(self._base_ptr, self._num_bytes)
+            _libc().munlock(self._base_ptr, self._mapped_bytes)
             self._mlocked = False
 
         if self._registered_ranges:

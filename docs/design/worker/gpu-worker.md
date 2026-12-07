@@ -32,7 +32,7 @@ python/laoyao_infer/
 与 C++ [KVPoolBuilder](../../../csrc/engine/topology/kv_pool_builder.h) 严格 1:1 配合（[Engine 总览](../engine/engine.md)）：
 
 1. **阶段 1（`HandshakeProbe` 摸底）**：`worker_main` 绑卡并初始化 `distributed/` NCCL 组 → `ModelRunner` 通过 `models/` 建模型、`weights/` 加载并切分权重 → 扫描各层 `AttentionLayerBase` 按架构归并创建 `attention/` 各组后端 → 在 `ForwardContext(is_profile=True)` 下跳过 KV 跑 1 次最大预算 dummy forward 测出剩余显存 → 按各后端 `bytes_per_block` 折算 `available_blocks` 上报 `WorkerSpec`（配置了 `dram_kv_gb` / `dram_kv_blocks` 时一并上报配对的 `HostDRAM` `LocalPoolSpec`）。
-2. **阶段 2（`InitKV` → `InitAck` 分配与捕获）**：通过 `IpcSocket.recv_frame_with_fds()` 收到 C++ 对齐后的 `KVInitPlan` 及可选共享内存 `memfd` → 由 `kv_pool.KVPoolStore` 一次性完成本卡全部 `Layer-First` HBM 池分配与共享 DRAM 池 `mmap` + `MADV_POPULATE_WRITE` + `cudaHostRegister` + `mlock` → 逐组调用 `backend.init_pool(hbm_pool, ...)` 绑定零拷贝层视图与块表/状态表 → 若开启 CUDA Graph，在真实池上完成 warmup 与降序捕获 → 回复 `InitAck`。
+2. **阶段 2（`InitKV` → `InitAck` 分配与捕获）**：通过 `IpcSocket.recv_frame_with_fds()` 收到 C++ 对齐后的 `KVInitPlan` 及可选共享内存 `fd` → 由 `kv_pool.KVPoolStore` 一次性完成本卡全部 HBM 池分配与共享 DRAM 池映射钉页（细节见 [GPU / 共享 DRAM 物理 KV 池](kv-pool.md)）→ 逐组调用 `backend.init_pool(hbm_pool, ...)` 绑定零拷贝层视图与块表/状态表 → 若开启 CUDA Graph，在真实池上完成 warmup 与降序捕获 → 回复 `InitAck`。
 
 ## 子文档导航
 

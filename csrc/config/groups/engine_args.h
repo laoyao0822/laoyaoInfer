@@ -9,6 +9,13 @@ namespace laoyao::infer {
 
 class Options;
 
+// Host DRAM 共享内存大页粒度；开启大页时走 Linux HugeTLB，禁止静默降级回常规 4 KiB 页。
+enum class HugePageSize : std::size_t {
+    None = 0,
+    Size2MB = std::size_t{2} << 20,
+    Size1GB = std::size_t{1} << 30,
+};
+
 // Engine 与多卡 Python GPU Worker 启动配置；model_path 非空时主程序拉起完整推理引擎，留空走轻量无 Engine 模式。
 struct EngineArgs {
     std::string model_path = {};
@@ -18,6 +25,7 @@ struct EngineArgs {
     std::size_t max_blocks = 0;      // 0 表示按显存利用率自动探测。
     double dram_kv_gb = 0.0;         // 0 表示不创建 L2 共享 DRAM 池。
     std::size_t dram_kv_blocks = 0;  // 0 表示不额外限制 L2 块数上限（与 dram_kv_gb 均为 0 时关闭 L2）。
+    HugePageSize dram_kv_hugepage_size = HugePageSize::None;  // none / 2MB / 1GB。
     std::string dtype = {};         // 留空沿用模型默认精度。
     std::string cache_namespace = "default";
     std::string worker_python = "python3";

@@ -1,6 +1,7 @@
 #include "../scheduler/check.h"
 #include "engine/engine.h"
 #include "engine/worker_channel/ipc_worker_channel.h"
+#include "engine/worker_channel/shared_memory_region.h"
 #include "engine/worker_channel/wire_codec.h"
 #include "kv_manager/kv_manager.h"
 #include "request_service.grpc.pb.h"
@@ -10,12 +11,17 @@
 #include <grpcpp/create_channel.h>
 #include <grpcpp/security/credentials.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <array>
 #include <chrono>
 #include <csignal>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -521,61 +527,128 @@ void ipc_dp2_tp2_ep2_watermark_demote_closed_loop(const std::string& python_root
     CHECK(runtime.engine()->healthy());
 }
 
+void run_dp2_tp2_shm_zero_copy_case(const std::string& python_root, const std::string& worker_script,
+                                    const std::string& mode, std::size_t hugepage_bytes = 0) {
+    WorkerLaunchConfig cfg;
+    cfg.topology = ParallelTopology({.tp_size = 2, .dp_size = 2});
+    cfg.command = {"python3", worker_script};
+    cfg.env = {{"PYTHONPATH", python_root}, {"PYTHONDONTWRITEBYTECODE", "1"}, {"FAKE_WORKER_MODE", mode}};
+    cfg.dram_hugepage_bytes = hugepage_bytes;
+    cfg.handshake_timeout_ms = 10000;
+    cfg.shutdown_timeout_ms = 3000;
+
+    Engine engine(cfg.topology, std::make_unique<IpcWorkerChannel>(cfg),
+                  "ipc-" + mode + (hugepage_bytes > 0 ? "-huge" : ""));
+    const auto layout = engine.start();
+    CHECK(layout.pool_sizes == (std::vector<std::size_t>{16, 16, 16}));
+    CHECK(layout.pool_metas[1].tier == PoolTier::HostDRAM &&
+          layout.pool_metas[1].tp_shared == (mode == "dp2_shm_shared"));
+
+    KVManager kv(layout);
+    const std::vector<TokenId> pa{1, 2, 3, 4};
+    const std::vector<TokenId> pb{5, 6, 7, 8};
+    (void)kv.exchange(std::array{KVManager::Request{"A", pa}, KVManager::Request{"B", pb}});
+    CHECK(kv.prepare("A", 4, std::array<PoolId, 1>{0}));
+    CHECK(kv.prepare("B", 4, std::array<PoolId, 1>{2}));
+
+    // Step 1: 仅唤醒 DP0 (ranks 0, 1) 向各自映射的 memfd 写入特征字节。
+    engine.submit({.step_id = 1,
+                   .kind = StepKind::Prefill,
+                   .items = {{"A", 0, 4, true, {0}}},
+                   .new_requests = {{"A", pa, 4, {}}}},
+                  kv);
+    std::optional<StepResult> r1;
+    CHECK(wait_until([&] {
+        r1 = engine.poll_result();
+        return r1.has_value();
+    }));
+    CHECK(r1->step_id == 1 && !r1->items[0].failed);
+    std::this_thread::sleep_for(30ms);
+
+    // Step 2: 唤醒 DP1 (ranks 2, 3) 从共享 memfd 直接零拷贝读取并校验 DP0 写入的字节。
+    engine.submit({.step_id = 2,
+                   .kind = StepKind::Prefill,
+                   .items = {{"B", 0, 4, true, {1}}},
+                   .new_requests = {{"B", pb, 4, {}}}},
+                  kv);
+    std::optional<StepResult> r2;
+    CHECK(wait_until([&] {
+        r2 = engine.poll_result();
+        return r2.has_value();
+    }));
+    CHECK(r2->step_id == 2 && !r2->items[0].failed);
+    std::this_thread::sleep_for(30ms);
+    CHECK(engine.healthy());
+    engine.shutdown();
+}
+
 // 8. 真实 4 进程 memfd + SCM_RIGHTS 跨进程共享内存零拷贝测试（同时覆盖 tp_shared=true 与 tp_shared=false 跨 DP 分片共享）。
 void ipc_dp2_tp2_memfd_scm_rights_zero_copy_sharing(const std::string& python_root,
                                                     const std::string& worker_script) {
-    for (const std::string mode : {std::string("dp2_shm_shared"), std::string("dp2_shm_sharded")}) {
-        WorkerLaunchConfig cfg;
-        cfg.topology = ParallelTopology({.tp_size = 2, .dp_size = 2});
-        cfg.command = {"python3", worker_script};
-        cfg.env = {{"PYTHONPATH", python_root}, {"PYTHONDONTWRITEBYTECODE", "1"}, {"FAKE_WORKER_MODE", mode}};
-        cfg.handshake_timeout_ms = 10000;
-        cfg.shutdown_timeout_ms = 3000;
+    run_dp2_tp2_shm_zero_copy_case(python_root, worker_script, "dp2_shm_shared");
+    run_dp2_tp2_shm_zero_copy_case(python_root, worker_script, "dp2_shm_sharded");
+}
 
-        Engine engine(cfg.topology, std::make_unique<IpcWorkerChannel>(cfg), "ipc-" + mode);
-        const auto layout = engine.start();
-        CHECK(layout.pool_sizes == (std::vector<std::size_t>{16, 16, 16}));
-        CHECK(layout.pool_metas[1].tier == PoolTier::HostDRAM &&
-              layout.pool_metas[1].tp_shared == (mode == "dp2_shm_shared"));
+bool host_has_free_2mb_hugepages(std::size_t min_pages) {
+#ifdef __linux__
+    std::ifstream in("/proc/meminfo");
+    std::size_t huge_size_kb = 0;
+    std::size_t huge_free = 0;
+    std::string key;
+    while (in >> key) {
+        if (key == "Hugepagesize:") in >> huge_size_kb;
+        else if (key == "HugePages_Free:") in >> huge_free;
+        in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+    return huge_size_kb == 2048 && huge_free >= min_pages;
+#else
+    (void)min_pages;
+    return false;
+#endif
+}
 
-        KVManager kv(layout);
-        const std::vector<TokenId> pa{1, 2, 3, 4};
-        const std::vector<TokenId> pb{5, 6, 7, 8};
-        (void)kv.exchange(std::array{KVManager::Request{"A", pa}, KVManager::Request{"B", pb}});
-        CHECK(kv.prepare("A", 4, std::array<PoolId, 1>{0}));
-        CHECK(kv.prepare("B", 4, std::array<PoolId, 1>{2}));
+// 9. SharedMemoryRegion 多线程预触页、fail-fast 校验与 2MB HugeTLB（含 IPC 跨进程分发）测试。
+void shared_memory_region_prefault_and_hugetlb(const std::string& python_root, const std::string& worker_script) {
+    auto rejects_invalid_arg = [](auto&& fn) {
+        try {
+            fn();
+            return false;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    CHECK(rejects_invalid_arg([] { (void)SharedMemoryRegion::create("bad_zero", 0, 0); }));
+    CHECK(rejects_invalid_arg([] { (void)SharedMemoryRegion::create("bad_hp", 4096, std::size_t{4} << 20); }));
 
-        // Step 1: 仅唤醒 DP0 (ranks 0, 1) 向各自映射的 memfd 写入特征字节。
-        engine.submit({.step_id = 1,
-                       .kind = StepKind::Prefill,
-                       .items = {{"A", 0, 4, true, {0}}},
-                       .new_requests = {{"A", pa, 4, {}}}},
-                      kv);
-        std::optional<StepResult> r1;
-        CHECK(wait_until([&] {
-            r1 = engine.poll_result();
-            return r1.has_value();
-        }));
-        CHECK(r1->step_id == 1 && !r1->items[0].failed);
-        // 留短暂窗口确保非输出 rank 1 已完成写入（再唤醒 DP1 读验）。
-        std::this_thread::sleep_for(30ms);
+    ServerArgs sargs;
+    sargs.engine.model_path = "/tmp/fake-model";
+    sargs.engine.dram_kv_hugepage_size = HugePageSize::Size2MB;
+    CHECK(build_worker_launch_config(sargs).dram_hugepage_bytes == (std::size_t{2} << 20));
 
-        // Step 2: 唤醒 DP1 (ranks 2, 3) 从共享 memfd 直接零拷贝读取并校验 DP0 写入的字节。
-        engine.submit({.step_id = 2,
-                       .kind = StepKind::Prefill,
-                       .items = {{"B", 0, 4, true, {1}}},
-                       .new_requests = {{"B", pb, 4, {}}}},
-                      kv);
-        std::optional<StepResult> r2;
-        CHECK(wait_until([&] {
-            r2 = engine.poll_result();
-            return r2.has_value();
-        }));
-        CHECK(r2->step_id == 2 && !r2->items[0].failed);
-        // 再短等确认非输出 rank 3 未因校验失败抛异常退出。
-        std::this_thread::sleep_for(30ms);
-        CHECK(engine.healthy());
-        engine.shutdown();
+    // 80 MiB 超过 64 MiB 阈值，验证多线程预触页路径与首尾读写一致。
+    constexpr std::size_t kMultiThreadBytes = std::size_t{80} << 20;
+    auto reg4k = SharedMemoryRegion::create("laoyao_mt_4k", kMultiThreadBytes, 0);
+    CHECK(reg4k.fd() >= 0 && reg4k.num_bytes() == kMultiThreadBytes && reg4k.page_size() > 0);
+    void* p = ::mmap(nullptr, kMultiThreadBytes, PROT_READ | PROT_WRITE, MAP_SHARED, reg4k.fd(), 0);
+    CHECK(p != MAP_FAILED);
+    auto* bytes = static_cast<std::uint8_t*>(p);
+    CHECK(bytes[0] == 0 && bytes[kMultiThreadBytes - 1] == 0);
+    bytes[0] = 0x5A;
+    bytes[kMultiThreadBytes - 1] = 0xA5;
+    CHECK(bytes[0] == 0x5A && bytes[kMultiThreadBytes - 1] == 0xA5);
+    CHECK(::munmap(p, kMultiThreadBytes) == 0);
+
+    // 宿主机预留有空闲 2MB HugeTLB 时，覆盖非对齐向上取整、fstatvfs 页粒度与 4 进程 SCM_RIGHTS 零拷贝共享。
+    if (host_has_free_2mb_hugepages(4)) {
+        constexpr std::size_t k2MB = std::size_t{2} << 20;
+        auto reg2m = SharedMemoryRegion::create("laoyao_huge2m", std::size_t{3} << 20, k2MB);
+        CHECK(reg2m.fd() >= 0 && reg2m.num_bytes() == (std::size_t{4} << 20) && reg2m.page_size() == k2MB);
+        struct stat st{};
+        CHECK(::fstat(reg2m.fd(), &st) == 0 && static_cast<std::size_t>(st.st_size) == (std::size_t{4} << 20));
+        struct statvfs vfs{};
+        CHECK(::fstatvfs(reg2m.fd(), &vfs) == 0 && static_cast<std::size_t>(vfs.f_bsize) == k2MB);
+
+        run_dp2_tp2_shm_zero_copy_case(python_root, worker_script, "dp2_shm_shared", k2MB);
     }
 }
 
@@ -594,5 +667,6 @@ int main(int argc, char** argv) {
     ipc_dp2_tp2_ep2_instance_runtime_end_to_end_grpc_and_monitor(python_root, worker_script);
     ipc_dp2_tp2_ep2_watermark_demote_closed_loop(python_root, worker_script);
     ipc_dp2_tp2_memfd_scm_rights_zero_copy_sharing(python_root, worker_script);
+    shared_memory_region_prefault_and_hugetlb(python_root, worker_script);
     return 0;
 }

@@ -23,6 +23,7 @@ struct WorkerLaunchConfig {
     ParallelTopology topology{};
     std::vector<std::string> command;  // 例如 {"python3", "/path/to/worker.py"}
     std::vector<std::pair<std::string, std::string>> env = {};
+    std::size_t dram_hugepage_bytes = 0;  // 0 走常规 4 KiB 页；2 MiB / 1 GiB 走 Linux HugeTLB。
     int handshake_timeout_ms = 30000;
     int shutdown_timeout_ms = 3000;
 };

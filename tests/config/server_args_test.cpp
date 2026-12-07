@@ -39,8 +39,9 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(defaults.monitor == (MonitorArgs{"", true}));
     CHECK(defaults.engine.model_path.empty() && defaults.engine.page_size == 16 &&
           defaults.engine.gpu_memory_utilization == 0.85 && defaults.engine.dram_kv_gb == 0.0 &&
-          defaults.engine.dram_kv_blocks == 0 && defaults.engine.cache_namespace == "default" &&
-          defaults.engine.handshake_timeout_ms == 600000 && defaults.engine.shutdown_timeout_ms == 20000);
+          defaults.engine.dram_kv_blocks == 0 && defaults.engine.dram_kv_hugepage_size == HugePageSize::None &&
+          defaults.engine.cache_namespace == "default" && defaults.engine.handshake_timeout_ms == 600000 &&
+          defaults.engine.shutdown_timeout_ms == 20000);
     CHECK(defaults.kv_manager == KVManagerArgs{});
     CHECK(!defaults.kv_manager.enable_watermark && defaults.kv_manager.hbm_high_watermark == 0.85 &&
           defaults.kv_manager.hbm_low_watermark == 0.75 && defaults.kv_manager.max_demote_per_step == 32 &&
@@ -59,8 +60,9 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(configured.engine.model_path == "/models/llama" && configured.engine.page_size == 8 &&
           configured.engine.gpu_memory_utilization == 0.75 && configured.engine.max_model_len == 4096 &&
           configured.engine.max_blocks == 128 && configured.engine.dram_kv_gb == 32.5 &&
-          configured.engine.dram_kv_blocks == 512 && configured.engine.dtype == "bfloat16" &&
-          configured.engine.cache_namespace == "llama-prod" && configured.engine.master_port == 29600);
+          configured.engine.dram_kv_blocks == 512 && configured.engine.dram_kv_hugepage_size == HugePageSize::Size2MB &&
+          configured.engine.dtype == "bfloat16" && configured.engine.cache_namespace == "llama-prod" &&
+          configured.engine.master_port == 29600);
     CHECK(configured.kv_manager == (KVManagerArgs{true, 0.80, 0.60, 0.88, 0.70, 16, 32}));
     CHECK(parse({"infer", "--config", grouped_path}).listen_address == "127.0.0.1:7001");
     const auto overridden = parse({"infer", "--listen", "[::1]:9001", "--role", "prefill",
@@ -68,7 +70,7 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
                                    "--max_batch_size=32", "--max_in_flight_steps=3",
                                    "--tp_size=8", "--pp_size=1", "--monitor_address=0.0.0.0:9191",
                                    "--enable_metrics=true", "--model_path=/tmp/override", "--page_size=32",
-                                   "--dram_kv_gb=16", "--dram_kv_blocks=256",
+                                   "--dram_kv_gb=16", "--dram_kv_blocks=256", "--dram_kv_hugepage_size=1GB",
                                    "--enable_watermark=false", "--hbm_high_watermark=0.90", "--max_demote_per_step=8",
                                    "--config", config_path});
     CHECK(overridden.listen_address == "[::1]:9001");
@@ -80,7 +82,10 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(overridden.parallel == (ParallelArgs{8, 1, 1, 2, 8}));
     CHECK(overridden.monitor == (MonitorArgs{"0.0.0.0:9191", true}));
     CHECK(overridden.engine.model_path == "/tmp/override" && overridden.engine.page_size == 32 &&
-          overridden.engine.dram_kv_gb == 16.0 && overridden.engine.dram_kv_blocks == 256);
+          overridden.engine.dram_kv_gb == 16.0 && overridden.engine.dram_kv_blocks == 256 &&
+          overridden.engine.dram_kv_hugepage_size == HugePageSize::Size1GB);
+    CHECK(parse({"infer", "--config", config_path, "--dram_kv_hugepage_size=none"}).engine.dram_kv_hugepage_size ==
+          HugePageSize::None);
     CHECK(!overridden.kv_manager.enable_watermark && overridden.kv_manager.hbm_high_watermark == 0.90 &&
           overridden.kv_manager.hbm_low_watermark == 0.60 && overridden.kv_manager.max_demote_per_step == 8);
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "other"}); }));
@@ -98,6 +103,7 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--gpu_memory_utilization=1.5"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--gpu_memory_utilization=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dram_kv_gb=-1"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dram_kv_hugepage_size=4MB"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--master_port=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--handshake_timeout_ms=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--hbm_low_watermark=0.9", "--hbm_high_watermark=0.8"}); }));

@@ -1,6 +1,24 @@
 #include "config/groups/engine_args.h"
 #include "config/options.h"
 
+namespace YAML {
+
+template <>
+struct convert<laoyao::infer::HugePageSize> {
+    static bool decode(const Node& node, laoyao::infer::HugePageSize& value) {
+        using Size = laoyao::infer::HugePageSize;
+        if (!node.IsScalar()) return false;
+        const auto& s = node.Scalar();
+        if (s == "none") value = Size::None;
+        else if (s == "2MB") value = Size::Size2MB;
+        else if (s == "1GB") value = Size::Size1GB;
+        else return false;
+        return true;
+    }
+};
+
+}  // namespace YAML
+
 namespace laoyao::infer {
 
 void register_engine_args(Options& options, EngineArgs& args) {
@@ -11,6 +29,7 @@ void register_engine_args(Options& options, EngineArgs& args) {
     options.add_arg("engine", "max_blocks", args.max_blocks);
     options.add_arg("engine", "dram_kv_gb", args.dram_kv_gb);
     options.add_arg("engine", "dram_kv_blocks", args.dram_kv_blocks);
+    options.add_arg("engine", "dram_kv_hugepage_size", args.dram_kv_hugepage_size);
     options.add_arg("engine", "dtype", args.dtype);
     options.add_arg("engine", "cache_namespace", args.cache_namespace);
     options.add_arg("engine", "worker_python", args.worker_python);

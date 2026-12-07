@@ -507,6 +507,8 @@ def test_shared_pinned_dram_kv_pool_and_model_runner(model_dir: Path, ref_a: lis
 
             assert dram.data.shape == (num_layers, dram_blocks, page_bytes) and dram.page_offset == 0
             assert dram.is_cuda_registered, "HostDRAM pool must be cudaHostRegister pinned"
+            assert dram._shared_buf is not None and dram._shared_buf.backing_page_size == py_mmap.PAGESIZE
+            assert dram._shared_buf.is_mlocked, "4 KiB HostDRAM pool must be mlocked"
 
             # 用真实异步 DMA 拷贝 GPU 页到 pinned HostDRAM，再经 peer_fd 独立 mmap 验证零拷贝可见性。
             pattern = torch.arange(page_bytes, dtype=torch.uint8, device=device)
@@ -579,6 +581,105 @@ def test_shared_pinned_dram_kv_pool_and_model_runner(model_dir: Path, ref_a: lis
     print("[PASS] Layer-First KVPoolStore + memfd/mmap/cudaHostRegister/mlock + ModelRunner shared DRAM init")
 
 
+def _host_free_2mb_hugepages() -> int:
+    try:
+        info = {}
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in ("Hugepagesize:", "HugePages_Free:"):
+                    info[parts[0]] = int(parts[1])
+        return info.get("HugePages_Free:", 0) if info.get("Hugepagesize:") == 2048 else 0
+    except OSError:
+        return 0
+
+
+def test_hugetlb_2mb_shared_pinned_kv_pool() -> None:
+    """Verify 2MB HugeTLB auto-detection, non-2MB-aligned logical tail slicing, chunked cudaHostRegister, and cleanup."""
+    import mmap as py_mmap
+    from laoyao_infer.kv_pool import SharedPinnedBuffer
+
+    if _host_free_2mb_hugepages() < 4:
+        print("[SKIP] 2MB HugeTLB test requires >= 4 free 2MB hugepages")
+        return
+
+    MFD_HUGETLB = 0x0004
+    MFD_HUGE_2MB = 21 << 26
+    HUGE_2MB = 2 << 20
+
+    device = torch.device("cuda", 0)
+    # 故意构造非 2MB 整除的逻辑大小：2 layers × 24 blocks × 64 KiB = 3 MiB，底层 HugeTLB 向上对齐至 4 MiB。
+    num_layers = 2
+    dram_blocks = 24
+    page_bytes = 64 << 10
+    logical_bytes = num_layers * dram_blocks * page_bytes  # 3 MiB
+    mapped_bytes = 4 << 20  # 4 MiB (2 × 2 MiB hugepages)
+
+    fd = os.memfd_create("laoyao_huge2m_gpu_test", os.MFD_CLOEXEC | MFD_HUGETLB | MFD_HUGE_2MB)
+    os.ftruncate(fd, mapped_bytes)
+    peer_fd = os.dup(fd)
+    try:
+        init_plan = KVInitPlan(
+            rank=0,
+            cache_namespace="gpu-pool-huge2m",
+            page_size=4,
+            pools=[
+                LocalPoolAllocation(0, 4, PoolTier.DEVICE_HBM, num_layers * page_bytes, -1),
+                LocalPoolAllocation(1, dram_blocks, PoolTier.HOST_DRAM, num_layers * page_bytes, 0),
+            ],
+        )
+        specs = {
+            0: PoolLayoutSpec(0, num_layers, page_bytes),
+            1: PoolLayoutSpec(1, num_layers, page_bytes),
+        }
+        store = KVPoolStore.allocate(init_plan, specs, device, [fd], register_cuda=True)
+        try:
+            hbm = store.get(0)
+            dram = store.get(1)
+            assert dram.data.shape == (num_layers, dram_blocks, page_bytes)
+            assert dram.data.numel() == logical_bytes
+            assert dram.is_cuda_registered
+            assert dram._shared_buf is not None
+            assert dram._shared_buf.backing_page_size == HUGE_2MB
+            assert dram._shared_buf.mapped_bytes == mapped_bytes
+            assert not dram._shared_buf.is_mlocked, "HugeTLB pages must skip redundant mlock"
+
+            # 写逻辑尾部最后一块 (layer=1, block=23)，验证跨 2MB 页界与非对齐尾部的异步 DMA 与 peer 零拷贝可见性。
+            pattern = (torch.arange(page_bytes, dtype=torch.int64, device=device) % 251).to(torch.uint8)
+            hbm.data[1, 2].copy_(pattern)
+            dram.data[1, dram_blocks - 1].copy_(hbm.data[1, 2], non_blocking=True)
+            torch.cuda.synchronize(device)
+
+            peer_mm = py_mmap.mmap(
+                peer_fd, mapped_bytes, flags=py_mmap.MAP_SHARED, prot=py_mmap.PROT_READ | py_mmap.PROT_WRITE
+            )
+            try:
+                peer_t = torch.frombuffer(peer_mm, dtype=torch.uint8)[:logical_bytes].view(
+                    num_layers, dram_blocks, page_bytes
+                )
+                assert torch.equal(peer_t[1, dram_blocks - 1], pattern.cpu())
+                del peer_t
+            finally:
+                peer_mm.close()
+        finally:
+            store.close()
+    finally:
+        os.close(peer_fd)
+
+    # 额外验证多段分块 cudaHostRegister（max_chunk_bytes=2 MiB 拆成两段 2 MiB 注册并逆序解注册）。
+    fd2 = os.memfd_create("laoyao_huge2m_chunk_test", os.MFD_CLOEXEC | MFD_HUGETLB | MFD_HUGE_2MB)
+    os.ftruncate(fd2, mapped_bytes)
+    buf = SharedPinnedBuffer(fd2, logical_bytes, align_granularity=page_bytes, max_chunk_bytes=HUGE_2MB)
+    try:
+        assert buf.backing_page_size == HUGE_2MB and buf.mapped_bytes == mapped_bytes
+        assert buf.tensor.numel() == logical_bytes and len(buf._registered_ranges) == 2
+        assert not buf.is_mlocked
+    finally:
+        buf.close()
+        assert buf.is_closed
+    print("[PASS] 2MB HugeTLB SharedPinnedBuffer + non-aligned tail slicing + chunked cudaHostRegister + DMA")
+
+
 def test_cpp_e2e_binary(cpp_bin: Path, model_dir: Path, ref_a: list[int], ref_b: list[int]) -> None:
     expected_a = ",".join(str(x) for x in ref_a[:6])
     expected_b = ",".join(str(x) for x in ref_b[:5])
@@ -621,6 +722,7 @@ def main() -> int:
         test_single_gpu_model_runner(model_dir, ref_a, ref_b)
         test_sharded_tied_bias_checkpoint(tmp_root)
         test_shared_pinned_dram_kv_pool_and_model_runner(model_dir, ref_a)
+        test_hugetlb_2mb_shared_pinned_kv_pool()
         test_tp2_model_runner(model_dir, ref_a, ref_b)
         if args.cpp_e2e_bin is not None:
             test_cpp_e2e_binary(args.cpp_e2e_bin, model_dir, ref_a, ref_b)
