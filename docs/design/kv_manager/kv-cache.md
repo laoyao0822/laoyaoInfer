@@ -30,8 +30,8 @@ flowchart TD
 
 | 类别 | 接口 | 职责 |
 | --- | --- | --- |
-| **只读查询** | `capacities()` / `search()` / `find_request()` | 读取各池容量、近似前缀命中长度与单条请求真实块表（Engine 据此按 rank 生成增量） |
-| **批量交接** | `exchange(requests, completions, released, migrations, plan_watermark)` | 调度边界依次结算 `PendingKV` 与 `MigrationLease` 回报、释放退出请求、为新请求匹配前缀入表与登记生产目标，并按需执行水位 Drop 与颁发新 `MigrationLease` |
+| **只读查询** | `capacities()` / `search()` / `prefix_hits_by_pools()` / `find_request()` | 读取各池容量、近似前缀命中长度、按候选存储池集合（`PoolId` 视角，不感知计算域）统计的连续可恢复前缀命中（不加 pin、不污染 LRU）与单条请求真实块表 |
+| **批量交接** | `exchange(requests, completions, released, migrations, plan_watermark)` | 调度边界依次结算 `PendingKV` 与 `MigrationLease` 回报、释放退出请求、为新请求匹配前缀入表（支持可选 `allowed_pools` 仅复用全部物理页均落在指定池集合内的槽位，与 `prepare(..., target_pools)` 纯存储视角一致）与登记生产目标，并按需执行水位 Drop 与颁发新 `MigrationLease` |
 | **备齐显存** | `prepare(request_id, target_tokens, target_pools)` | 同步已就绪异步段，按组件向显式指定的目标存储池（`target_pools`，留空默认仅各组 `DeviceHBM` 池，不误领共享 DRAM）算净缺口，余量不足时按目标 `PoolId` 经 `EvictionPolicy` 精准淘汰兜底再跨池原子领页；仍不足返回 `false` 且不改账本（`KVManager` 保持纯存储视角，不感知计算落点） |
 | **确认发布** | `confirm(request_id, confirmed_inputs)` | GPU 回报后将新写满整页（Full/SWA）自动发布进 `PrefixManager`，再裁剪 SWA 出窗老页与 KDA 只读初态快照 |
 

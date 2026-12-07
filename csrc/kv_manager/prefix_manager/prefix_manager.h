@@ -48,7 +48,12 @@ public:
     // 直接登记完整资源（至少包含一页物理位置），pin 与淘汰都可取回同一份物理位置。
     [[nodiscard]] bool publish(const BlockHashChain& chain, PrefixResource resource);
     // 返回严格超过 min_tokens 的最长可恢复前缀 token 数，并保护恢复所需的资源；未超过时返回空匹配。
-    [[nodiscard]] PrefixMatch match_and_pin(const BlockHashChain& chain, std::size_t min_tokens = 0);
+    // 可选 allowed_pools 限制仅接受全部物理页均落在该存储池集合内的槽位。
+    [[nodiscard]] PrefixMatch match_and_pin(const BlockHashChain& chain, std::size_t min_tokens = 0,
+                                            std::span<const PoolId> allowed_pools = {});
+    // 单次持锁按多个候选存储池集合并行统计各自已发布且可恢复的连续前缀长度（不加 pin、不刷新 LRU）。
+    [[nodiscard]] std::vector<std::size_t> match_tokens_by_pools(
+        const BlockHashChain& chain, std::span<const std::span<const PoolId>> pool_sets) const;
     // 保护键对应的已发布槽位，缺失时返回空凭据。
     [[nodiscard]] PrefixPin pin_ready(const PrefixKey& key);
     // 为后台原地迁址锁定一个当前无 pin 的已发布槽位（不刷新 LRU 访问时间）；缺失或已有活跃 pin 返回空凭据。

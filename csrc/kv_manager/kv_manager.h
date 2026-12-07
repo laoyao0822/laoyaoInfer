@@ -29,6 +29,7 @@ public:
 
     // 按实例 KV 布局初始化前缀索引、多级物理池及组-池映射；observer 留空时零监控开销。
     explicit KVManager(KVLayout layout, KVObserver* observer = nullptr);
+    [[nodiscard]] std::size_t page_size() const { return empty_chain_.page_size(); }
     // 控制线程读取容量快照，数组下标即 PoolId。
     [[nodiscard]] std::vector<PoolCapacity> capacities() const { return allocator_.capacities(); }
     // 读取各物理池静态元信息（PoolTier、所属域、配对降级池与 TP 共享标记）。
@@ -37,6 +38,9 @@ public:
     // 按输入顺序返回近似前缀长度。可由控制线程或外部路由线程并发调用，不阻塞主流程。
     [[nodiscard]] std::vector<kv::SearchResult> search(std::span<const Request> requests,
                                                        bool include_potential = false) const;
+    // 单次哈希计算与单次短锁，按候选存储池集合（纯 PoolId 视角）返回各自已发布且可恢复的连续前缀 token 数（不加 pin、不刷 LRU）。
+    [[nodiscard]] std::vector<std::size_t> prefix_hits_by_pools(
+        std::span<const std::int32_t> token_ids, std::span<const std::span<const PoolId>> pool_sets) const;
     // 按序结算 PendingKV 与 MigrationLease 回报、释放退出请求、成批匹配前缀入表，并按需执行水位 Drop 与颁发新迁址租约。
     [[nodiscard]] BatchResult exchange(std::span<const Request> requests = {},
                                        std::span<const Completion> completions = {},

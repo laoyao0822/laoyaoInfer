@@ -1,0 +1,49 @@
+#include "scheduler/routing/domain_placement.h"
+
+#include <stdexcept>
+
+namespace laoyao::infer {
+
+DomainPlacement::DomainPlacement(std::size_t dp_size, std::span<const PoolMeta> pool_metas) : hbm_pools_(dp_size) {
+    if (dp_size == 0) throw std::invalid_argument("DomainPlacement dp_size must be positive");
+
+    for (std::size_t p = 0; p < pool_metas.size(); ++p) {
+        if (pool_metas[p].tier != PoolTier::DeviceHBM) continue;
+        if (pool_metas[p].domain_id >= dp_size) {
+            throw std::out_of_range("DeviceHBM pool domain_id exceeds dp_size");
+        }
+        hbm_pools_[pool_metas[p].domain_id].push_back(p);
+    }
+
+    if (dp_size > 1 && !pool_metas.empty()) {
+        for (std::size_t dp = 0; dp < dp_size; ++dp) {
+            if (hbm_pools_[dp].empty()) {
+                throw std::invalid_argument("multi-DP domain has no DeviceHBM pool configured");
+            }
+        }
+    }
+
+    hbm_pool_views_.reserve(dp_size);
+    for (const auto& pools : hbm_pools_) hbm_pool_views_.emplace_back(pools);
+}
+
+void DomainPlacement::bind(const std::string& request_id, std::size_t domain_id) {
+    if (domain_id >= hbm_pools_.size()) throw std::out_of_range("DomainPlacement domain_id out of range");
+    if (!by_request_.emplace(request_id, domain_id).second) {
+        throw std::logic_error("request already bound to a DP domain: " + request_id);
+    }
+}
+
+void DomainPlacement::unbind(const std::string& request_id) { by_request_.erase(request_id); }
+
+std::optional<std::size_t> DomainPlacement::domain_of(const std::string& request_id) const {
+    const auto it = by_request_.find(request_id);
+    return it == by_request_.end() ? std::nullopt : std::optional<std::size_t>{it->second};
+}
+
+std::span<const PoolId> DomainPlacement::hbm_pools(std::size_t domain_id) const {
+    if (domain_id >= hbm_pools_.size()) throw std::out_of_range("DomainPlacement domain_id out of range");
+    return hbm_pools_[domain_id];
+}
+
+}  // namespace laoyao::infer

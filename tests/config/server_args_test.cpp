@@ -72,6 +72,7 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--tp_size", "0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--pp_size", "0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--ep_size", "0"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dp_size=2", "--ep_size=1"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role", "other"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--listen="}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--unknown", "value"}); }));

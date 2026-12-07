@@ -1,0 +1,36 @@
+#pragma once
+
+#include "kv_manager/types/physical_page.h"
+
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace laoyao::infer {
+
+// 维护活跃请求到 DP 计算域的粘性绑定，并预计算各 DP 域的 DeviceHBM 池清单（供按域前缀探测与 KV 分配 O(1) 复用）。
+class DomainPlacement {
+public:
+    explicit DomainPlacement(std::size_t dp_size = 1, std::span<const PoolMeta> pool_metas = {});
+    DomainPlacement(const DomainPlacement&) = delete;
+    DomainPlacement& operator=(const DomainPlacement&) = delete;
+
+    void bind(const std::string& request_id, std::size_t domain_id);
+    void unbind(const std::string& request_id);
+    [[nodiscard]] std::optional<std::size_t> domain_of(const std::string& request_id) const;
+
+    [[nodiscard]] std::size_t dp_size() const noexcept { return hbm_pools_.size(); }
+    [[nodiscard]] std::size_t bound_count() const noexcept { return by_request_.size(); }
+    [[nodiscard]] std::span<const PoolId> hbm_pools(std::size_t domain_id) const;
+    [[nodiscard]] std::span<const std::span<const PoolId>> all_hbm_pools() const noexcept { return hbm_pool_views_; }
+
+private:
+    std::vector<std::vector<PoolId>> hbm_pools_;
+    std::vector<std::span<const PoolId>> hbm_pool_views_;
+    std::unordered_map<std::string, std::size_t> by_request_;
+};
+
+}  // namespace laoyao::infer

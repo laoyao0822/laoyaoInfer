@@ -4,6 +4,16 @@
 #include <utility>
 
 namespace laoyao::infer {
+namespace {
+
+void validate_runtime_parallel(const ParallelArgs& parallel) {
+    validate_parallel_args(parallel);
+    if (parallel.dp_size > 1 && parallel.ep_size == 1) {
+        throw std::invalid_argument("multi-DP requires ep_size > 1 (EP lockstep)");
+    }
+}
+
+}  // namespace
 
 InstanceRuntime::InstanceRuntime(ServerArgs args, KVManager* kv_manager)
     : args_(std::move(args)),
@@ -11,8 +21,9 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, KVManager* kv_manager)
       server_(io_),
       monitor_(args_.parallel.dp_size, args_.monitor.enable_metrics),
       kv_manager_(kv_manager) {
+    validate_runtime_parallel(args_.parallel);
     SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
-    scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs);
+    scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size);
     sync_monitor();
 }
 
@@ -24,6 +35,7 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, std::unique_ptr<WorkerChannel>
       monitor_(args_.parallel.dp_size, args_.monitor.enable_metrics),
       engine_(std::make_unique<Engine>(ParallelTopology(args_.parallel), std::move(worker_channel),
                                        std::move(cache_namespace), std::move(planner_factory), &monitor_)) {
+    validate_runtime_parallel(args_.parallel);
     engine_->set_wakeup([this] {
         if (!engine_->worker_healthy()) monitor_.set_healthy(false);
         wakeup_.notify();
@@ -44,7 +56,7 @@ void InstanceRuntime::start_engine() {
         SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
         owned_kv_manager_ = std::make_unique<KVManager>(std::move(layout), kv_obs);
         kv_manager_ = owned_kv_manager_.get();
-        scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs);
+        scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size);
         sync_monitor();
     }
 }
@@ -90,9 +102,9 @@ bool InstanceRuntime::drive_once() {
     bool progressed = drain_engine_results();
     if (stop_if_unhealthy()) return true;
     if (!scheduler_) return progressed;
-    if (!engine_) return scheduler_->step().has_value() || progressed;
+    if (!engine_) return scheduler_->step(monitor_.domains()).has_value() || progressed;
 
-    while (auto plan = scheduler_->step()) {
+    while (auto plan = scheduler_->step(monitor_.domains())) {
         engine_->submit(*plan, *kv_manager_);
         progressed = true;
         if (stop_if_unhealthy()) return true;
@@ -129,7 +141,7 @@ void InstanceRuntime::run() {
         (void)drain_engine_results();
         engine_->shutdown();
     } else if (scheduler_) {
-        (void)scheduler_->step();
+        (void)scheduler_->step(monitor_.domains());
     }
     sync_monitor();
     if (monitor_http_) monitor_http_->stop();

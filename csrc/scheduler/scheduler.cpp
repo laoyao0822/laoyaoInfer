@@ -11,13 +11,14 @@
 namespace laoyao::infer {
 
 Scheduler::Scheduler(RequestIO& request_io, SchedulerArgs args, InstanceRole role, KVManager* kv_manager,
-                     SchedulerObserver* observer)
+                     SchedulerObserver* observer, std::size_t dp_size)
     : request_io_(request_io),
       args_(args),
       role_(role),
       kv_manager_(kv_manager),
       observer_(observer),
-      policy_(role, args.schedule_policy) {
+      policy_(role, args.schedule_policy),
+      router_(role, args.dp_balance_policy, dp_size, kv_manager ? kv_manager->pool_metas() : std::span<const PoolMeta>{}) {
     validate_scheduler_args(args_);
 }
 
@@ -31,10 +32,11 @@ std::vector<std::string> Scheduler::take_finished_request_ids() {
     return std::exchange(pending_finished_, {});
 }
 
-std::optional<StepPlan> Scheduler::step() {
+std::optional<StepPlan> Scheduler::step(std::span<const DomainLoad> domain_loads) {
+    router_.validate_loads(domain_loads);
     const auto step_id = next_step_id_++;
     take_inbound(step_id);
-    retire_and_admit();
+    retire_and_admit(domain_loads);
     if (!kv_manager_ || in_flight_.step_count() >= args_.max_in_flight_steps) return std::nullopt;
     return build_step_plan(step_id);
 }
@@ -71,9 +73,9 @@ void Scheduler::take_inbound(std::uint64_t step_id) {
     }
 }
 
-void Scheduler::retire_and_admit() {
+void Scheduler::retire_and_admit(std::span<const DomainLoad> domain_loads) {
     std::vector<std::string> released;
-    std::vector<KVManager::Request> kv_requests;
+    std::vector<const ActiveRequest*> waiting_kv;
     for (auto& [id, request] : active_requests_) {
         if (request.stopping()) {
             if (in_flight_.has_in_flight(id)) continue;
@@ -114,14 +116,19 @@ void Scheduler::retire_and_admit() {
                     released.push_back(id);
                 }
             } else if (kv_manager_) {
-                kv_requests.push_back({id, request.input().prompt_token_ids});
+                waiting_kv.push_back(&request);
             }
         }
     }
 
     for (const auto& id : released) {
+        router_.unbind(id);
         if (dispatched_requests_.erase(id) > 0) pending_finished_.push_back(id);
     }
+
+    auto kv_requests = kv_manager_ && !waiting_kv.empty()
+                           ? router_.route_waiting(std::move(waiting_kv), domain_loads, *kv_manager_)
+                           : std::vector<KVManager::Request>{};
 
     if (kv_manager_ && (!kv_requests.empty() || !released.empty())) {
         const auto batch = kv_manager_->exchange(kv_requests, {}, released);
@@ -152,32 +159,42 @@ void Scheduler::retire_and_admit() {
 }
 
 std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id) {
-    std::vector<Candidate> candidates;
+    const auto dp_size = router_.dp_size();
+    std::vector<std::vector<Candidate>> candidates_by_domain(dp_size);
     const auto chunk_limit = std::min(args_.chunked_prefill_size, args_.max_batch_tokens);
+    bool any_candidate = false;
     for (const auto& [id, request] : active_requests_) {
         if (request.stopping() || in_flight_.is_draining(id)) continue;
         const auto state = request.state();
         const auto prompt_size = request.input().prompt_token_ids.size();
         const auto begin = in_flight_.submitted_end(id, request.confirmed_kv_tokens());
+        const auto dp = router_.domain_of(id).value_or(0);
         if (role_ == InstanceRole::Prefill) {
             if ((state != RequestState::Ready && state != RequestState::Prompt) || begin >= prompt_size) continue;
-            candidates.push_back({request, begin, std::min(prompt_size, begin + chunk_limit)});
+            candidates_by_domain[dp].push_back({request, begin, std::min(prompt_size, begin + chunk_limit)});
+            any_candidate = true;
         } else {
             if (state != RequestState::Ready && state != RequestState::Decode) continue;
             const auto max_end = prompt_size + request.input().max_new_tokens;
             if (begin >= max_end) continue;
-            candidates.push_back({request, begin, max_end});
+            candidates_by_domain[dp].push_back({request, begin, max_end});
+            any_candidate = true;
         }
     }
-    if (candidates.empty()) return std::nullopt;
+    if (!any_candidate) return std::nullopt;
 
     StepPlan plan{step_id, role_ == InstanceRole::Prefill ? StepKind::Prefill : StepKind::Decode, {}};
-    for (const auto& item : policy_.select_batch(candidates, {args_.max_batch_size, args_.max_batch_tokens})) {
-        const auto& req = item.request.get();
-        const auto& id = req.input().request_id;
-        if (!kv_manager_->prepare(id, item.end)) break;
-        const bool sample = role_ == InstanceRole::Decode || item.end == req.input().prompt_token_ids.size();
-        plan.items.push_back({id, item.begin, item.end, sample});
+    for (std::size_t dp = 0; dp < dp_size; ++dp) {
+        if (candidates_by_domain[dp].empty()) continue;
+        const auto target_pools = router_.target_pools(dp);
+        for (const auto& item :
+             policy_.select_batch(candidates_by_domain[dp], {args_.max_batch_size, args_.max_batch_tokens})) {
+            const auto& req = item.request.get();
+            const auto& id = req.input().request_id;
+            if (!kv_manager_->prepare(id, item.end, target_pools)) break;
+            const bool sample = role_ == InstanceRole::Decode || item.end == req.input().prompt_token_ids.size();
+            plan.items.push_back({id, item.begin, item.end, sample, {dp}});
+        }
     }
     if (plan.items.empty()) return std::nullopt;
 
@@ -217,18 +234,17 @@ void Scheduler::confirm_kv(const ActiveRequest& request, std::size_t confirmed_e
 
 SchedulerLoad Scheduler::load() const {
     SchedulerLoad out;
-    std::size_t running_reqs = 0;
-    std::size_t running_tokens = 0;
-    for (const auto& [_, req] : active_requests_) {
+    out.domain_activity.assign(router_.dp_size(), {0, 0});
+    for (const auto& [id, req] : active_requests_) {
         if (req.state() == RequestState::Waiting) {
             ++out.waiting_requests;
         } else {
-            ++running_reqs;
-            running_tokens += req.input().prompt_token_ids.size() + req.generated_tokens().size();
+            const auto dp = router_.domain_of(id).value_or(0);
+            ++out.domain_activity[dp].first;
+            out.domain_activity[dp].second += req.input().prompt_token_ids.size() + req.generated_tokens().size();
         }
     }
     out.active_requests = active_requests_.size();
-    out.domain_activity.push_back({running_reqs, running_tokens});
     return out;
 }
 

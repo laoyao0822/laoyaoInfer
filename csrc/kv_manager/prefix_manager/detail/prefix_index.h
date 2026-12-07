@@ -40,8 +40,9 @@ struct PrefixIndex {
     // 在索引锁内登记已校验的资源，返回实际槽位及是否接收了新引用。
     std::pair<PrefixSlot*, bool> insert_slot(const BlockHash& hash, PrefixResource resource,
                                              const BlockHash* parent = nullptr);
-    // 调用方持有索引锁。返回最长可恢复路径，缺失的条目在对应页保留空位。
-    std::vector<PrefixEntry*> match_path(std::span<const BlockHash> hashes);
+    // 调用方持有索引锁。返回最长可恢复路径；allowed_pools 非空时仅接受全部物理页均落在该集合内的槽位。
+    std::vector<PrefixEntry*> match_path(std::span<const BlockHash> hashes,
+                                         std::span<const PoolId> allowed_pools = {});
     // 根据组件规则同步槽位在淘汰策略中的可淘汰状态。
     void sync_evictable(PrefixSlot& slot);
     // 为一个已发布槽位增加持有引用，按需通知淘汰策略发生访问。

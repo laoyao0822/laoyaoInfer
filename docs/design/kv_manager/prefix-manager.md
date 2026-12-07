@@ -21,7 +21,7 @@
 ## 匹配边界
 
 - 跨请求共享只索引**完整页**（例如每页 4 个 token、`confirmed_end = 7` 时最多共享前 4 个 token，尾页由原请求自用或随 P/D 交接传递）。[请求进度与 KV 范围](../scheduler/request/request.md#进度归属)
-- `match_and_pin(chain, min_tokens)` 沿哈希链找到**所有必需组均可恢复的最远页末**；仅在命中长度严格大于 `min_tokens` 时一次性保护全部所需资源，避免无增长时重复加/解 pin。
+- `match_and_pin(chain, min_tokens, allowed_pools)` 沿哈希链找到**所有必需组均可恢复的最远页末**；仅在命中长度严格大于 `min_tokens` 时一次性保护全部所需资源，避免无增长时重复加/解 pin。多池场景可传入可选 `allowed_pools`（仅允许全部物理页落在该池集合内的槽位），在纯 `PoolId` 视角下杜绝跨池错配；同时提供只读 `match_tokens_by_pools(chain, pool_sets)` 在单次持锁下按多个候选 `PoolId` 集合并行统计可恢复连续前缀长度（支持单池探测、单域多池与 L1+L2 联合探测），不加 pin 且不刷新 LRU。
 - 例如页长 4、SWA 窗口 8：恢复到位置 16 需要保护前 4 页 Full、覆盖 `[8, 16)` 的 2 页 SWA 和位置 16 的 KDA 快照——即使更早的 SWA 页已淘汰、位置 12 无 KDA 快照，依然可命中 16。
 
 ## 操作语义与分级水位驱逐

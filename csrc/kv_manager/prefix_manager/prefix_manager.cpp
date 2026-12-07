@@ -53,14 +53,30 @@ std::pair<PrefixSlot*, bool> PrefixIndex::insert_slot(const BlockHash& hash, Pre
     return {&slot, true};
 }
 
+namespace {
+
+bool all_pages_in_pools(std::span<const PhysicalPage> pages, std::span<const PoolId> allowed_pools) {
+    return !pages.empty() && std::ranges::all_of(pages, [allowed_pools](const PhysicalPage& p) {
+               return std::ranges::find(allowed_pools, p.pool_id) != allowed_pools.end();
+           });
+}
+
+}  // namespace
+
 // 沿哈希链找到所有组都能恢复的最远页末，返回截至该位置的条目序列。
-std::vector<PrefixEntry*> PrefixIndex::match_path(std::span<const BlockHash> hashes) {
+std::vector<PrefixEntry*> PrefixIndex::match_path(std::span<const BlockHash> hashes,
+                                                  std::span<const PoolId> allowed_pools) {
     std::vector<PrefixEntry*> path;
     PrefixLength length(groups, page_size);
     for (const auto& hash : hashes) {
         auto it = entries.find(hash);
         auto* entry = it == entries.end() ? nullptr : &it->second;
-        if (!length.append([entry](std::size_t g) { return entry && entry->slots[g].key; })) break;
+        if (!length.append([&](std::size_t g) {
+                if (!entry || !entry->slots[g].key) return false;
+                return allowed_pools.empty() || all_pages_in_pools(entry->slots[g].resource.pages, allowed_pools);
+            })) {
+            break;
+        }
         path.push_back(entry);
     }
     path.resize(length.matched_pages());
@@ -192,10 +208,11 @@ bool PrefixManager::publish(const BlockHashChain& chain, PrefixResource resource
 }
 
 // 在同一把索引锁内匹配最长可恢复前缀，仅在严格超过 min_tokens 时取得所需槽位引用。
-PrefixMatch PrefixManager::match_and_pin(const BlockHashChain& chain, std::size_t min_tokens) {
+PrefixMatch PrefixManager::match_and_pin(const BlockHashChain& chain, std::size_t min_tokens,
+                                         std::span<const PoolId> allowed_pools) {
     auto& index = *index_;
     std::lock_guard lock(index.mutex);
-    const auto path = index.match_path(chain.pages());
+    const auto path = index.match_path(chain.pages(), allowed_pools);
     const auto matched_tokens = path.size() * index.page_size;
     if (matched_tokens <= min_tokens) return {};
 
@@ -206,6 +223,43 @@ PrefixMatch PrefixManager::match_and_pin(const BlockHashChain& chain, std::size_
     }
     pin.acquire(index_);
     return {matched_tokens, std::move(pin)};
+}
+
+std::vector<std::size_t> PrefixManager::match_tokens_by_pools(
+    const BlockHashChain& chain, std::span<const std::span<const PoolId>> pool_sets) const {
+    const auto n = pool_sets.size();
+    std::vector<std::size_t> hits(n, 0);
+    if (n == 0 || chain.pages().empty()) return hits;
+
+    auto& index = *index_;
+    std::vector<detail::PrefixLength> lengths;
+    lengths.reserve(n);
+    for (std::size_t k = 0; k < n; ++k) lengths.emplace_back(index.groups, index.page_size);
+    std::vector<std::uint8_t> alive(n, 1);
+    std::size_t active = n;
+
+    {
+        std::lock_guard lock(index.mutex);
+        for (const auto& hash : chain.pages()) {
+            const auto it = index.entries.find(hash);
+            const auto* entry = it == index.entries.end() ? nullptr : &it->second;
+            for (std::size_t k = 0; k < n; ++k) {
+                if (!alive[k]) continue;
+                const auto allowed = pool_sets[k];
+                const bool ok = lengths[k].append([&](std::size_t g) {
+                    return entry && entry->slots[g].key && detail::all_pages_in_pools(entry->slots[g].resource.pages, allowed);
+                });
+                if (!ok) {
+                    alive[k] = 0;
+                    --active;
+                }
+            }
+            if (active == 0) break;
+        }
+    }
+
+    for (std::size_t k = 0; k < n; ++k) hits[k] = lengths[k].matched_pages() * index.page_size;
+    return hits;
 }
 
 // 只查指定哈希的组槽，并在索引锁内取得引用。

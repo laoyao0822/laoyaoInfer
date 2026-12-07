@@ -5,11 +5,13 @@
 
 ## 模块边界与配置
 
-`DpLoadBalancer` 与 [SchedulingPolicy](scheduling-policy.md) 对称，专注**新请求入域选址**；请求绑定后的粘性归属与各域 HBM 池清单由后续 `DomainPlacement` 维护：
+`DpLoadBalancer` 与 [SchedulingPolicy](scheduling-policy.md) 对称，专注**新请求入域选址**；同目录下的 **`DomainPlacement`** 负责维护请求入域后的粘性归属与各 DP 域的 `DeviceHBM` 池清单：
 
 ```text
 csrc/scheduler/routing/
-└── dp_load_balancer.{h,cpp}   # 纯路由算法：RoundRobin / LeastLoaded / PrefixAffinity + 批量虚拟负载投影
+├── dp_load_balancer.{h,cpp}   # 纯路由算法：RoundRobin / LeastLoaded / PrefixAffinity + 批量虚拟负载投影
+├── domain_placement.{h,cpp}   # 请求 ↔ DP 域粘性账本 + 启动期预计算各域 DeviceHBM 池清单
+└── dp_router.{h,cpp}          # 组合入口：编排 Waiting 批量前缀探测、选域绑定与目标池查询（供 Scheduler 单行调用）
 ```
 
 ```mermaid
@@ -97,4 +99,12 @@ public:
 
 下一条同批请求立即看到前一条带来的负载变化，确保同批突发流量均匀打散至各 DP 域。
 
-[负载均衡接口](../../../csrc/scheduler/routing/dp_load_balancer.h) · [负载均衡实现](../../../csrc/scheduler/routing/dp_load_balancer.cpp) · [单步调度](scheduler-step.md) · [选批策略](scheduling-policy.md) · [运行态观测](../monitor/instance-monitor.md) · [启动配置](../config/server-args.md)
+## 粘性放置与分域 HBM 池映射（`DomainPlacement`）
+
+`DpLoadBalancer` 只决定**新请求进哪个 DP 域**；选定后由 `DomainPlacement` 托管全生命周期绑定关系：
+
+1. **启动期预计算各域 HBM 池**：扫描 `KVManager::pool_metas()` 提取每个 `dp ∈ [0, dp_size)` 对应的全部 `DeviceHBM` `PoolId` 列表；多 DP（`dp_size > 1`）场景若任一域缺失 HBM 池直接 fail-fast 抛错。
+2. **请求粘性账本**：`bind(request_id, domain_id)` 登记落点（拒绝重复绑定与越界 `domain_id`），Chunked Prefill 续块、Decode 多步与 `Waiting` 未就绪重试均通过 `domain_of(request_id)` 沿用原域；请求退场时 `unbind(request_id)` 释放。
+3. **O(1) 池清单查询与分域负载统计**：`build_step_plan()` 按域调用 `KVManager::prepare(id, end, placement.hbm_pools(dp))`；`Scheduler::load()` 按 `domain_of()` 精确填充每个 DP 域的 `domain_activity[dp]` 反馈给 `InstanceMonitor`。
+
+[负载均衡接口](../../../csrc/scheduler/routing/dp_load_balancer.h) · [负载均衡实现](../../../csrc/scheduler/routing/dp_load_balancer.cpp) · [域放置接口](../../../csrc/scheduler/routing/domain_placement.h) · [路由入口](../../../csrc/scheduler/routing/dp_router.h) · [单步调度](scheduler-step.md) · [选批策略](scheduling-policy.md) · [运行态观测](../monitor/instance-monitor.md) · [启动配置](../config/server-args.md)

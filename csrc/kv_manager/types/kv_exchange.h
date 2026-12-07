@@ -13,11 +13,13 @@
 
 namespace laoyao::infer::kv {
 
-// search() 只读取 token_ids。exchange() 按请求 ID 登记前缀和目标，两个 span 在调用期间有效。
+// search() 只读取 token_ids。exchange() 按请求 ID 登记前缀和目标，各 span 在调用期间有效。
 struct Request {
     std::string request_id;
     std::span<const std::int32_t> token_ids;
     std::span<const PendingKV::Target> targets{};  // 留空时只匹配可恢复前缀。
+    // 可选：限制前缀复用仅接受全部物理页均落在该存储池集合内的槽位；留空表示不限制。
+    std::span<const PoolId> allowed_pools{};
 };
 
 // 一条查询可恢复的前缀长度，单位为 token。

@@ -169,9 +169,26 @@ std::vector<kv::SearchResult> KVManager::search(std::span<const Request> request
     return results;
 }
 
+std::vector<std::size_t> KVManager::prefix_hits_by_pools(std::span<const std::int32_t> token_ids,
+                                                         std::span<const std::span<const PoolId>> pool_sets) const {
+    for (const auto pools : pool_sets) {
+        for (const PoolId p : pools) {
+            if (p >= allocator_.pool_count()) throw std::out_of_range("pool_id out of range in prefix_hits_by_pools");
+        }
+    }
+    if (pool_sets.empty()) return {};
+    if (token_ids.size() < empty_chain_.page_size()) return std::vector<std::size_t>(pool_sets.size(), 0);
+    auto chain = empty_chain_;
+    chain.extend(token_ids);
+    return prefixes_.match_tokens_by_pools(chain, pool_sets);
+}
+
 // 输入只追加。预先检查可以让整批无效申请在接收任何物理页回报之前返回。
 void KVManager::validate_requests(std::span<const Request> requests, std::span<const std::string> released) const {
     for (const auto& request : requests) {
+        for (const PoolId p : request.allowed_pools) {
+            if (p >= allocator_.pool_count()) throw std::out_of_range("allowed_pool out of range");
+        }
         if (std::ranges::find(released, request.request_id) == released.end()) {
             if (auto local = requests_.find(request.request_id); local != requests_.end()) {
                 if (request.token_ids.size() / empty_chain_.page_size() < local->second.chain.pages().size()) {
@@ -215,7 +232,8 @@ KVManager::Grant KVManager::acquire(const Request& request) {
     local.chain.extend(request.token_ids);
     auto& grant = local.grant;
     if (grant.matched_tokens < local.chain.pages().size() * local.chain.page_size()) {
-        if (auto match = prefixes_.match_and_pin(local.chain, grant.matched_tokens); match.matched_tokens > 0) {
+        if (auto match = prefixes_.match_and_pin(local.chain, grant.matched_tokens, request.allowed_pools);
+            match.matched_tokens > 0) {
             if (observer_ && match.matched_tokens > grant.matched_tokens) {
                 observer_->on_prefix_hit(match.matched_tokens - grant.matched_tokens);
             }

@@ -553,6 +553,60 @@ void release_and_reuse_request_id() {
     CHECK(replacement->produces(0));
 }
 
+// 验证纯 PoolId 视角的 prefix_hits_by_pools（含单域多池 Hybrid Full+SWA）与 allowed_pools 隔离，不发生跨池错配。
+void prefix_hits_by_pools_and_allowed_pools_isolation() {
+    // 域 0 占池 {0 (Full), 1 (SWA)}，域 1 占池 {2 (Full), 3 (SWA)}。
+    KVLayout layout{
+        .page_size = 4,
+        .cache_namespace = "pool-filter",
+        .groups = {CacheGroup::full(), CacheGroup::swa(4)},
+        .pool_sizes = {8, 8, 8, 8},
+        .group_pools = {{0, 2}, {1, 3}},
+        .pool_metas = {
+            {.tier = PoolTier::DeviceHBM, .domain_id = 0},
+            {.tier = PoolTier::DeviceHBM, .domain_id = 0},
+            {.tier = PoolTier::DeviceHBM, .domain_id = 1},
+            {.tier = PoolTier::DeviceHBM, .domain_id = 1},
+        },
+    };
+    KVManager manager(std::move(layout));
+    const auto head8 = std::span(tokens).first(8);
+    const std::array<PoolId, 2> pools_d0{0, 1};
+    const std::array<PoolId, 2> pools_d1{2, 3};
+    const std::array<PoolId, 1> only_p0{0};
+
+    // 请求 A 在池集合 {0, 1} 写满并确认前 8 个 token。
+    (void)manager.exchange(std::array{Request{"A", head8, {}, pools_d0}});
+    CHECK(manager.prepare("A", 8, pools_d0));
+    manager.confirm("A", head8);
+
+    // 探测：{0, 1} 完整命中 8 tokens；单池 {0} 缺 SWA 组返回 0；{2, 3} 无命中返回 0。
+    const std::array<std::span<const PoolId>, 3> sets{pools_d0, pools_d1, only_p0};
+    CHECK(manager.prefix_hits_by_pools(head8, sets) == (std::vector<std::size_t>{8, 0, 0}));
+
+    // 越界 pool_id 直接 fail-fast。
+    const std::array<PoolId, 1> bad_pool{9};
+    bool threw = false;
+    try {
+        (void)manager.prefix_hits_by_pools(head8, std::array<std::span<const PoolId>, 1>{bad_pool});
+    } catch (const std::out_of_range&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // allowed_pools = {0, 1} 精准复用池 {0, 1} 的 8 tokens；allowed_pools = {2, 3} 隔离为 0 并可在 {2, 3} 干净重算。
+    const auto g0 = manager.exchange(std::array{Request{"B0", head8, {}, pools_d0}}).grants.front();
+    CHECK(g0.matched_tokens == 8);
+    const auto* kv0 = manager.find_request("B0");
+    CHECK(kv0 && kv0->groups[0].slot(0).front().pool_id == 0 && kv0->groups[1].slot(1).front().pool_id == 1);
+
+    const auto g1 = manager.exchange(std::array{Request{"B1", head8, {}, pools_d1}}).grants.front();
+    CHECK(g1.matched_tokens == 0);
+    CHECK(manager.prepare("B1", 8, pools_d1));
+    const auto* kv1 = manager.find_request("B1");
+    CHECK(kv1 && kv1->groups[0].slot(0).front().pool_id == 2 && kv1->groups[1].slot(0).front().pool_id == 3);
+}
+
 }  // namespace
 
 // 从 Scheduler 视角验证请求级分配/确认/复用/裁剪/释放闭环，以及批量租约交接与查询。
@@ -567,4 +621,5 @@ int main() {
     hybrid_slots_and_cascade_failure();
     search_ready_and_potential_prefixes();
     release_and_reuse_request_id();
+    prefix_hits_by_pools_and_allowed_pools_isolation();
 }
