@@ -9,7 +9,7 @@
 
 1. **取件**：调用一次 `request_io.take_for_step(step_id)` 取得本轮入站快照，按序登记新提交（初始 `WAITING`）与取消意图；同批提交后立刻取消且无在途步时直接确认取消并清理。
 2. **退场释放、前缀准入与水位驱逐**：将已停止或 P 侧交接完成且在途归零的请求经 `KVManager::exchange(..., released)` 释放资源并移出活跃表；为新到的 `WAITING` 请求查询全局 `PrefixManager`（覆盖各域 HBM 与整机共享 DRAM）匹配已有 KV 存储位置；若 Prefill 命中 L2 DRAM 或他域 HBM 前缀，经 `PendingKV` 登记唯一生产者以随路驱动 per-layer 搬运至目标计算域的 HBM；同时由 `KVManager`/`EvictionPolicy` 按水位触发冷页 Demote/Drop 计划。
-3. **选批、确定计算落点与备齐 KV**：未满在途上限时，经 `SchedulingPolicy::select_batch()` 选批，并为每条入选请求确定本步的**计算落点（`compute_domains`，按 Step 可变：短请求按前缀亲和与负载派发单 DP 域，超长请求可动态合并多域走 Dynamic CP）**与本步写入的**目标存储池（`target_pools`）**，顺序调用 `KVManager::prepare(..., target_pools)` 补齐目标存储槽位，登记在途后返回 `StepPlan`（非 EP 时各 DP 域按各自在途深度独立推进互不阻塞；开启 MoE EP 锁步时一步排齐全部 DP 域并为空闲域触发 `Dummy`）。
+3. **选批、确定计算落点与备齐 KV**：未满在途上限时，经 [DP 负载均衡](dp-load-balancer.md) 与 `SchedulingPolicy::select_batch()` 确定落点与批次，为每条入选请求确定本步的**计算落点（`compute_domains`，按 Step 可变：短请求按前缀亲和与负载派发单 DP 域，超长请求可动态合并多域走 Dynamic CP）**与本步写入的**目标存储池（`target_pools`）**，顺序调用 `KVManager::prepare(..., target_pools)` 补齐目标存储槽位，登记在途后返回 `StepPlan`（非 EP 时各 DP 域按各自在途深度独立推进互不阻塞；开启 MoE EP 锁步时一步排齐全部 DP 域并为空闲域触发 `Dummy`）。
 
 GPU 执行第 N 步 forward 期间，控制线程可为第 N+1 步取件和组批；依赖可由设备按序满足时提前提交，需要 CPU 确认依赖的请求留到后续轮次，其他就绪请求继续组批。
 

@@ -20,6 +20,7 @@ add_subdirectory(csrc/scheduler/request/request_io/server)
 add_library(laoyao_scheduler STATIC
     csrc/scheduler/scheduler.cpp
     csrc/scheduler/batching/scheduling_policy.cpp
+    csrc/scheduler/routing/dp_load_balancer.cpp
     csrc/scheduler/in_flight_steps.cpp
 )
 target_link_libraries(laoyao_scheduler PUBLIC laoyao_request laoyao_kv_manager)
@@ -66,6 +67,10 @@ if(BUILD_TESTING)
     add_executable(scheduling_policy_test tests/scheduler/batching/scheduling_policy_test.cpp)
     target_link_libraries(scheduling_policy_test PRIVATE laoyao_scheduler)
     add_test(NAME scheduler.scheduling_policy COMMAND scheduling_policy_test)
+
+    add_executable(dp_load_balancer_test tests/scheduler/routing/dp_load_balancer_test.cpp)
+    target_link_libraries(dp_load_balancer_test PRIVATE laoyao_scheduler)
+    add_test(NAME scheduler.dp_load_balancer COMMAND dp_load_balancer_test)
 
     add_executable(in_flight_steps_test tests/scheduler/in_flight_steps_test.cpp)
     target_link_libraries(in_flight_steps_test PRIVATE laoyao_scheduler)

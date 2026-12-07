@@ -24,6 +24,7 @@ flowchart TD
 | **runtime** | [instance-runtime.md](runtime/instance-runtime.md) | 实例模块装配、多源粘性唤醒循环与优雅停机顺序 |
 | **monitor** | [instance-monitor.md](monitor/instance-monitor.md) | 实例运行态观测：采集分层、热负载 `LoadSnapshot` 与可观测 `MetricsSnapshot` 分离发布 |
 | **scheduler** | [scheduler-step.md](scheduler/scheduler-step.md) | 单步调度主流程、组批取页与双步重叠时序 |
+| | [dp-load-balancer.md](scheduler/dp-load-balancer.md) | 多 DP 域负载均衡策略（前缀亲和 / 最小负载 / 轮询）与同批虚拟负载防惊群 |
 | | [scheduling-policy.md](scheduler/scheduling-policy.md) | 选批接口与动态截短 FCFS 策略 |
 | | [step-plan.md](scheduler/step-plan.md) | 逻辑 `StepPlan`/`StepResult` 与 `InFlightSteps` 在途追踪 |
 | | [request.md](scheduler/request/request.md) | `ActiveRequest` 生命周期状态机与进度归属 |

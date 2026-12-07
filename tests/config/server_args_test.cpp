@@ -30,6 +30,7 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(defaults.listen_address == "127.0.0.1:50051");
     CHECK(defaults.role == InstanceRole::Prefill);
     CHECK(defaults.scheduler.schedule_policy == SchedulePolicyKind::Fcfs);
+    CHECK(defaults.scheduler.dp_balance_policy == DpBalancePolicy::PrefixAffinity);
     CHECK(defaults.scheduler.max_batch_size == 128);
     CHECK(defaults.scheduler.max_batch_tokens == 16384);
     CHECK(defaults.scheduler.chunked_prefill_size == 16384);
@@ -40,6 +41,7 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(configured.listen_address == "127.0.0.1:0");
     CHECK(configured.role == InstanceRole::Decode);
     CHECK(configured.scheduler.schedule_policy == SchedulePolicyKind::Fcfs);
+    CHECK(configured.scheduler.dp_balance_policy == DpBalancePolicy::LeastLoaded);
     CHECK(configured.scheduler.max_batch_size == 64);
     CHECK(configured.scheduler.max_batch_tokens == 4096);
     CHECK(configured.scheduler.chunked_prefill_size == 2048);
@@ -48,17 +50,20 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(configured.monitor == (MonitorArgs{"127.0.0.1:9090", false}));
     CHECK(parse({"infer", "--config", grouped_path}).listen_address == "127.0.0.1:7001");
     const auto overridden = parse({"infer", "--listen", "[::1]:9001", "--role", "prefill",
-                                   "--schedule_policy=fcfs", "--max_batch_size=32", "--max_in_flight_steps=3",
+                                   "--schedule_policy=fcfs", "--dp_balance_policy=round_robin",
+                                   "--max_batch_size=32", "--max_in_flight_steps=3",
                                    "--tp_size=8", "--pp_size=1", "--monitor_address=0.0.0.0:9191",
                                    "--enable_metrics=true", "--config", config_path});
     CHECK(overridden.listen_address == "[::1]:9001");
     CHECK(overridden.role == InstanceRole::Prefill);
     CHECK(overridden.scheduler.schedule_policy == SchedulePolicyKind::Fcfs);
+    CHECK(overridden.scheduler.dp_balance_policy == DpBalancePolicy::RoundRobin);
     CHECK(overridden.scheduler.max_batch_size == 32);
     CHECK(overridden.scheduler.max_in_flight_steps == 3);
     CHECK(overridden.parallel == (ParallelArgs{8, 1, 1, 2, 8}));
     CHECK(overridden.monitor == (MonitorArgs{"0.0.0.0:9191", true}));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "other"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dp_balance_policy", "invalid"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "fcfs-maxbatch"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--max_batch_size", "0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--max_batch_tokens", "0"}); }));

@@ -8,9 +8,11 @@ namespace laoyao::infer {
 class Options;
 
 enum class SchedulePolicyKind { Fcfs };
+enum class DpBalancePolicy { PrefixAffinity, LeastLoaded, RoundRobin };
 
 struct SchedulerArgs {
     SchedulePolicyKind schedule_policy = SchedulePolicyKind::Fcfs;
+    DpBalancePolicy dp_balance_policy = DpBalancePolicy::PrefixAffinity;
     std::size_t max_batch_size = 128;
     std::size_t max_batch_tokens = 16384;
     std::size_t chunked_prefill_size = 16384;
