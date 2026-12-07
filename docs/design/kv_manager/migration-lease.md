@@ -24,7 +24,7 @@
 | `migration_id()` | 公开只读 | 实例内单调递增的唯一迁址编号，可直接作为 `StepPlan` / `ExecutionPlan` / `WorkerOutput` 的 `transfer_id` |
 | `state()` | 公开只读 | `Pending`（搬运在途）/ `Committed`（已原子切址落账）/ `Aborted`（已取消或回滚） |
 | `key()` | 公开只读 | 被迁址槽位的 `PrefixKey{hash, group_id}` |
-| `src_pages()` / `dst_pages()` | 公开只读 | 源物理页列表与已预领的目标物理页列表；`Scheduler` 仅关注编号、状态与池/页数做带宽限流，`Engine`（`MigrationPlanner`）据此生成各 rank 拷贝指令 |
+| `src_pages()` / `dst_pages()` | 公开只读 | 源物理页列表与已预领的目标物理页列表；`Scheduler` 仅通过 `MigrationTracker` 托管不透明租约句柄（不读取物理页号），`Engine` 侧专门的 `KvTransferPlanner` 据此结合 `PoolBindingTable` 与 `tp_shared` 生成各 rank 物理 `KVTransferOp`。[KvTransferPlanner](../engine/kv-transfer-planner.md) · [StepPlan](../scheduler/step-plan.md) |
 | `src_pin_`（不刷 LRU） | 私有 | 通过 `PrefixManager::pin_for_migration()` 取得，锁住源槽位防止中途被删或重复选中，但**不触发 `on_access()`**，避免把冷页错误刷新为最热 LRU 时间戳 |
 | 回滚弱引用（`weak_ptr`） | 私有 | 指向 `KVManager` 持有的回收桥接对象；租约比 `KVManager` 活得更久时弱引用自然失效，析构绝不悬空 |
 

@@ -21,7 +21,7 @@ csrc/config/
     └── parallel_args.{h,cpp}    # 多模块共享的并行配置
 ```
 
-每组头文件用普通 C++ 结构体声明字段与默认值，配套 `.cpp` 实现注册和校验；新增字段只改所属组。其中 `engine` 分组（[engine_args.h](../../../csrc/config/groups/engine_args.h)）承接 `model_path`、`page_size`、`gpu_memory_utilization`、`max_model_len`、`max_blocks`、`dtype`、`cache_namespace` 及多卡 Python Worker 启动参数（`worker_python` / `master_addr` / `master_port` / `handshake_timeout_ms` / `shutdown_timeout_ms`）：`model_path` 非空时主程序自动经 `build_worker_launch_config()` 拉起完整 GPU Engine，留空保留轻量无 Engine 模式。
+每组头文件用普通 C++ 结构体声明字段与默认值，配套 `.cpp` 实现注册和校验；新增字段只改所属组。其中 `engine` 分组（[engine_args.h](../../../csrc/config/groups/engine_args.h)）承接 `model_path`、`page_size`、`gpu_memory_utilization`、`max_model_len`、`max_blocks`、`dtype`、`cache_namespace` 及多卡 Python Worker 启动参数（`worker_python` / `master_addr` / `master_port` / `handshake_timeout_ms` / `shutdown_timeout_ms`）：`model_path` 非空时主程序自动经 `build_worker_launch_config()` 拉起完整 GPU Engine，留空保留轻量无 Engine 模式；`kv_manager` 分组承接 `enable_watermark` 与分级水位配置（`hbm_high/low_watermark`、`dram_high/low_watermark`、`max_demote_per_step`、`max_drop_per_step`），开启时为 `KVLayout` 装配 `WatermarkLruPolicy` 驱动 L1↔L2 迁址闭环。
 
 ## 解析与取用
 

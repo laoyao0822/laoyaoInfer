@@ -16,7 +16,7 @@
 
 ## 按 rank 块表增量与规划流水线（`KvDeltaPlanner`）
 
-`KVManager` 仅在 `RequestKV` 中维护权威当前块表，不跟踪各 rank 同步进度；`StepPlanPipeline`（`csrc/engine/planner/`）按序调用已挂载的 `StepPlanner`，由 `KvDeltaPlanner` 维护每条请求在各 rank 上已下发的槽位游标并提取类型安全的 KV 增量，最终冻结为每 rank 的 `ExecutionPlan`：[KvDeltaPlanner 与流水线](kv-delta-planner.md) · [请求账本](../kv_manager/request-kv.md) · [StepPlan 与在途追踪](../scheduler/step-plan.md)
+`KVManager` 仅在 `RequestKV` 中维护权威当前块表，不跟踪各 rank 同步进度；`StepPlanPipeline`（`csrc/engine/planner/`）按三阶段顺序调用已挂载的 `StepPlanner`，由 `KvDeltaPlanner` 提取 KV 增量、`KvTransferPlanner` 翻译本地池间搬运，最终冻结为每 rank 的 `ExecutionPlan`：[StepPlanPipeline](step-plan-pipeline.md) · [KvDeltaPlanner](kv-delta-planner.md) · [KvTransferPlanner](kv-transfer-planner.md) · [请求账本](../kv_manager/request-kv.md) · [StepPlan 与在途追踪](../scheduler/step-plan.md)
 
 1. **首次入场（`new_requests`）**：该 rank 尚未见过该 `request_id`，下发完整初态（`prompt_token_ids`、生成与采样参数、本 rank 所属池的完整初始本地页号列表及 `[begin, end)` / `sample`）。
 2. **续步增量（`cached_requests`）**：仅对比上次游标提取新增部分：

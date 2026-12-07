@@ -31,7 +31,9 @@ flowchart TD
 | | [request-io.md](scheduler/request/request-io.md) | gRPC `RequestServer` 与 `RequestIO` 双向收发队列 |
 | **engine** | [engine.md](engine/engine.md) | 多卡执行协调、两阶段 `KVLayout` 握手、拓扑分区与 MTP 回包规整 |
 | | [execution-plan.md](engine/execution-plan.md) | 握手/增量 `ExecutionPlan` 协议与 `WorkerChannel` 边界 |
-| | [kv-delta-planner.md](engine/kv-delta-planner.md) | `StepPlanner` 流水线、`KvDeltaPlanner` 游标差量与 Full/SWA/KDA 增量规则 |
+| | [step-plan-pipeline.md](engine/step-plan-pipeline.md) | `StepPlanPipeline` 编排框架与 `PlannerPhase` 三阶段约束（`Topology`/`Resource`/`ExecutionMeta`） |
+| | [kv-delta-planner.md](engine/kv-delta-planner.md) | `KvDeltaPlanner` 游标差量与 Full/SWA/KDA 三类缓存组增量规则 |
+| | [kv-transfer-planner.md](engine/kv-transfer-planner.md) | `KvTransferPlanner` 本地池间搬运规划、`tp_shared` 单写者去重与回执协同 |
 | **worker** | [gpu-worker.md](worker/gpu-worker.md) | Python GPU Worker 总览、模块分层、无环边界与两阶段显存握手 |
 | | [attention-cache.md](worker/attention-cache.md) | 按模型架构拆 `attention/`、GPU KV/State 池、块表/状态表与共享前缀 |
 | | [plan-execution.md](worker/plan-execution.md) | `RequestSlots`、5 扁平张量、`ForwardContext` 与 `ExecutionPlan` 显式同步 |
