@@ -17,6 +17,7 @@ csrc/config/
     ├── kv_manager_args.{h,cpp}
     ├── kv_transfer_args.{h,cpp}
     ├── engine_args.{h,cpp}
+    ├── monitor_args.{h,cpp}     # 旁路 HTTP 监控地址与指标开关
     └── parallel_args.{h,cpp}    # 多模块共享的并行配置
 ```
 

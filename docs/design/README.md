@@ -12,6 +12,7 @@ flowchart TD
     RT --> ENG["engine · Engine / ExecutionPlan / WorkerChannel"]
     ENG -.只读块表.-> KV
     ENG <--> WK["worker · Python GPU Worker / attention / models"]
+    RT --> MON["monitor · InstanceMonitor (热负载快照 / 旁路指标)"]
     RT --> XFER["kv_transfer（待接入）· 跨节点 KV 搬运"]
 ```
 
@@ -21,6 +22,7 @@ flowchart TD
 | --- | --- | --- |
 | **config** | [server-args.md](config/server-args.md) | 启动参数分组定义、CLI/YAML/ENV 解析与兼容性校验 |
 | **runtime** | [instance-runtime.md](runtime/instance-runtime.md) | 实例模块装配、多源粘性唤醒循环与优雅停机顺序 |
+| **monitor** | [instance-monitor.md](monitor/instance-monitor.md) | 实例运行态观测：采集分层、热负载 `LoadSnapshot` 与可观测 `MetricsSnapshot` 分离发布 |
 | **scheduler** | [scheduler-step.md](scheduler/scheduler-step.md) | 单步调度主流程、组批取页与双步重叠时序 |
 | | [scheduling-policy.md](scheduler/scheduling-policy.md) | 选批接口与动态截短 FCFS 策略 |
 | | [step-plan.md](scheduler/step-plan.md) | 逻辑 `StepPlan`/`StepResult` 与 `InFlightSteps` 在途追踪 |

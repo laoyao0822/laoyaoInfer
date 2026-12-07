@@ -56,4 +56,4 @@ flowchart TD
 
 - **异步回包与多 DP 聚合（`result/StepResultCollector`）**：各 DP 域的 `output_rank(dp)`（末 PP stage、CP=0、TP=0）完成 D2H 拷贝后经 `WorkerChannel` 回传 `WorkerOutput`，触发 `WakeupSignal::notify()` 唤醒 `InstanceRuntime`；`StepResultCollector` 为每个在途步记录本步实际参与计算的 `expected_output_ranks`，按 `(step_id, rank)` 暂存并在队首步的全部参与域回包齐备后，统一合并所有 `items`（保持 `StepPlan::items` 顺序）与 `completed_transfers`，完成协议校验后按提交顺序交回 `StepResult`。
 - **MTP 与 Grammar 落点**：MTP 的 `1 + K` Verify 与 Draft 留在末 PP stage GPU 端完成，`Engine` 负责将实际接受的 token 列表与 `confirmed_end` 规整进标准 `StepResult`；后续结构化输出（Grammar）状态推进、MTP rollback 与 `vocab_bitmask` 生成亦下放在 `Engine`/末 stage 侧与 GPU 前向重叠执行。
-- **故障监控**：任一 Worker 进程异常退出或通道断开时，`Engine` 将在途步标记失败并通知 `InstanceRuntime` 停机，不静默卡死。[执行计划与通道协议](execution-plan.md) · [单步调度](../scheduler/scheduler-step.md)
+- **故障监控与只读执行统计**：任一 Worker 进程异常退出或通道断开时，`Engine` 将在途步标记失败并通知 `InstanceRuntime` 停机，不静默卡死；同时对外暴露纯只读 `EngineStats`（执行步数、EP `Dummy` 步数、各 DP 域步耗时 EMA、MTP 接受 token 与健康标记，零依赖 `Monitor`），由 `InstanceRuntime` 在步末统一汇入 `InstanceMonitor`。[执行计划与通道协议](execution-plan.md) · [运行态观测](../monitor/instance-monitor.md) · [单步调度](../scheduler/scheduler-step.md)
