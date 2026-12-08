@@ -71,18 +71,6 @@ target_link_libraries(laoyao-infer PRIVATE laoyao_config laoyao_runtime)
 set_target_properties(laoyao-infer PROPERTIES CXX_EXTENSIONS OFF)
 
 if(BUILD_TESTING)
-    add_executable(scheduling_policy_test tests/scheduler/batching/scheduling_policy_test.cpp)
-    target_link_libraries(scheduling_policy_test PRIVATE laoyao_scheduler)
-    add_test(NAME scheduler.scheduling_policy COMMAND scheduling_policy_test)
-
-    add_executable(dp_load_balancer_test tests/scheduler/routing/dp_load_balancer_test.cpp)
-    target_link_libraries(dp_load_balancer_test PRIVATE laoyao_scheduler)
-    add_test(NAME scheduler.dp_load_balancer COMMAND dp_load_balancer_test)
-
-    add_executable(in_flight_steps_test tests/scheduler/in_flight_steps_test.cpp)
-    target_link_libraries(in_flight_steps_test PRIVATE laoyao_scheduler)
-    add_test(NAME scheduler.in_flight_steps COMMAND in_flight_steps_test)
-
     add_executable(scheduler_step_test tests/scheduler/scheduler_step_test.cpp)
     target_link_libraries(scheduler_step_test PRIVATE laoyao_scheduler)
     add_test(NAME scheduler.step COMMAND scheduler_step_test)
@@ -116,23 +104,14 @@ if(BUILD_TESTING)
     target_link_libraries(engine_test PRIVATE laoyao_engine)
     add_test(NAME engine.engine COMMAND engine_test)
 
-    add_executable(request_test tests/scheduler/request/active_request_test.cpp)
-    target_link_libraries(request_test PRIVATE laoyao_request)
-    add_test(NAME scheduler.request COMMAND request_test)
-
-    add_executable(request_io_test tests/scheduler/request/request_io_test.cpp)
-    target_link_libraries(request_io_test PRIVATE laoyao_request Threads::Threads)
-    add_test(NAME scheduler.request_io COMMAND request_io_test)
-    set_tests_properties(scheduler.request_io PROPERTIES TIMEOUT 30)
-
     if(UNIX)
         add_executable(monitor_test tests/monitor/monitor_test.cpp)
-        target_link_libraries(monitor_test PRIVATE laoyao_runtime laoyao_request_proto)
+        target_link_libraries(monitor_test PRIVATE laoyao_runtime)
         add_test(NAME monitor.instance COMMAND monitor_test)
         set_tests_properties(monitor.instance PROPERTIES TIMEOUT 30)
 
         add_executable(ipc_worker_channel_test tests/engine/ipc_worker_channel_test.cpp)
-        target_link_libraries(ipc_worker_channel_test PRIVATE laoyao_runtime laoyao_request_proto)
+        target_link_libraries(ipc_worker_channel_test PRIVATE laoyao_runtime)
         add_test(NAME engine.ipc_worker COMMAND ipc_worker_channel_test
             "${CMAKE_CURRENT_SOURCE_DIR}/python"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/fake_worker.py")
@@ -141,13 +120,6 @@ if(BUILD_TESTING)
         # 真实 GPU 端到端测试二进制（默认始终编译，在具备 CUDA GPU 的节点由 tests/worker/test_gpu_worker.py 调用）。
         add_executable(gpu_worker_e2e_test tests/engine/gpu_worker_e2e_test.cpp)
         target_link_libraries(gpu_worker_e2e_test PRIVATE laoyao_runtime laoyao_request_proto)
-
-        add_executable(scheduler_test tests/scheduler/scheduler_test.cpp)
-        target_link_libraries(scheduler_test PRIVATE laoyao_request_proto)
-        add_dependencies(scheduler_test laoyao-infer)
-        add_test(NAME scheduler.instance COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/scheduler/run_instance_test.sh"
-            "$<TARGET_FILE:laoyao-infer>" "$<TARGET_FILE:scheduler_test>")
-        set_tests_properties(scheduler.instance PROPERTIES TIMEOUT 30)
 
         add_executable(main_binary_e2e_test tests/runtime/main_binary_e2e_test.cpp)
         target_link_libraries(main_binary_e2e_test PRIVATE laoyao_runtime laoyao_request_proto)

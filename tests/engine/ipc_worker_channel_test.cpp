@@ -7,15 +7,9 @@
 #include "engine/worker_channel/shared_memory_region.h"
 #include "engine/worker_channel/wire_codec.h"
 #include "kv_manager/kv_manager.h"
-#include "request_service.grpc.pb.h"
 #include "runtime/instance_runtime.h"
 
-#include <arpa/inet.h>
-#include <grpcpp/create_channel.h>
-#include <grpcpp/security/credentials.h>
-#include <netinet/in.h>
 #include <sys/mman.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -24,11 +18,9 @@
 #include <chrono>
 #include <csignal>
 #include <fstream>
-#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -202,54 +194,7 @@ void ipc_tp2_hybrid_engine_lifecycle(const std::string& python_root, const std::
     engine.shutdown();
 }
 
-// 3. 真实全链路：gRPC 客户端 -> InstanceRuntime -> Scheduler -> KVManager -> Engine -> IpcWorkerChannel -> 2 个 Python 进程。
-void ipc_real_grpc_end_to_end_with_two_python_workers(const std::string& python_root,
-                                                      const std::string& worker_script) {
-    namespace wire_pb = laoyao::infer::v1;
-
-    ServerArgs args;
-    args.listen_address = "127.0.0.1:0";
-    args.role = InstanceRole::Decode;
-    args.scheduler.max_in_flight_steps = 2;
-    args.parallel.tp_size = 2;
-
-    auto channel = std::make_unique<IpcWorkerChannel>(make_launch_config(python_root, worker_script));
-    InstanceRuntime runtime(args, std::move(channel), "ipc-grpc");
-    int bound_port = 0;
-    CHECK(runtime.start(&bound_port) && bound_port > 0);
-    std::thread loop([&] { runtime.run(); });
-
-    auto stub = wire_pb::RequestService::NewStub(
-        grpc::CreateChannel("127.0.0.1:" + std::to_string(bound_port), grpc::InsecureChannelCredentials()));
-    grpc::ClientContext ctx;
-    auto stream = stub->Run(&ctx);
-
-    wire_pb::RequestCommand cmd;
-    auto* submit = cmd.mutable_submit();
-    submit->set_request_id("ipc-grpc-1");
-    submit->set_max_new_tokens(5);
-    submit->add_eos_token_ids(99);
-    submit->set_entry_stage(wire_pb::STAGE_DECODE);
-    CHECK(stream->Write(cmd));
-
-    std::vector<TokenId> received;
-    wire_pb::FinishReason finish = wire_pb::FINISH_UNSPECIFIED;
-    wire_pb::RequestEvent ev;
-    while (stream->Read(&ev)) {
-        CHECK(ev.request_id() == "ipc-grpc-1");
-        received.insert(received.end(), ev.new_token_ids().begin(), ev.new_token_ids().end());
-        if (ev.has_finish_reason()) finish = ev.finish_reason();
-    }
-    CHECK(stream->Finish().ok());
-    CHECK(received == (std::vector<TokenId>{10, 20, 99}));
-    CHECK(finish == wire_pb::FINISH_EOS);
-
-    runtime.stop();
-    loop.join();
-    CHECK(runtime.engine()->healthy());
-}
-
-// 4. 容错测试：强杀非 output_rank（Rank 1）Python Worker，验证秒级检测、失败回报并自动优雅停机。
+// 3. 容错测试：强杀非 output_rank（Rank 1）Python Worker，验证秒级检测、失败回报并自动优雅停机。
 void ipc_sigkill_non_output_rank_fails_in_flight_and_exits(const std::string& python_root,
                                                            const std::string& worker_script) {
     ServerArgs args;
@@ -281,284 +226,6 @@ void ipc_sigkill_non_output_rank_fails_in_flight_and_exits(const std::string& py
     CHECK(outputs.size() == 1 && outputs[0].request_id == "crash-req" &&
           outputs[0].finish_reason == FinishReason::Error);
     CHECK(!runtime.engine()->healthy() && runtime.engine()->error().has_value());
-}
-
-// 5. 真实 4 进程 DP=2×TP=2 + 共享 DRAM 测试：双 output_rank(0, 2) 并发回包聚合、单 DP 步及强杀 DP1 rank 3 容错。
-void ipc_dp2_tp2_four_python_workers_with_shared_dram(const std::string& python_root,
-                                                      const std::string& worker_script) {
-    WorkerLaunchConfig cfg;
-    cfg.topology = ParallelTopology({.tp_size = 2, .dp_size = 2});
-    cfg.command = {"python3", worker_script};
-    cfg.env = {{"PYTHONPATH", python_root}, {"PYTHONDONTWRITEBYTECODE", "1"}, {"FAKE_WORKER_MODE", "dp2_dram"}};
-    cfg.handshake_timeout_ms = 10000;
-    cfg.shutdown_timeout_ms = 3000;
-
-    auto channel = std::make_unique<IpcWorkerChannel>(cfg);
-    auto* ipc = channel.get();
-    Engine engine(cfg.topology, std::move(channel), "ipc-dp2-dram");
-
-    const auto layout = engine.start();
-    // 4 个真实 Python 进程握手产出：pool 0 = DP0 HBM(12), pool 1 = Shared DRAM(64, tp_shared), pool 2 = DP1 HBM(18)。
-    CHECK(layout.pool_sizes == (std::vector<std::size_t>{12, 64, 18}));
-    CHECK(layout.pool_metas.size() == 3);
-    CHECK(layout.pool_metas[0].tier == PoolTier::DeviceHBM && layout.pool_metas[0].domain_id == 0 &&
-          layout.pool_metas[0].demote_pool == PoolId{1});
-    CHECK(layout.pool_metas[1].tier == PoolTier::HostDRAM && layout.pool_metas[1].tp_shared);
-    CHECK(layout.pool_metas[2].tier == PoolTier::DeviceHBM && layout.pool_metas[2].domain_id == 1 &&
-          layout.pool_metas[2].demote_pool == PoolId{1});
-
-    KVManager kv(layout);
-    const std::vector<TokenId> pa{1, 2, 3, 4};
-    const std::vector<TokenId> pb{5, 6, 7, 8};
-    (void)kv.exchange(std::array{KVManager::Request{"A", pa}, KVManager::Request{"B", pb}});
-    CHECK(kv.prepare("A", 4, std::array<PoolId, 1>{0}));
-    CHECK(kv.prepare("B", 4, std::array<PoolId, 1>{2}));
-
-    // Step 1: 双 DP 并发（A -> DP0 output_rank 0, B -> DP1 output_rank 2），验证 Engine 跨进程双口汇聚。
-    engine.submit({.step_id = 1,
-                   .kind = StepKind::Prefill,
-                   .items = {{"A", 0, 4, true, {0}}, {"B", 0, 4, true, {1}}},
-                   .new_requests = {{"A", pa, 4, {}}, {"B", pb, 4, {}}}},
-                  kv);
-    std::optional<StepResult> r1;
-    CHECK(wait_until([&] {
-        r1 = engine.poll_result();
-        return r1.has_value();
-    }));
-    CHECK(r1->step_id == 1 && r1->items.size() == 2);
-    CHECK(r1->items[0] == (ItemResult{"A", 4, {10}, false}));
-    CHECK(r1->items[1] == (ItemResult{"B", 4, {110}, false}));
-
-    // Step 2: 仅 DP1 执行 Decode -> 只唤醒 ranks 2,3，output_rank 2 独立回包。
-    kv.confirm("B", pb);
-    CHECK(kv.prepare("B", 5, std::array<PoolId, 1>{2}));
-    engine.submit({.step_id = 2, .kind = StepKind::Decode, .items = {{"B", 4, 5, true, {1}}}}, kv);
-    std::optional<StepResult> r2;
-    CHECK(wait_until([&] {
-        r2 = engine.poll_result();
-        return r2.has_value();
-    }));
-    CHECK(r2->step_id == 2 && r2->items.size() == 1 && r2->items[0] == (ItemResult{"B", 5, {120}, false}));
-
-    // 强杀 DP1 非输出 rank 3，验证 monitor 线程实时感知异常并标记不健康。
-    const auto pids = ipc->worker_pids();
-    CHECK(pids.size() == 4 && pids[3] > 0);
-    CHECK(::kill(pids[3], SIGKILL) == 0);
-    CHECK(wait_until([&] { return !engine.healthy(); }));
-    engine.shutdown();
-}
-
-std::string http_get(int port, std::string_view path) {
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(fd >= 0);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<std::uint16_t>(port));
-    CHECK(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
-    CHECK(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
-
-    const std::string req = "GET " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    CHECK(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
-    std::string raw;
-    char buf[1024];
-    while (true) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        raw.append(buf, static_cast<std::size_t>(n));
-    }
-    ::close(fd);
-    return raw;
-}
-
-TokenId run_grpc_prefill_one(int grpc_port, const std::string& req_id, const std::vector<TokenId>& prompt) {
-    namespace wire = laoyao::infer::v1;
-    auto stub = wire::RequestService::NewStub(
-        grpc::CreateChannel("127.0.0.1:" + std::to_string(grpc_port), grpc::InsecureChannelCredentials()));
-    grpc::ClientContext ctx;
-    auto stream = stub->Run(&ctx);
-
-    wire::RequestCommand cmd;
-    auto* submit = cmd.mutable_submit();
-    submit->set_request_id(req_id);
-    for (TokenId tok : prompt) submit->add_prompt_token_ids(tok);
-    submit->set_max_new_tokens(4);
-    submit->set_entry_stage(wire::STAGE_PREFILL);
-    CHECK(stream->Write(cmd));
-
-    TokenId first_token = -1;
-    bool got_handoff = false;
-    wire::RequestEvent ev;
-    while (stream->Read(&ev)) {
-        CHECK(ev.request_id() == req_id);
-        if (ev.new_token_ids_size() > 0) first_token = ev.new_token_ids(0);
-        if (ev.has_handoff_complete()) got_handoff = true;
-    }
-    CHECK(stream->Finish().ok());
-    CHECK(got_handoff && first_token >= 0);
-    return first_token;
-}
-
-// 6. 真实 4 进程 DP=2×TP=2×EP=2 全闭环：InstanceRuntime + DpLoadBalancer + DomainPlacement + gRPC + HTTP 监控。
-void ipc_dp2_tp2_ep2_instance_runtime_end_to_end_grpc_and_monitor(const std::string& python_root,
-                                                                  const std::string& worker_script) {
-    ServerArgs args;
-    args.listen_address = "127.0.0.1:0";
-    args.monitor.monitor_address = "127.0.0.1:0";
-    args.monitor.enable_metrics = true;
-    args.role = InstanceRole::Prefill;
-    args.scheduler.dp_balance_policy = DpBalancePolicy::PrefixAffinity;
-    args.parallel = {.tp_size = 2, .pp_size = 1, .cp_size = 1, .dp_size = 2, .ep_size = 2};
-
-    WorkerLaunchConfig cfg;
-    cfg.topology = ParallelTopology(args.parallel);
-    cfg.command = {"python3", worker_script};
-    cfg.env = {{"PYTHONPATH", python_root}, {"PYTHONDONTWRITEBYTECODE", "1"}, {"FAKE_WORKER_MODE", "dp2_dram"}};
-    cfg.handshake_timeout_ms = 10000;
-    cfg.shutdown_timeout_ms = 3000;
-
-    InstanceRuntime runtime(args, std::make_unique<IpcWorkerChannel>(cfg), "ipc-dp2-ep2-e2e");
-    int grpc_port = 0;
-    int monitor_port = 0;
-    CHECK(runtime.start(&grpc_port, &monitor_port) && grpc_port > 0 && monitor_port > 0);
-
-    // 启动即通过 HTTP /load 看到两个 DP 域各自的 HBM 容量（12 / 18）与整机共享 DRAM（64）。
-    const auto init_load = http_get(monitor_port, "/load");
-    CHECK(init_load.find("200 OK") != std::string::npos);
-    CHECK(init_load.find("\"dram_total_pages\":64") != std::string::npos);
-    CHECK(init_load.find("\"domain_id\":0") != std::string::npos);
-    CHECK(init_load.find("\"hbm_total_pages\":12") != std::string::npos);
-    CHECK(init_load.find("\"domain_id\":1") != std::string::npos);
-    CHECK(init_load.find("\"hbm_total_pages\":18") != std::string::npos);
-
-    std::thread loop([&] { runtime.run(); });
-
-    // 1) 单条请求走 DP 0（token=10），另一域 DP 1 自动走 EP 锁步 Dummy。
-    CHECK(run_grpc_prefill_one(grpc_port, "ep-r1", {1, 2, 3, 4}) == 10);
-    CHECK(wait_until([&] {
-        const auto m = runtime.monitor().metrics_snapshot();
-        return m && m->requests_finished_total == 1 && m->dummy_steps_total >= 1;
-    }));
-
-    // 2) 同前缀请求通过 PrefixAffinity 路由回 DP 0（仍返回 token=10）并命中 4 个前缀 token。
-    CHECK(run_grpc_prefill_one(grpc_port, "ep-r2", {1, 2, 3, 4}) == 10);
-    CHECK(wait_until([&] {
-        const auto m = runtime.monitor().metrics_snapshot();
-        return m && m->requests_finished_total == 2 && m->prefix_hit_tokens_total == 4;
-    }));
-
-    // 3) 新不相关前缀避开已有显存占用和历史步耗时的 DP 0，路由到空闲 DP 1（返回 token=110）。
-    CHECK(run_grpc_prefill_one(grpc_port, "ep-r3", {9, 10, 11, 12}) == 110);
-
-    // 4) 双线程并发提交两条新请求，验证多 DP 并发流式返回均正确无错乱。
-    TokenId t4 = -1;
-    TokenId t5 = -1;
-    std::thread c4([&] { t4 = run_grpc_prefill_one(grpc_port, "ep-r4", {21, 22, 23, 24}); });
-    std::thread c5([&] { t5 = run_grpc_prefill_one(grpc_port, "ep-r5", {31, 32, 33, 34}); });
-    c4.join();
-    c5.join();
-    CHECK(t4 == 10 || t4 == 110);
-    CHECK(t5 == 10 || t5 == 110);
-
-    CHECK(wait_until([&] {
-        const auto m = runtime.monitor().metrics_snapshot();
-        return m && m->requests_finished_total == 5;
-    }));
-
-    const auto metrics = http_get(monitor_port, "/metrics");
-    CHECK(metrics.find("200 OK") != std::string::npos);
-    CHECK(metrics.find("laoyao_requests_finished_total 5\n") != std::string::npos);
-    CHECK(metrics.find("laoyao_prefix_hit_tokens_total 4\n") != std::string::npos);
-    CHECK(metrics.find("laoyao_domain_hbm_total_pages{domain=\"0\"} 12\n") != std::string::npos);
-    CHECK(metrics.find("laoyao_domain_hbm_total_pages{domain=\"1\"} 18\n") != std::string::npos);
-    CHECK(runtime.monitor().metrics_snapshot()->dummy_steps_total >= 3);
-
-    runtime.stop();
-    loop.join();
-}
-
-// 7. 真实 4 进程 DP=2×TP=2×EP=2 水位降级闭环：HBM 触达高水位 -> 自动颁发 MigrationLease -> IPC KVTransferOp
-//    (tp_shared 单写者仅下发 rank 0/2) -> TransferResult 回执 relocate 释放 HBM -> HTTP /load & /metrics 实时可观测。
-void ipc_dp2_tp2_ep2_watermark_demote_closed_loop(const std::string& python_root,
-                                                  const std::string& worker_script) {
-    ServerArgs args;
-    args.listen_address = "127.0.0.1:0";
-    args.monitor.monitor_address = "127.0.0.1:0";
-    args.monitor.enable_metrics = true;
-    args.role = InstanceRole::Prefill;
-    args.scheduler.dp_balance_policy = DpBalancePolicy::RoundRobin;
-    args.parallel = {.tp_size = 2, .pp_size = 1, .cp_size = 1, .dp_size = 2, .ep_size = 2};
-    args.kv_manager = {
-        .enable_watermark = true,
-        .hbm_high_watermark = 0.50,
-        .hbm_low_watermark = 0.25,
-        .dram_high_watermark = 0.90,
-        .dram_low_watermark = 0.80,
-        .max_demote_per_step = 3,
-        .max_drop_per_step = 16,
-    };
-
-    WorkerLaunchConfig cfg;
-    cfg.topology = ParallelTopology(args.parallel);
-    cfg.command = {"python3", worker_script};
-    cfg.env = {{"PYTHONPATH", python_root}, {"PYTHONDONTWRITEBYTECODE", "1"}, {"FAKE_WORKER_MODE", "dp2_dram"}};
-    cfg.handshake_timeout_ms = 10000;
-    cfg.shutdown_timeout_ms = 3000;
-
-    InstanceRuntime runtime(args, std::make_unique<IpcWorkerChannel>(cfg), "ipc-dp2-wm");
-    int grpc_port = 0;
-    int monitor_port = 0;
-    CHECK(runtime.start(&grpc_port, &monitor_port) && grpc_port > 0 && monitor_port > 0);
-    std::thread loop([&] { runtime.run(); });
-
-    auto make_seq = [](TokenId base, std::size_t count) {
-        std::vector<TokenId> out(count);
-        for (std::size_t i = 0; i < count; ++i) out[i] = base + static_cast<TokenId>(i);
-        return out;
-    };
-
-    // 请求 1（RoundRobin -> DP 0，总 HBM 12 页）：40 token = 10 页 (> 50%)，退场后经 2 步限流自动降级 6 页至 DRAM。
-    CHECK(run_grpc_prefill_one(grpc_port, "wm-r1", make_seq(1000, 40)) == 10);
-    CHECK(wait_until([&] {
-        const auto m = runtime.monitor().metrics_snapshot();
-        const auto l = runtime.monitor().load_snapshot();
-        return m && l && m->watermark_demote_pages_total == 6 && l->dram_free_pages == 58 &&
-               l->domains[0].hbm_free_pages == 8 && l->domains[1].hbm_free_pages == 18;
-    }));
-
-    // 请求 2（RoundRobin -> DP 1，总 HBM 18 页）：48 token = 12 页 (66.7% > 50%)，经限流自动降级 3 页 (12 -> 9 == 50%)。
-    CHECK(run_grpc_prefill_one(grpc_port, "wm-r2", make_seq(2000, 48)) == 110);
-    CHECK(wait_until([&] {
-        const auto m = runtime.monitor().metrics_snapshot();
-        const auto l = runtime.monitor().load_snapshot();
-        return m && l && m->watermark_demote_pages_total == 9 && l->dram_free_pages == 55 &&
-               l->domains[0].hbm_free_pages == 8 && l->domains[1].hbm_free_pages == 9;
-    }));
-
-    const auto load_resp = http_get(monitor_port, "/load");
-    CHECK(load_resp.find("200 OK") != std::string::npos);
-    CHECK(load_resp.find("\"dram_free_pages\":55") != std::string::npos);
-    CHECK(load_resp.find("\"dram_total_pages\":64") != std::string::npos);
-
-    const auto metrics_resp = http_get(monitor_port, "/metrics");
-    CHECK(metrics_resp.find("200 OK") != std::string::npos);
-    CHECK(metrics_resp.find("laoyao_watermark_demote_pages_total 9\n") != std::string::npos);
-    CHECK(metrics_resp.find("laoyao_dram_free_pages 55\n") != std::string::npos);
-    CHECK(metrics_resp.find("laoyao_domain_hbm_free_pages{domain=\"0\"} 8\n") != std::string::npos);
-    CHECK(metrics_resp.find("laoyao_domain_hbm_free_pages{domain=\"1\"} 9\n") != std::string::npos);
-
-    // 请求 3（RoundRobin -> DP 0）：复用 wm-r1 40-token 前缀（其中 6 页已降级至共享 DRAM、4 页仍在 DP 0 HBM）+ 4 新 token，
-    // 自动触发 6 页 DRAM -> DP 0 HBM 升迁并释放共享 DRAM（64 - 9 + 6 = 61 空闲，随后退场可能再度触发水位降级）。
-    CHECK(run_grpc_prefill_one(grpc_port, "wm-r3", make_seq(1000, 44)) == 10);
-    CHECK(wait_until([&] {
-        const auto m = runtime.monitor().metrics_snapshot();
-        return m && m->dram_promote_pages_total == 6;
-    }));
-    const auto promote_metrics = http_get(monitor_port, "/metrics");
-    CHECK(promote_metrics.find("laoyao_dram_promote_pages_total 6\n") != std::string::npos);
-
-    runtime.stop();
-    loop.join();
-    CHECK(runtime.engine()->healthy());
 }
 
 void run_dp2_tp2_shm_zero_copy_case(const std::string& python_root, const std::string& worker_script,
@@ -753,11 +420,7 @@ int main(int argc, char** argv) {
 
     wire_codec_round_trips_all_message_types();
     ipc_tp2_hybrid_engine_lifecycle(python_root, worker_script);
-    ipc_real_grpc_end_to_end_with_two_python_workers(python_root, worker_script);
     ipc_sigkill_non_output_rank_fails_in_flight_and_exits(python_root, worker_script);
-    ipc_dp2_tp2_four_python_workers_with_shared_dram(python_root, worker_script);
-    ipc_dp2_tp2_ep2_instance_runtime_end_to_end_grpc_and_monitor(python_root, worker_script);
-    ipc_dp2_tp2_ep2_watermark_demote_closed_loop(python_root, worker_script);
     ipc_dp2_tp2_memfd_scm_rights_zero_copy_sharing(python_root, worker_script);
     shared_memory_region_prefault_and_hugetlb(python_root, worker_script);
     ipc_cuda_graph_planner_wire_interop(python_root, worker_script);

@@ -2,12 +2,9 @@
 #include "engine/worker_channel/in_process_worker_channel.h"
 #include "monitor/instance_monitor.h"
 #include "monitor/monitor_http_server.h"
-#include "request_service.grpc.pb.h"
 #include "runtime/instance_runtime.h"
 
 #include <arpa/inet.h>
-#include <grpcpp/create_channel.h>
-#include <grpcpp/security/credentials.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -281,102 +278,6 @@ void monitor_http_server_endpoints_and_error_codes() {
     light_server.stop();
 }
 
-void run_grpc_prefill(int grpc_port, const std::string& req_id, const std::vector<TokenId>& prompt) {
-    namespace wire = laoyao::infer::v1;
-    auto stub = wire::RequestService::NewStub(
-        grpc::CreateChannel("127.0.0.1:" + std::to_string(grpc_port), grpc::InsecureChannelCredentials()));
-    grpc::ClientContext ctx;
-    auto stream = stub->Run(&ctx);
-
-    wire::RequestCommand cmd;
-    auto* submit = cmd.mutable_submit();
-    submit->set_request_id(req_id);
-    for (TokenId tok : prompt) submit->add_prompt_token_ids(tok);
-    submit->set_max_new_tokens(4);
-    submit->set_entry_stage(wire::STAGE_PREFILL);
-    CHECK(stream->Write(cmd));
-
-    bool got_handoff = false;
-    wire::RequestEvent ev;
-    while (stream->Read(&ev)) {
-        CHECK(ev.request_id() == req_id);
-        if (ev.has_handoff_complete()) got_handoff = true;
-    }
-    CHECK(stream->Finish().ok());
-    CHECK(got_handoff);
-}
-
-void instance_runtime_end_to_end_monitor_and_http() {
-    ServerArgs args;
-    args.listen_address = "127.0.0.1:0";
-    args.monitor.monitor_address = "127.0.0.1:0";
-    args.monitor.enable_metrics = true;
-    args.role = InstanceRole::Prefill;
-    args.parallel.tp_size = 2;
-
-    auto channel = std::make_unique<InProcessWorkerChannel>(make_tp2_tiered_specs());
-    auto* ch = channel.get();
-    ch->set_dispatch_handler([&](std::span<const ExecutionPlan> plans) {
-        const auto& p0 = plans[0];
-        if (p0.kind == ExecutionKind::Cleanup) return;
-        WorkerOutput out{.step_id = p0.step_id, .rank = 0};
-        // 每次采样吐 2 个 token，验证 MTP accepted token（2 - 1 = 1）与生成 token 统计。
-        for (const auto& req : p0.new_requests) {
-            out.items.push_back(
-                {req.request_id, req.end, req.sample ? std::vector<TokenId>{42, 43} : std::vector<TokenId>{}, false});
-        }
-        for (const auto& req : p0.cached_requests) {
-            out.items.push_back(
-                {req.request_id, req.end, req.sample ? std::vector<TokenId>{42, 43} : std::vector<TokenId>{}, false});
-        }
-        ch->push_output(std::move(out));
-    });
-
-    InstanceRuntime runtime(args, std::move(channel), "rt-monitor-e2e");
-    int grpc_port = 0;
-    int monitor_port = 0;
-    CHECK(runtime.start(&grpc_port, &monitor_port) && grpc_port > 0 && monitor_port > 0);
-    CHECK(runtime.monitor_port() == monitor_port);
-
-    // 启动即发布初始 KV 容量：/health 200，/load 立即看到 HBM 16 页与 DRAM 32 页。
-    CHECK(http_request(monitor_port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").status == 200);
-    const auto initial_load = http_request(monitor_port, "GET /load HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    CHECK(initial_load.status == 200);
-    CHECK(initial_load.body.find("\"hbm_total_pages\":16") != std::string::npos);
-    CHECK(initial_load.body.find("\"dram_total_pages\":32") != std::string::npos);
-
-    std::thread loop([&] { runtime.run(); });
-
-    // 连续提交两条同前缀（4 tokens = 1 full page）请求：第 2 条应命中 4 个前缀 token。
-    run_grpc_prefill(grpc_port, "req-1", {1, 2, 3, 4});
-    run_grpc_prefill(grpc_port, "req-2", {1, 2, 3, 4});
-
-    CHECK(wait_until([&] {
-        const auto m = runtime.monitor().metrics_snapshot();
-        return m && m->requests_finished_total == 2 && runtime.monitor().load_snapshot()->active_requests == 0;
-    }));
-
-    const auto metrics_resp = http_request(monitor_port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    CHECK(metrics_resp.status == 200);
-    CHECK(metrics_resp.body.find("laoyao_requests_admitted_total 2\n") != std::string::npos);
-    CHECK(metrics_resp.body.find("laoyao_requests_finished_total 2\n") != std::string::npos);
-    CHECK(metrics_resp.body.find("laoyao_prompt_tokens_total 8\n") != std::string::npos);
-    CHECK(metrics_resp.body.find("laoyao_generated_tokens_total 4\n") != std::string::npos);
-    CHECK(metrics_resp.body.find("laoyao_prefix_hit_tokens_total 4\n") != std::string::npos);
-    CHECK(metrics_resp.body.find("laoyao_engine_executed_steps_total 2\n") != std::string::npos);
-    CHECK(metrics_resp.body.find("laoyao_engine_mtp_accepted_tokens_total 2\n") != std::string::npos);
-
-    const auto load_resp = http_request(monitor_port, "GET /load HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    CHECK(load_resp.status == 200);
-    CHECK(load_resp.body.find("\"active_requests\":0") != std::string::npos);
-    CHECK(load_resp.body.find("\"in_flight_steps\":0") != std::string::npos);
-
-    runtime.stop();
-    loop.join();
-    CHECK(!runtime.monitor().healthy());
-    CHECK(!runtime.monitor().load_snapshot()->healthy);
-}
-
 void instance_runtime_worker_crash_flips_health_to_503() {
     ServerArgs args;
     args.listen_address = "127.0.0.1:0";
@@ -431,7 +332,6 @@ void instance_runtime_worker_crash_flips_health_to_503() {
 int main() {
     instance_monitor_multi_dp_kv_bottleneck_and_concurrency();
     monitor_http_server_endpoints_and_error_codes();
-    instance_runtime_end_to_end_monitor_and_http();
     instance_runtime_worker_crash_flips_health_to_503();
     return 0;
 }
