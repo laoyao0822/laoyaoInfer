@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,8 @@ struct NewRequestMeta {
     std::vector<TokenId> prompt_token_ids;
     std::size_t max_new_tokens = 0;
     std::vector<TokenId> eos_token_ids;
+    // P->D 交接进入 Decode 首步时，P 侧末块已采样的首 token（写入 Worker 侧 last_sampled_token）。
+    std::optional<TokenId> initial_decode_token = std::nullopt;
 
     bool operator==(const NewRequestMeta&) const = default;
 };

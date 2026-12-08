@@ -38,6 +38,7 @@ struct NewRequestExec {
     std::size_t end = 0;
     bool sample = false;
     std::vector<GroupSlotDelta> slots = {};
+    std::optional<TokenId> initial_decode_token = std::nullopt;
 
     bool operator==(const NewRequestExec&) const = default;
 };

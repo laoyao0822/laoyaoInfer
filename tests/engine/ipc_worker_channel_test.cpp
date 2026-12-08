@@ -70,6 +70,21 @@ void wire_codec_round_trips_all_message_types() {
     const auto ack_frame = wire::encode_init_ack(ack);
     CHECK(wire::decode_init_ack(std::span(ack_frame).subspan(wire::kFrameHeaderBytes)) == ack);
 
+    const wire::InitAck ack_xfer{
+        true,
+        "",
+        WorkerTransferMeta{
+            .agent_name = "p0-r1",
+            .agent_metadata = std::string("\x00\xfe\xffnixl-blob", 12),
+            .pools = {
+                {0, PoolTier::DeviceHBM, 0x7f0000100000ULL, 32, 4096, 1, 413696, 1, 0},
+                {1, PoolTier::HostDRAM, 0x7f0000800000ULL, 32, 4096, 0, 204800, 0, 0},
+            },
+        },
+    };
+    const auto ack_xfer_frame = wire::encode_init_ack(ack_xfer);
+    CHECK(wire::decode_init_ack(std::span(ack_xfer_frame).subspan(wire::kFrameHeaderBytes)) == ack_xfer);
+
     const ExecutionPlan plan{
         .step_id = 42,
         .rank = 0,
@@ -87,6 +102,7 @@ void wire_codec_round_trips_all_message_types() {
                 {1, 1, SwaSlotDelta{2, {30}}},
                 {2, 2, LinearStateDelta{40, 50, false}},
             },
+            .initial_decode_token = 12345,
         }},
         .cached_requests = {{
             .request_id = "r2",
@@ -129,6 +145,23 @@ void wire_codec_round_trips_all_message_types() {
     const auto shutdown_frame = wire::encode_shutdown();
     CHECK(shutdown_frame.size() == wire::kFrameHeaderBytes &&
           shutdown_frame[4] == static_cast<std::uint8_t>(wire::MsgType::Shutdown));
+
+    const wire::LoadPeerAgentMsg load_msg{"p0-r0", std::string("\x00\xff\x01meta", 7)};
+    const auto load_frame = wire::encode_load_peer_agent(load_msg);
+    CHECK(wire::decode_load_peer_agent(std::span(load_frame).subspan(wire::kFrameHeaderBytes)) == load_msg);
+
+    const wire::TransferBatchMsg batch_msg{
+        .sub_batch_id = 9,
+        .is_write = true,
+        .remote_agent = "d0-r1",
+        .ops = {{0x1000, 0x2000, 4096, 0, 1, PoolTier::DeviceHBM, PoolTier::HostDRAM}},
+    };
+    const auto batch_frame = wire::encode_transfer_batch(batch_msg);
+    CHECK(wire::decode_transfer_batch(std::span(batch_frame).subspan(wire::kFrameHeaderBytes)) == batch_msg);
+
+    const wire::TransferBatchAckMsg batch_ack{9, false, "rdma err"};
+    const auto batch_ack_frame = wire::encode_transfer_batch_ack(batch_ack);
+    CHECK(wire::decode_transfer_batch_ack(std::span(batch_ack_frame).subspan(wire::kFrameHeaderBytes)) == batch_ack);
 
     bool threw = false;
     try {

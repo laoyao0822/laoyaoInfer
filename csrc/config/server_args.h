@@ -2,6 +2,7 @@
 
 #include "config/groups/engine_args.h"
 #include "config/groups/kv_manager_args.h"
+#include "config/groups/kv_transfer_args.h"
 #include "config/groups/monitor_args.h"
 #include "config/groups/parallel_args.h"
 #include "config/groups/scheduler_args.h"
@@ -19,6 +20,7 @@ struct ServerArgs {
     MonitorArgs monitor;
     EngineArgs engine;
     KVManagerArgs kv_manager;
+    KVTransferArgs kv_transfer;
 
     [[nodiscard]] static ServerArgs parse(int argc, const char* const argv[]);
 };

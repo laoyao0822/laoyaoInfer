@@ -111,7 +111,10 @@ public:
             std::vector<RemoteCopyOp> ops;
             ops.reserve(static_cast<std::size_t>(wt.ops_size()));
             for (const auto& op : wt.ops()) ops.push_back(detail::from_proto(op));
-            const auto res = owner_.trigger_write_blocking(wt.lease_id(), std::move(ops));
+            std::vector<AgentMetadata> peer_agents;
+            peer_agents.reserve(static_cast<std::size_t>(wt.peer_agents_size()));
+            for (const auto& pa : wt.peer_agents()) peer_agents.push_back({pa.agent_name(), pa.metadata()});
+            const auto res = owner_.trigger_write_blocking(wt.lease_id(), std::move(ops), std::move(peer_agents));
             response->set_write_ok(res.ok);
             if (!res.ok) response->set_error(res.error);
             return grpc::Status::OK;
@@ -382,7 +385,8 @@ std::optional<SourceDescriptor> TransferManager::acquire_prefix_blocking(std::ve
 }
 
 TransferBatchCompletion TransferManager::trigger_write_blocking(const std::string& lease_id,
-                                                                std::vector<RemoteCopyOp> ops) {
+                                                                std::vector<RemoteCopyOp> ops,
+                                                                std::vector<AgentMetadata> peer_agents) {
     {
         std::lock_guard lock(export_mutex_);
         const auto it = exports_by_id_.find(lease_id);
@@ -402,7 +406,7 @@ TransferBatchCompletion TransferManager::trigger_write_blocking(const std::strin
             }
             return {0, false, "TransferManager shutting down"};
         }
-        inbound_writes_.push_back({lease_id, std::move(ops), std::move(promise)});
+        inbound_writes_.push_back({lease_id, std::move(ops), std::move(peer_agents), std::move(promise)});
     }
     if (wakeup_) wakeup_();
     return future.get();
@@ -478,6 +482,7 @@ bool TransferManager::process_inbound_writes() {
     if (batch.empty()) return false;
 
     for (auto& req : batch) {
+        if (!req.peer_agents.empty()) transport_->register_peer_agents(req.peer_agents);
         const auto batch_id = transport_->submit_batch(req.ops);
         active_write_batches_.emplace(batch_id, ActiveWriteBatch{std::move(req.lease_id), std::move(req.promise)});
     }
@@ -632,6 +637,9 @@ void TransferManager::on_acquire_done(PullJob& job, KVTransferClient::AcquireRes
         fail_job(job);
         return;
     }
+    if (!res.peer_info.agent_metadatas.empty()) {
+        transport_->register_peer_agents(res.peer_info.agent_metadatas);
+    }
 
     const auto groups = kv_manager_.groups();
     const auto full_count = job.descriptor.full_slots.size();
@@ -726,8 +734,10 @@ void TransferManager::on_acquire_done(PullJob& job, KVTransferClient::AcquireRes
     } else {
         const std::string peer = job.hint.source_address;
         const std::string lease_id = job.descriptor.lease_id;
-        post_rpc_task([this, job_id, peer, lease_id, ops = std::move(ops)]() mutable {
-            push_pull_event(WriteDoneEvent{job_id, client_.trigger_write(peer, lease_id, ops)});
+        auto local_agents = local_info_.agent_metadatas;
+        post_rpc_task([this, job_id, peer, lease_id, ops = std::move(ops),
+                       local_agents = std::move(local_agents)]() mutable {
+            push_pull_event(WriteDoneEvent{job_id, client_.trigger_write(peer, lease_id, ops, local_agents)});
         });
     }
 }

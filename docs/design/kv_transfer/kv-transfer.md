@@ -52,9 +52,10 @@ flowchart LR
 - **控制面 Pull 触发与物理传输方向解耦**：
   - **物理 `RDMA READ`（目标端读，如 NIXL）**：`AcquireSource` 返回源页描述 → 目标端 Worker 发起 `RDMA READ` → 完成后发 `ReleaseSource` 释放源端；
   - **物理 `RDMA WRITE`（源端写，如 Mooncake / 避开网卡读原子槽限制）**：目标端确认源端可用区间并由 `PendingKV` 预留目标页后附带目标地址触发源端写 → 源端 Worker 直接 `RDMA WRITE` 写完后当场释放 `ExportLease`/`PrefixPin` 并回执目标端（省一次 `ReleaseSource` RTT；取消时立即提交失败 `Completion` 通知下游并持有 `PendingKV` 至在途写结束再析构退页，防越界覆盖）。
-- **数据面薄接口与拓扑映射**：
-  - 复用连续 `Layer-First` [PhysicalKVPool](../worker/kv-pool.md)（每个 HBM / 共享 DRAM 池仅注册 1 次，源端已 Demote 在共享 DRAM 的冷页也可直接参与远端传输）；
-  - 拓扑与字节偏移翻译统一收口在 C++ 控制面（首期支持同构 TP 全部架构与 `tp_shared` 任意异构 TP，未支持组合 fail-fast）；Worker 侧仅封装 4 个原语（`register_pool / submit_batch(READ|WRITE) / poll_completed / unregister`），可插拔对接 Mooncake / NIXL / Mock。
-- **分期落地**：**Phase T1** 落 C++ 控制面、`PendingKV`/`exchange()` 统一托管扩展、`KVTransferService` 与进程内 Mock 闭环；**Phase T2** 接入 Worker 侧真实 RDMA 后端（Mooncake / NIXL）。
+- **数据面薄接口与 C++/Python 隔离边界**：
+  - 复用连续 `Layer-First` [PhysicalKVPool](../worker/kv-pool.md)（每个 HBM / 共享 DRAM 池在 `InitKV` 后仅注册 1 次，由 `InitAck` 回报不透明 `agent_metadata` 与每池 `Layer-First` 几何，C++ 侧零 NIXL/UCX 外部依赖）；
+  - 拓扑校验、`Layer-First` 逐层切片展开与连续页合并统一收口在 C++ `TransferPlanner`（支持同构 TP 全部架构与 `tp_shared` 异构 TP、源/目标异构 `num_blocks` 与 HBM↔DRAM 跨层，未支持组合 fail-fast）；
+  - C++ `IpcTransportBackend` 经每 rank 独立异步 Unix socket（`LAOYAO_TRANSFER_FD`）向 Python Worker 的专用后台线程（`TransferWorkerLoop`）派发按需 `LoadPeerAgent` 与 `SubmitTransferBatch`，Python 侧按需懒加载可插拔传输后端（当前接入 NVIDIA NIXL UCX，未启用时不 import，全程零侵入 `model.forward()` 与 Full CUDA Graph）。
+- **分期落地**：**Phase T1** 落 C++ 控制面、`PendingKV`/`exchange()` 统一托管扩展、`KVTransferService` 与进程内 Mock 闭环；**Phase T2** 落 `IpcTransportBackend`、Python 侧懒加载 `NixlTransferBackend` + 独立传输线程与多卡真实 NIXL E2E（支持 `RDMA READ` / `RDMA WRITE`、P→D / P→P / D→P、混合 MLA+KDA 及 TP=2）。
 
 [设计总览](../README.md) · [PendingKV](../kv_manager/pending-kv.md) · [PrefixPin](../kv_manager/prefix-pin.md) · [Request 生命周期](../scheduler/request/request.md) · [物理 KV 池](../worker/kv-pool.md)

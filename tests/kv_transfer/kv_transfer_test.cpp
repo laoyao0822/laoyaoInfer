@@ -1,7 +1,13 @@
 #include "../scheduler/check.h"
 #include "engine/worker_channel/in_process_worker_channel.h"
+#include "engine/worker_channel/ipc_socket.h"
+#include "engine/worker_channel/wire_codec.h"
+#include "kv_transfer/ipc_transport_backend.h"
 #include "kv_transfer/mock_transport.h"
 #include "kv_transfer/transfer_planner.h"
+
+#include <sys/socket.h>
+#include <unistd.h>
 #include "request_service.grpc.pb.h"
 #include "runtime/instance_runtime.h"
 
@@ -617,11 +623,142 @@ void test_e2e_p2p_dedup_fallback_and_d2p_return() {
     CHECK(wait_until([&] { return d1->runtime->transfer_manager()->active_export_count() == 0; }));
 }
 
+// 7. 验证 TransferPlanner Layer-First 展开（不同 num_blocks/page_offset，含 HBM<->DRAM）与连续页合并。
+void test_transfer_planner_layer_first_and_coalescing() {
+    const auto make_info = [](std::string id, PoolTier tier, std::size_t num_blocks, std::size_t page_offset,
+                              std::uint64_t base_addr, std::uint32_t dev_id) {
+        constexpr std::size_t kLayers = 2;
+        constexpr std::size_t kPageBytesPerLayer = 512;
+        PeerTransportInfo info;
+        info.instance_id = id;
+        info.cache_namespace = "lf-ns";
+        info.page_size = 16;
+        info.groups = {{CacheGroupKind::Full}};
+        info.pools.push_back(PoolRegionInfo{
+            .rank = 0,
+            .global_pool_id = 0,
+            .local_pool_id = 0,
+            .tier = tier,
+            .bytes_per_block = kLayers * kPageBytesPerLayer,
+            .num_blocks = num_blocks,
+            .num_layers = kLayers,
+            .page_bytes_per_layer = kPageBytesPerLayer,
+            .page_offset = page_offset,
+            .layer_stride_bytes = (num_blocks + page_offset) * kPageBytesPerLayer,
+            .device_id = dev_id,
+            .base_addr = base_addr,
+            .transport_endpoint = id + "-r0",
+        });
+        return info;
+    };
+
+    // 源端 HBM (page_offset=1, num_blocks=10)，目标端 DRAM (page_offset=0, num_blocks=20)。
+    const auto src = make_info("p0", PoolTier::DeviceHBM, 10, 1, 0x1000000ULL, 0);
+    const auto dst = make_info("d0", PoolTier::HostDRAM, 20, 0, 0x2000000ULL, 0);
+
+    // 页 (2->5) 与 (3->6) 连续，页 (7->9) 不连续：2 层展开为 6 个切片，合并后每层 2 个切片共 4 个 op。
+    const std::vector<PageCopyPair> pairs{{0, 2, 0, 5}, {0, 3, 0, 6}, {0, 7, 0, 9}};
+    const auto ops = TransferPlanner::plan(src, dst, pairs, TransferDirection::RdmaRead);
+    CHECK(ops.size() == 4);
+
+    // Layer 0 连续段: src=(2+1)*512=1536, dst=(5+0)*512=2560, len=1024; 离散段: src=(7+1)*512=4096, dst=9*512=4608, len=512
+    // Layer 1 stride: src=11*512=5632, dst=20*512=10240
+    CHECK(ops[0].src_offset == 3 * 512 && ops[0].dst_offset == 5 * 512 && ops[0].num_bytes == 1024);
+    CHECK(ops[0].src_tier == PoolTier::DeviceHBM && ops[0].dst_tier == PoolTier::HostDRAM);
+    CHECK(ops[1].src_offset == 8 * 512 && ops[1].dst_offset == 9 * 512 && ops[1].num_bytes == 512);
+    CHECK(ops[2].src_offset == 11 * 512 + 3 * 512 && ops[2].dst_offset == 20 * 512 + 5 * 512 &&
+          ops[2].num_bytes == 1024);
+    CHECK(ops[3].src_offset == 11 * 512 + 8 * 512 && ops[3].dst_offset == 20 * 512 + 9 * 512 &&
+          ops[3].num_bytes == 512);
+
+    // 不兼容 num_layers 必须 fail fast。
+    auto bad_dst = dst;
+    bad_dst.pools[0].num_layers = 4;
+    bool threw = false;
+    try {
+        (void)TransferPlanner::plan(src, bad_dst, pairs, TransferDirection::RdmaRead);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+// 8. 验证 IpcTransportBackend 经 socketpair 异步下发 LoadPeerAgent + SubmitTransferBatch 并收口 TransferBatchAck。
+void test_ipc_transport_backend_round_trip() {
+    int fds[2]{-1, -1};
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+
+    std::atomic<bool> woke{false};
+    std::atomic<bool> worker_ok{false};
+    const std::string peer_meta("\x01\x00\xffmeta", 7);
+
+    std::thread mock_worker([fd = fds[1], &peer_meta, &worker_ok] {
+        namespace ipc_wire = laoyao::infer::wire;
+        bool saw_load = false;
+        bool saw_batch = false;
+        bool saw_shutdown = false;
+        while (true) {
+            ipc_wire::MsgType type{};
+            std::vector<std::uint8_t> body;
+            if (ipc::recv_frame(fd, -1, std::nullopt, type, body) != ipc::RecvStatus::Ok) break;
+            if (type == ipc_wire::MsgType::LoadPeerAgent) {
+                const auto msg = ipc_wire::decode_load_peer_agent(body);
+                if (msg.agent_name == "p0-r0" && msg.agent_metadata == peer_meta) saw_load = true;
+            } else if (type == ipc_wire::MsgType::SubmitTransferBatch) {
+                const auto msg = ipc_wire::decode_transfer_batch(body);
+                if (!msg.is_write && msg.remote_agent == "p0-r0" && msg.ops.size() == 1 &&
+                    msg.ops[0] == (ipc_wire::TransferSliceOp{0x2000100ULL, 0x1000200ULL, 512, 1, 0, PoolTier::DeviceHBM,
+                                                             PoolTier::HostDRAM})) {
+                    saw_batch = true;
+                }
+                (void)ipc::send_all(fd, ipc_wire::encode_transfer_batch_ack({msg.sub_batch_id, true, ""}));
+            } else if (type == ipc_wire::MsgType::Shutdown) {
+                saw_shutdown = true;
+                break;
+            }
+        }
+        ::close(fd);
+        worker_ok.store(saw_load && saw_batch && saw_shutdown);
+    });
+
+    {
+        IpcTransportBackend backend({fds[0]});
+        backend.set_wakeup([&] { woke.store(true); });
+        const AgentMetadata meta{"p0-r0", peer_meta};
+        backend.register_peer_agents({&meta, 1});
+
+        const RemoteCopyOp op{
+            .direction = TransferDirection::RdmaRead,
+            .src_endpoint = "p0-r0",
+            .src_rank = 0,
+            .src_tier = PoolTier::HostDRAM,
+            .src_device_id = 0,
+            .src_base_addr = 0x1000000ULL,
+            .src_offset = 0x200ULL,
+            .dst_endpoint = "d0-r0",
+            .dst_rank = 0,
+            .dst_tier = PoolTier::DeviceHBM,
+            .dst_device_id = 1,
+            .dst_base_addr = 0x2000000ULL,
+            .dst_offset = 0x100ULL,
+            .num_bytes = 512,
+        };
+        const auto bid = backend.submit_batch({&op, 1});
+        CHECK(wait_until([&] { return woke.load(); }));
+        const auto done = backend.poll_completed();
+        CHECK(done.size() == 1 && done[0].batch_id == bid && done[0].ok);
+    }
+    mock_worker.join();
+    CHECK(worker_ok.load());
+}
+
 }  // namespace
 
 int main() {
     test_kv_manager_unified_exchange_pending_kv();
     test_transfer_planner_topologies_and_fail_fast();
+    test_transfer_planner_layer_first_and_coalescing();
+    test_ipc_transport_backend_round_trip();
     test_e2e_pd_handoff(TransferDirection::RdmaRead);
     test_e2e_pd_handoff(TransferDirection::RdmaWrite);
     test_e2e_pd_ttl_reclaim_and_fail_fast();

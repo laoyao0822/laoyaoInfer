@@ -42,6 +42,7 @@ add_library(laoyao_engine STATIC
 )
 if(UNIX)
     target_sources(laoyao_engine PRIVATE
+        csrc/engine/worker_channel/ipc_socket.cpp
         csrc/engine/worker_channel/ipc_worker_channel.cpp
         csrc/engine/worker_channel/shared_memory_region.cpp
     )
@@ -124,9 +125,13 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine/fake_worker.py")
         set_tests_properties(engine.ipc_worker PROPERTIES TIMEOUT 30)
 
-        # 真实 GPU 端到端测试二进制（默认始终编译，在具备 CUDA GPU 的节点由 tests/worker/test_gpu_worker.py 调用）。
+        # 真实 GPU 端到端测试二进制（默认始终编译，在具备 CUDA GPU 的节点由 Python 驱动脚本调用）。
         add_executable(gpu_worker_e2e_test tests/engine/gpu_worker_e2e_test.cpp)
         target_link_libraries(gpu_worker_e2e_test PRIVATE laoyao_runtime laoyao_request_proto)
+
+        add_executable(kv_transfer_gpu_e2e_test tests/kv_transfer/kv_transfer_gpu_e2e_test.cpp)
+        target_link_libraries(kv_transfer_gpu_e2e_test PRIVATE laoyao_runtime laoyao_request_proto)
+        add_dependencies(kv_transfer_gpu_e2e_test laoyao-infer)
 
         add_executable(main_binary_e2e_test tests/runtime/main_binary_e2e_test.cpp)
         target_link_libraries(main_binary_e2e_test PRIVATE laoyao_runtime laoyao_request_proto)

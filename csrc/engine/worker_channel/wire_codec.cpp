@@ -260,6 +260,24 @@ std::vector<std::uint8_t> encode_init_ack(const InitAck& ack) {
     Writer w(MsgType::InitAck);
     w.flag(ack.ok);
     w.str(ack.error);
+    w.flag(ack.transfer_meta.has_value());
+    if (ack.transfer_meta) {
+        const auto& tm = *ack.transfer_meta;
+        w.str(tm.agent_name);
+        w.str(tm.agent_metadata);
+        w.count(tm.pools.size());
+        for (const auto& p : tm.pools) {
+            w.u32(static_cast<std::uint32_t>(p.local_pool_id));
+            w.u8(static_cast<std::uint8_t>(p.tier));
+            w.u64(p.base_addr);
+            w.u64(p.num_layers);
+            w.u64(p.page_bytes_per_layer);
+            w.u64(p.page_offset);
+            w.u64(p.layer_stride_bytes);
+            w.u32(p.device_id);
+            w.u32(p.rkey);
+        }
+    }
     return w.finish();
 }
 
@@ -278,6 +296,8 @@ std::vector<std::uint8_t> encode_execution_plan(const ExecutionPlan& plan) {
         w.u64(req.end);
         w.flag(req.sample);
         write_slot_deltas(w, req.slots);
+        w.flag(req.initial_decode_token.has_value());
+        if (req.initial_decode_token) w.i32(*req.initial_decode_token);
     }
     w.count(plan.cached_requests.size());
     for (const auto& req : plan.cached_requests) {
@@ -326,6 +346,39 @@ std::vector<std::uint8_t> encode_worker_output(const WorkerOutput& output) {
 }
 
 std::vector<std::uint8_t> encode_shutdown() { return Writer(MsgType::Shutdown).finish(); }
+
+std::vector<std::uint8_t> encode_load_peer_agent(const LoadPeerAgentMsg& msg) {
+    Writer w(MsgType::LoadPeerAgent);
+    w.str(msg.agent_name);
+    w.str(msg.agent_metadata);
+    return w.finish();
+}
+
+std::vector<std::uint8_t> encode_transfer_batch(const TransferBatchMsg& msg) {
+    Writer w(MsgType::SubmitTransferBatch);
+    w.u64(msg.sub_batch_id);
+    w.flag(msg.is_write);
+    w.str(msg.remote_agent);
+    w.count(msg.ops.size());
+    for (const auto& op : msg.ops) {
+        w.u64(op.local_addr);
+        w.u64(op.remote_addr);
+        w.u64(op.num_bytes);
+        w.u32(op.local_device_id);
+        w.u32(op.remote_device_id);
+        w.u8(static_cast<std::uint8_t>(op.local_tier));
+        w.u8(static_cast<std::uint8_t>(op.remote_tier));
+    }
+    return w.finish();
+}
+
+std::vector<std::uint8_t> encode_transfer_batch_ack(const TransferBatchAckMsg& ack) {
+    Writer w(MsgType::TransferBatchAck);
+    w.u64(ack.sub_batch_id);
+    w.flag(ack.ok);
+    w.str(ack.error);
+    return w.finish();
+}
 
 WorkerSpec decode_worker_spec(std::span<const std::uint8_t> payload) {
     Reader r(payload);
@@ -393,6 +446,31 @@ KVInitPlan decode_kv_init_plan(std::span<const std::uint8_t> payload) {
 InitAck decode_init_ack(std::span<const std::uint8_t> payload) {
     Reader r(payload);
     InitAck ack{r.flag(), r.str()};
+    if (r.flag()) {
+        WorkerTransferMeta tm;
+        tm.agent_name = r.str();
+        tm.agent_metadata = r.str();
+        const auto num_pools = static_cast<std::size_t>(r.u32());
+        tm.pools.reserve(num_pools);
+        for (std::size_t i = 0; i < num_pools; ++i) {
+            RegisteredPoolInfo p;
+            p.local_pool_id = r.u32();
+            const auto tier_raw = r.u8();
+            if (tier_raw > static_cast<std::uint8_t>(PoolTier::HostDRAM)) {
+                throw std::runtime_error("invalid PoolTier in InitAck wire frame");
+            }
+            p.tier = static_cast<PoolTier>(tier_raw);
+            p.base_addr = r.u64();
+            p.num_layers = static_cast<std::size_t>(r.u64());
+            p.page_bytes_per_layer = static_cast<std::size_t>(r.u64());
+            p.page_offset = static_cast<std::size_t>(r.u64());
+            p.layer_stride_bytes = static_cast<std::size_t>(r.u64());
+            p.device_id = r.u32();
+            p.rkey = r.u32();
+            tm.pools.push_back(p);
+        }
+        ack.transfer_meta = std::move(tm);
+    }
     r.expect_eof();
     return ack;
 }
@@ -420,6 +498,7 @@ ExecutionPlan decode_execution_plan(std::span<const std::uint8_t> payload) {
         req.end = static_cast<std::size_t>(r.u64());
         req.sample = r.flag();
         req.slots = read_slot_deltas(r);
+        if (r.flag()) req.initial_decode_token = r.i32();
         plan.new_requests.push_back(std::move(req));
     }
 
@@ -490,6 +569,48 @@ WorkerOutput decode_worker_output(std::span<const std::uint8_t> payload) {
     }
     r.expect_eof();
     return output;
+}
+
+LoadPeerAgentMsg decode_load_peer_agent(std::span<const std::uint8_t> payload) {
+    Reader r(payload);
+    LoadPeerAgentMsg msg{r.str(), r.str()};
+    r.expect_eof();
+    return msg;
+}
+
+TransferBatchMsg decode_transfer_batch(std::span<const std::uint8_t> payload) {
+    Reader r(payload);
+    TransferBatchMsg msg;
+    msg.sub_batch_id = r.u64();
+    msg.is_write = r.flag();
+    msg.remote_agent = r.str();
+    const auto n = static_cast<std::size_t>(r.u32());
+    msg.ops.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        TransferSliceOp op;
+        op.local_addr = r.u64();
+        op.remote_addr = r.u64();
+        op.num_bytes = r.u64();
+        op.local_device_id = r.u32();
+        op.remote_device_id = r.u32();
+        const auto lt = r.u8();
+        const auto rt = r.u8();
+        if (lt > static_cast<std::uint8_t>(PoolTier::HostDRAM) || rt > static_cast<std::uint8_t>(PoolTier::HostDRAM)) {
+            throw std::runtime_error("invalid PoolTier in TransferBatch wire frame");
+        }
+        op.local_tier = static_cast<PoolTier>(lt);
+        op.remote_tier = static_cast<PoolTier>(rt);
+        msg.ops.push_back(op);
+    }
+    r.expect_eof();
+    return msg;
+}
+
+TransferBatchAckMsg decode_transfer_batch_ack(std::span<const std::uint8_t> payload) {
+    Reader r(payload);
+    TransferBatchAckMsg ack{r.u64(), r.flag(), r.str()};
+    r.expect_eof();
+    return ack;
 }
 
 }  // namespace laoyao::infer::wire

@@ -50,6 +50,16 @@ message PoolRegionInfoProto {
   uint64 base_addr = 12;
   uint32 rkey = 13;
   string transport_endpoint = 14;
+  uint64 num_layers = 15;
+  uint64 page_bytes_per_layer = 16;
+  uint64 page_offset = 17;
+  uint64 layer_stride_bytes = 18;
+  uint32 device_id = 19;
+}
+
+message AgentMetadataProto {
+  string agent_name = 1;
+  bytes metadata = 2;
 }
 
 message GetPeerInfoRequest {}
@@ -65,6 +75,7 @@ message PeerTransportInfoProto {
   TransferDirectionProto preferred_direction = 8;
   repeated CacheGroupSpecProto groups = 9;
   repeated PoolRegionInfoProto pools = 10;
+  repeated AgentMetadataProto agent_metadatas = 11;
 }
 
 message PhysicalPageProto {
@@ -108,11 +119,16 @@ message RemoteCopyOpProto {
   uint32 dst_rkey = 12;
   uint64 dst_offset = 13;
   uint64 num_bytes = 14;
+  PoolTierProto src_tier = 15;
+  uint32 src_device_id = 16;
+  PoolTierProto dst_tier = 17;
+  uint32 dst_device_id = 18;
 }
 
 message WriteTriggerProto {
   string lease_id = 1;
   repeated RemoteCopyOpProto ops = 2;
+  repeated AgentMetadataProto peer_agents = 3;
 }
 
 message AcquireSourceRequest {

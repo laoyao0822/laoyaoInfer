@@ -101,7 +101,8 @@ KVTransferClient::AcquireResult KVTransferClient::acquire_prefix(const std::stri
 
 KVTransferClient::WriteResult KVTransferClient::trigger_write(const std::string& peer_address,
                                                               const std::string& lease_id,
-                                                              std::span<const RemoteCopyOp> ops) {
+                                                              std::span<const RemoteCopyOp> ops,
+                                                              std::span<const AgentMetadata> peer_agents) {
     auto stub = get_stub(peer_address);
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + rpc_timeout_);
@@ -109,6 +110,11 @@ KVTransferClient::WriteResult KVTransferClient::trigger_write(const std::string&
     auto* wt = req.mutable_write_trigger();
     wt->set_lease_id(lease_id);
     for (const auto& op : ops) *wt->add_ops() = detail::to_proto(op);
+    for (const auto& pa : peer_agents) {
+        auto* msg = wt->add_peer_agents();
+        msg->set_agent_name(pa.agent_name);
+        msg->set_metadata(pa.metadata);
+    }
     transfer::v1::AcquireSourceResponse resp;
     const auto status = stub->AcquireSource(&ctx, req, &resp);
     if (!status.ok()) return {false, "AcquireSource(write_trigger) failed: " + status.error_message()};

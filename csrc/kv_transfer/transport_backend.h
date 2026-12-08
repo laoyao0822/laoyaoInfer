@@ -25,6 +25,9 @@ public:
     // 反注册已登记的物理池内存段。
     virtual void unregister_pool(std::size_t rank, PoolId local_pool_id) = 0;
 
+    // 可选：缓存对端 Agent 不透明握手元数据（如 NIXL get_agent_metadata() blob），供后端懒建连。
+    virtual void register_peer_agents(std::span<const AgentMetadata>) {}
+
     // 异步提交一批跨实例块拷贝操作（支持 RDMA READ 与 RDMA WRITE），返回唯一 batch_id。
     [[nodiscard]] virtual std::uint64_t submit_batch(std::span<const RemoteCopyOp> ops) = 0;
 

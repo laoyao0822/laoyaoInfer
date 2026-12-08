@@ -78,6 +78,7 @@ std::vector<ExecutionPlan> StepPlanPipeline::freeze(StepPlanDraft&& draft) {
                     if (req.include_prompt) item.prompt_token_ids = req.new_meta->prompt_token_ids;
                     item.max_new_tokens = req.new_meta->max_new_tokens;
                     item.eos_token_ids = req.new_meta->eos_token_ids;
+                    item.initial_decode_token = req.new_meta->initial_decode_token;
                 }
                 exec.new_requests.push_back(std::move(item));
             } else {

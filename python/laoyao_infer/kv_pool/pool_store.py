@@ -26,6 +26,10 @@ class GroupPoolSpec:
     def bytes_per_block(self) -> int:
         return self.num_layers * self.page_bytes_per_layer
 
+    @property
+    def layer_stride_bytes(self) -> int:
+        return self.total_slots * self.page_bytes_per_layer
+
 
 @dataclass(frozen=True)
 class PoolLayoutSpec:
@@ -38,6 +42,10 @@ class PoolLayoutSpec:
     @property
     def bytes_per_block(self) -> int:
         return self.num_layers * self.page_bytes_per_layer
+
+    @property
+    def layer_stride_bytes(self) -> int:
+        return self.total_slots * self.page_bytes_per_layer
 
 
 class PhysicalKVPool:
@@ -77,6 +85,10 @@ class PhysicalKVPool:
     @property
     def bytes_per_block(self) -> int:
         return self.num_layers * self.page_bytes_per_layer
+
+    @property
+    def layer_stride_bytes(self) -> int:
+        return self.total_slots * self.page_bytes_per_layer
 
     @property
     def is_cuda_registered(self) -> bool:
@@ -375,6 +387,9 @@ class KVPoolStore:
 
     def pools_by_tier(self, tier: PoolTier) -> dict[int, PhysicalKVPool]:
         return {pid: p for pid, p in self._pools.items() if p.tier == tier}
+
+    def all_pools(self) -> list[PhysicalKVPool]:
+        return [self._pools[pid] for pid in sorted(self._pools)]
 
     def close(self) -> None:
         for pool in self._pools.values():

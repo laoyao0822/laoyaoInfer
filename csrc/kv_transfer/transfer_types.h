@@ -35,11 +35,25 @@ struct PoolRegionInfo {
     bool tp_shared = false;
     std::size_t bytes_per_block = 0;
     std::size_t num_blocks = 0;
+    // 可选 Layer-First 物理几何（num_layers == 0 表示扁平 Block-First 布局，兼容进程内 Mock）。
+    std::size_t num_layers = 0;
+    std::size_t page_bytes_per_layer = 0;
+    std::size_t page_offset = 0;
+    std::size_t layer_stride_bytes = 0;
+    std::uint32_t device_id = 0;
     std::uint64_t base_addr = 0;
     std::uint32_t rkey = 0;
     std::string transport_endpoint;
 
     bool operator==(const PoolRegionInfo&) const = default;
+};
+
+// 单个传输 Agent 的不透明握手元数据（如 NIXL get_agent_metadata() 二进制 blob）。
+struct AgentMetadata {
+    std::string agent_name;
+    std::string metadata;
+
+    bool operator==(const AgentMetadata&) const = default;
 };
 
 // 实例级静态传输描述快照（通过 GetPeerInfo 首次建连交换并缓存，运行期不可变）。
@@ -54,6 +68,7 @@ struct PeerTransportInfo {
     TransferDirection preferred_direction = TransferDirection::RdmaRead;
     std::vector<CacheGroupSpec> groups;
     std::vector<PoolRegionInfo> pools;
+    std::vector<AgentMetadata> agent_metadatas;
 
     bool operator==(const PeerTransportInfo&) const = default;
 };
@@ -89,6 +104,8 @@ struct RemoteCopyOp {
     std::string src_endpoint;
     std::size_t src_rank = 0;
     PoolId src_local_pool_id = 0;
+    PoolTier src_tier = PoolTier::DeviceHBM;
+    std::uint32_t src_device_id = 0;
     std::uint64_t src_base_addr = 0;
     std::uint32_t src_rkey = 0;
     std::size_t src_offset = 0;
@@ -96,6 +113,8 @@ struct RemoteCopyOp {
     std::string dst_endpoint;
     std::size_t dst_rank = 0;
     PoolId dst_local_pool_id = 0;
+    PoolTier dst_tier = PoolTier::DeviceHBM;
+    std::uint32_t dst_device_id = 0;
     std::uint64_t dst_base_addr = 0;
     std::uint32_t dst_rkey = 0;
     std::size_t dst_offset = 0;
@@ -112,11 +131,12 @@ struct TransferBatchCompletion {
     std::string error;
 };
 
-// 根据启动期拓扑、KVManager、池绑定表与各 Worker 分配计划构造静态 PeerTransportInfo。
+// 根据启动期拓扑、KVManager、池绑定表、Worker 分配计划与可选 InitAck 注册元数据构造静态 PeerTransportInfo。
 [[nodiscard]] PeerTransportInfo build_peer_transport_info(
     std::string instance_id, const ParallelTopology& topology, const KVManager& kv_manager,
     const PoolBindingTable& bindings, std::span<const KVInitPlan> worker_plans,
     std::span<const CacheGroupSpec> group_specs, std::string transport_endpoint,
-    TransferDirection preferred_direction = TransferDirection::RdmaRead);
+    TransferDirection preferred_direction = TransferDirection::RdmaRead,
+    std::span<const std::optional<WorkerTransferMeta>> worker_transfer_metas = {});
 
 }  // namespace laoyao::infer

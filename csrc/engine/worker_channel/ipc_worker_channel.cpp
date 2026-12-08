@@ -1,6 +1,7 @@
 #include "engine/worker_channel/ipc_worker_channel.h"
 
 #include "config/server_args.h"
+#include "engine/worker_channel/ipc_socket.h"
 #include "engine/worker_channel/shared_memory_region.h"
 #include "engine/worker_channel/wire_codec.h"
 
@@ -10,7 +11,6 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <iomanip>
 #include <poll.h>
 #include <sstream>
@@ -23,45 +23,14 @@
 namespace laoyao::infer {
 namespace {
 
-using SteadyClock = std::chrono::steady_clock;
-
-void set_cloexec(int fd) {
-    const int flags = fcntl(fd, F_GETFD);
-    if (flags >= 0) (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-}
-
-void set_nonblock(int fd) {
-    const int flags = fcntl(fd, F_GETFL);
-    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
-void disable_sigpipe(int fd) {
-#ifdef SO_NOSIGPIPE
-    const int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#else
-    (void)fd;
-#endif
-}
-
-bool send_all(int fd, std::span<const std::uint8_t> data) {
-    std::size_t sent = 0;
-#ifdef MSG_NOSIGNAL
-    constexpr int kFlags = MSG_NOSIGNAL;
-#else
-    constexpr int kFlags = 0;
-#endif
-    while (sent < data.size()) {
-        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, kFlags);
-        if (n > 0) {
-            sent += static_cast<std::size_t>(n);
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        return false;
-    }
-    return true;
-}
+using ipc::close_fd;
+using ipc::disable_sigpipe;
+using ipc::recv_frame;
+using ipc::RecvStatus;
+using ipc::send_all;
+using ipc::set_cloexec;
+using ipc::set_nonblock;
+using ipc::SteadyClock;
 
 bool send_frame_with_fds(int sock_fd, std::span<const std::uint8_t> data, std::span<const int> fds) {
     if (fds.empty()) return send_all(sock_fd, data);
@@ -99,70 +68,6 @@ bool send_frame_with_fds(int sock_fd, std::span<const std::uint8_t> data, std::s
         return send_all(sock_fd, data.subspan(static_cast<std::size_t>(sent)));
     }
     return true;
-}
-
-enum class RecvStatus { Ok, Stopped, Timeout, Eof, Error };
-
-RecvStatus recv_exact(int fd, std::uint8_t* dst, std::size_t len, int stop_fd,
-                      std::optional<SteadyClock::time_point> deadline) {
-    std::size_t got = 0;
-    while (got < len) {
-        int timeout_ms = -1;
-        if (deadline) {
-            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - SteadyClock::now());
-            if (rem.count() <= 0) return RecvStatus::Timeout;
-            timeout_ms = static_cast<int>(rem.count());
-        }
-
-        pollfd pfds[2]{};
-        nfds_t nfds = 0;
-        if (stop_fd >= 0) pfds[nfds++] = {.fd = stop_fd, .events = POLLIN, .revents = 0};
-        const nfds_t fd_idx = nfds;
-        pfds[nfds++] = {.fd = fd, .events = POLLIN, .revents = 0};
-
-        const int ready = ::poll(pfds, nfds, timeout_ms);
-        if (ready < 0) {
-            if (errno == EINTR) continue;
-            return RecvStatus::Error;
-        }
-        if (ready == 0) return RecvStatus::Timeout;
-        if (stop_fd >= 0 && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) return RecvStatus::Stopped;
-        if (pfds[fd_idx].revents & (POLLERR | POLLNVAL)) return RecvStatus::Error;
-
-        const ssize_t n = ::recv(fd, dst + got, len - got, 0);
-        if (n > 0) {
-            got += static_cast<std::size_t>(n);
-            continue;
-        }
-        if (n == 0) return RecvStatus::Eof;
-        if (errno == EINTR) continue;
-        return RecvStatus::Error;
-    }
-    return RecvStatus::Ok;
-}
-
-RecvStatus recv_frame(int fd, int stop_fd, std::optional<SteadyClock::time_point> deadline, wire::MsgType& out_type,
-                      std::vector<std::uint8_t>& out_payload) {
-    std::uint8_t hdr[wire::kFrameHeaderBytes]{};
-    const auto hdr_status = recv_exact(fd, hdr, wire::kFrameHeaderBytes, stop_fd, deadline);
-    if (hdr_status != RecvStatus::Ok) return hdr_status;
-
-    const std::uint32_t payload_len = static_cast<std::uint32_t>(hdr[0]) | (static_cast<std::uint32_t>(hdr[1]) << 8) |
-                                      (static_cast<std::uint32_t>(hdr[2]) << 16) |
-                                      (static_cast<std::uint32_t>(hdr[3]) << 24);
-    if (payload_len > wire::kMaxFramePayloadBytes) return RecvStatus::Error;
-
-    out_type = static_cast<wire::MsgType>(hdr[4]);
-    out_payload.resize(payload_len);
-    if (payload_len == 0) return RecvStatus::Ok;
-    return recv_exact(fd, out_payload.data(), payload_len, stop_fd, deadline);
-}
-
-void close_fd(int& fd) {
-    if (fd >= 0) {
-        ::close(fd);
-        fd = -1;
-    }
 }
 
 }  // namespace
@@ -208,10 +113,24 @@ void IpcWorkerChannel::spawn_workers() {
         set_cloexec(fds[0]);
         disable_sigpipe(fds[0]);
 
+        int xfer_fds[2]{-1, -1};
+        if (config_.enable_transfer_channel) {
+            if (::socketpair(AF_UNIX, SOCK_STREAM, 0, xfer_fds) != 0) {
+                ::close(fds[0]);
+                ::close(fds[1]);
+                stop_and_reap_workers();
+                throw std::runtime_error("failed to create transfer socketpair for worker rank " + std::to_string(r));
+            }
+            set_cloexec(xfer_fds[0]);
+            disable_sigpipe(xfer_fds[0]);
+        }
+
         const pid_t pid = ::fork();
         if (pid < 0) {
             ::close(fds[0]);
             ::close(fds[1]);
+            close_fd(xfer_fds[0]);
+            close_fd(xfer_fds[1]);
             stop_and_reap_workers();
             throw std::runtime_error("failed to fork worker rank " + std::to_string(r));
         }
@@ -220,6 +139,7 @@ void IpcWorkerChannel::spawn_workers() {
             sigemptyset(&empty);
             ::sigprocmask(SIG_SETMASK, &empty, nullptr);
             ::close(fds[0]);
+            if (xfer_fds[0] >= 0) ::close(xfer_fds[0]);
             const std::string rank_s = std::to_string(r);
             const std::string world_s = std::to_string(world_size);
             const std::string out_s = std::to_string(domain_output_rank);
@@ -240,12 +160,17 @@ void IpcWorkerChannel::spawn_workers() {
             ::setenv("LAOYAO_CP_SIZE", cp_s.c_str(), 1);
             ::setenv("LAOYAO_EP_SIZE", ep_s.c_str(), 1);
             ::setenv("LAOYAO_IPC_FD", fd_s.c_str(), 1);
+            if (xfer_fds[1] >= 0) {
+                const std::string xfer_s = std::to_string(xfer_fds[1]);
+                ::setenv("LAOYAO_TRANSFER_FD", xfer_s.c_str(), 1);
+            }
             for (const auto& [k, v] : config_.env) ::setenv(k.c_str(), v.c_str(), 1);
             ::execvp(argv[0], argv.data());
             ::_exit(127);
         }
         ::close(fds[1]);
-        workers_[r] = {.pid = pid, .fd = fds[0], .reaped = false};
+        close_fd(xfer_fds[1]);
+        workers_[r] = {.pid = pid, .fd = fds[0], .transfer_fd = xfer_fds[0], .reaped = false};
     }
     spawned_ = true;
 }
@@ -344,6 +269,7 @@ void IpcWorkerChannel::init_kv(std::span<const KVInitPlan> plans,
         }
 
         std::vector<bool> acked(world_size, false);
+        transfer_metas_.assign(world_size, std::nullopt);
         std::size_t remaining = world_size;
         while (remaining > 0) {
             const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - SteadyClock::now());
@@ -379,6 +305,7 @@ void IpcWorkerChannel::init_kv(std::span<const KVInitPlan> plans,
                 if (!ack.ok) {
                     throw std::runtime_error("worker rank " + std::to_string(r) + " init_kv error: " + ack.error);
                 }
+                transfer_metas_[r] = ack.transfer_meta;
                 acked[r] = true;
                 --remaining;
             }
@@ -423,6 +350,18 @@ std::optional<WorkerOutput> IpcWorkerChannel::try_recv_output() {
 std::optional<std::string> IpcWorkerChannel::worker_error() const {
     std::lock_guard lock(mutex_);
     return error_;
+}
+
+std::vector<int> IpcWorkerChannel::take_transfer_fds() {
+    std::lock_guard lock(mutex_);
+    if (!config_.enable_transfer_channel) return {};
+    std::vector<int> fds;
+    fds.reserve(workers_.size());
+    for (auto& w : workers_) {
+        fds.push_back(w.transfer_fd);
+        w.transfer_fd = -1;
+    }
+    return fds;
 }
 
 std::vector<pid_t> IpcWorkerChannel::worker_pids() const {
@@ -561,6 +500,7 @@ std::string IpcWorkerChannel::describe_worker_exit(std::size_t rank) {
 void IpcWorkerChannel::stop_and_reap_workers() {
     const auto shutdown_frame = wire::encode_shutdown();
     for (auto& w : workers_) {
+        close_fd(w.transfer_fd);
         if (w.fd >= 0) {
             (void)send_all(w.fd, shutdown_frame);
             close_fd(w.fd);
@@ -653,11 +593,24 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
         cfg.command.push_back("--dtype");
         cfg.command.push_back(e.dtype);
     }
+    if (!args.kv_transfer.backend.empty()) {
+        cfg.enable_transfer_channel = true;
+        cfg.command.push_back("--kv-transfer-backend");
+        cfg.command.push_back(args.kv_transfer.backend);
+    }
     cfg.env = {
         {"PYTHONDONTWRITEBYTECODE", "1"},
         {"MASTER_ADDR", e.master_addr},
         {"MASTER_PORT", std::to_string(e.master_port)},
     };
+    if (!args.kv_transfer.backend.empty()) {
+        const std::string inst =
+            !args.kv_transfer.instance_id.empty()
+                ? args.kv_transfer.instance_id
+                : (std::string(args.role == InstanceRole::Decode ? "decode-" : "prefill-") +
+                   std::to_string(::getpid()));
+        cfg.env.emplace_back("LAOYAO_KV_TRANSFER_INSTANCE_ID", inst);
+    }
     cfg.dram_hugepage_bytes = static_cast<std::size_t>(e.dram_kv_hugepage_size);
     cfg.handshake_timeout_ms = e.handshake_timeout_ms;
     cfg.shutdown_timeout_ms = e.shutdown_timeout_ms;

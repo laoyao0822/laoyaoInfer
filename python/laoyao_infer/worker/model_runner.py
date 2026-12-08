@@ -46,7 +46,7 @@ class WorkerConfig:
 class ModelRunner:
     """Executes C++ ExecutionPlans on one GPU rank in Eager mode (Stage 3a)."""
 
-    def __init__(self, config: WorkerConfig, output_rank: int = 0) -> None:
+    def __init__(self, config: WorkerConfig, output_rank: int = 0, *, sync_after_step: bool = False) -> None:
         if config.page_size <= 0:
             raise ValueError("page_size must be positive")
         if not (0.0 < config.gpu_memory_utilization <= 1.0):
@@ -60,6 +60,7 @@ class ModelRunner:
         self.config = config
         self.rank = ps.rank
         self.output_rank = output_rank
+        self._sync_after_step = sync_after_step
         self.device = torch.device("cuda", torch.cuda.current_device())
 
         self.model_config = load_model_config(config.model_path)
@@ -320,7 +321,9 @@ class ModelRunner:
         deltas_by_group: list[list[tuple[int, bool, GroupSlotDelta]]] = [[] for _ in self.attn_backends]
 
         for req in plan.new_requests:
-            slot = self.request_slots.add_request(req.request_id, req.prompt_token_ids)
+            slot = self.request_slots.add_request(
+                req.request_id, req.prompt_token_ids, initial_decode_token=req.initial_decode_token
+            )
             items.append((req, slot))
             for delta in req.slots:
                 deltas_by_group[delta.local_group_id].append((slot, True, delta))
@@ -352,7 +355,11 @@ class ModelRunner:
             sampled_tokens_gpu = self.sampler(logits, output_rank=self.output_rank)
             self.request_slots.update_sampled_tokens(sampled_req_slots, sampled_tokens_gpu)
 
-        # 6. 仅 output_rank 执行唯一一次小张量 D2H 并封装 WorkerOutput 回包。
+        # 6. 跨实例 KV 传输启用时确保本卡写入的 KV 在前向返回前对 RDMA 可见（output_rank 有采样时由 tolist 隐式同步）。
+        if self._sync_after_step and (self.rank != self.output_rank or sampled_tokens_gpu is None):
+            torch.cuda.current_stream(self.device).synchronize()
+
+        # 7. 仅 output_rank 执行唯一一次小张量 D2H 并封装 WorkerOutput 回包。
         if self.rank != self.output_rank:
             return None
 

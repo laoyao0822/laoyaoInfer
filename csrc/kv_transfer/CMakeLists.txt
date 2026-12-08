@@ -37,5 +37,8 @@ add_library(laoyao_kv_transfer STATIC
     kv_transfer_client.cpp
     transfer_manager.cpp
 )
+if(UNIX)
+    target_sources(laoyao_kv_transfer PRIVATE ipc_transport_backend.cpp)
+endif()
 target_link_libraries(laoyao_kv_transfer PUBLIC laoyao_engine laoyao_kv_manager laoyao_kv_transfer_proto Threads::Threads)
 set_target_properties(laoyao_kv_transfer PROPERTIES CXX_EXTENSIONS OFF)

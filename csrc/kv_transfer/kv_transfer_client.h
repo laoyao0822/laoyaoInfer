@@ -38,9 +38,10 @@ public:
     [[nodiscard]] AcquireResult acquire_prefix(const std::string& peer_address, const std::string& cache_namespace,
                                                std::size_t page_size, std::span<const BlockHash> hashes);
 
-    // 物理 RDMA WRITE 模式：触发源端执行批量写入并由源端在写完后就地释放租约。
+    // 物理 RDMA WRITE 模式：触发源端执行批量写入（附带目标端 agent 元数据供源端懒建连）并就地释放租约。
     [[nodiscard]] WriteResult trigger_write(const std::string& peer_address, const std::string& lease_id,
-                                            std::span<const RemoteCopyOp> ops);
+                                            std::span<const RemoteCopyOp> ops,
+                                            std::span<const AgentMetadata> peer_agents = {});
 
     // 释放源端导出租约（PrefixPin 或 PromptLast RequestKV）。
     bool release_source(const std::string& peer_address, const std::string& lease_id);

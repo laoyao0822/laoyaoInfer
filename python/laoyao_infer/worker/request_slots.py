@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Optional, Sequence
 
 import torch
 
@@ -26,7 +26,12 @@ class RequestSlots:
     def active_count(self) -> int:
         return len(self._id_to_slot)
 
-    def add_request(self, request_id: str, prompt_token_ids: Sequence[int]) -> int:
+    def add_request(
+        self,
+        request_id: str,
+        prompt_token_ids: Sequence[int],
+        initial_decode_token: Optional[int] = None,
+    ) -> int:
         if request_id in self._id_to_slot:
             raise ValueError(f"duplicate active request_id: {request_id}")
         if not self._free_slots:
@@ -36,8 +41,11 @@ class RequestSlots:
         prompt = list(prompt_token_ids)
         self._prompts[slot] = prompt
         self._prompt_lens[slot] = len(prompt)
-        # 为 PD 分离 Decode 实例等直接进入 Decode 阶段的请求初始化兜底 token。
-        init_tok = int(prompt[-1]) if prompt else 0
+        # PD 分离 Decode 实例首步显式注入 Prefill 采样出的首 token；本地 Prefill 请求兜底取末位 prompt token。
+        if initial_decode_token is not None:
+            init_tok = int(initial_decode_token)
+        else:
+            init_tok = int(prompt[-1]) if prompt else 0
         self.last_sampled_token[slot] = init_tok
         return slot
 

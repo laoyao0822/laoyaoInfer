@@ -45,6 +45,9 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
           defaults.engine.cache_namespace == "default" && defaults.engine.handshake_timeout_ms == 600000 &&
           defaults.engine.shutdown_timeout_ms == 20000);
     CHECK(defaults.kv_manager == KVManagerArgs{});
+    CHECK(defaults.kv_transfer == KVTransferArgs{});
+    CHECK(defaults.kv_transfer.backend.empty() && defaults.kv_transfer.direction == "read" &&
+          defaults.kv_transfer.export_ttl_ms == 30000 && defaults.kv_transfer.rpc_timeout_ms == 5000);
     CHECK(!defaults.kv_manager.enable_watermark && defaults.kv_manager.hbm_high_watermark == 0.85 &&
           defaults.kv_manager.hbm_low_watermark == 0.75 && defaults.kv_manager.max_demote_per_step == 32 &&
           defaults.kv_manager.max_drop_per_step == 64);
@@ -97,6 +100,14 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(!parse({"infer", "--config", config_path, "--enable_cuda_graph=false"}).engine.enable_cuda_graph);
     CHECK(!overridden.kv_manager.enable_watermark && overridden.kv_manager.hbm_high_watermark == 0.90 &&
           overridden.kv_manager.hbm_low_watermark == 0.60 && overridden.kv_manager.max_demote_per_step == 8);
+    const auto kt = parse({"infer", "--kv_transfer_backend=nixl", "--kv_transfer_direction=write",
+                           "--kv_transfer_export_ttl_ms=12000", "--kv_transfer_rpc_timeout_ms=3000",
+                           "--kv_transfer_advertise_address=10.0.0.1:50051", "--kv_transfer_instance_id=p0"});
+    CHECK(kt.kv_transfer == (KVTransferArgs{"nixl", "write", 12000, 3000, "10.0.0.1:50051", "p0"}));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--kv_transfer_backend=unknown"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--kv_transfer_direction=push"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--kv_transfer_export_ttl_ms=0"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--kv_transfer_rpc_timeout_ms=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "other"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dp_balance_policy", "invalid"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "fcfs-maxbatch"}); }));

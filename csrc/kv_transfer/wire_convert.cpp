@@ -100,6 +100,16 @@ wire::PeerTransportInfoProto to_proto(const PeerTransportInfo& info) {
         pr->set_base_addr(r.base_addr);
         pr->set_rkey(r.rkey);
         pr->set_transport_endpoint(r.transport_endpoint);
+        pr->set_num_layers(r.num_layers);
+        pr->set_page_bytes_per_layer(r.page_bytes_per_layer);
+        pr->set_page_offset(r.page_offset);
+        pr->set_layer_stride_bytes(r.layer_stride_bytes);
+        pr->set_device_id(r.device_id);
+    }
+    for (const auto& a : info.agent_metadatas) {
+        auto* pa = out.add_agent_metadatas();
+        pa->set_agent_name(a.agent_name);
+        pa->set_metadata(a.metadata);
     }
     return out;
 }
@@ -136,10 +146,19 @@ PeerTransportInfo from_proto(const wire::PeerTransportInfoProto& proto) {
             .tp_shared = pr.tp_shared(),
             .bytes_per_block = static_cast<std::size_t>(pr.bytes_per_block()),
             .num_blocks = static_cast<std::size_t>(pr.num_blocks()),
+            .num_layers = static_cast<std::size_t>(pr.num_layers()),
+            .page_bytes_per_layer = static_cast<std::size_t>(pr.page_bytes_per_layer()),
+            .page_offset = static_cast<std::size_t>(pr.page_offset()),
+            .layer_stride_bytes = static_cast<std::size_t>(pr.layer_stride_bytes()),
+            .device_id = pr.device_id(),
             .base_addr = pr.base_addr(),
             .rkey = pr.rkey(),
             .transport_endpoint = pr.transport_endpoint(),
         });
+    }
+    info.agent_metadatas.reserve(static_cast<std::size_t>(proto.agent_metadatas_size()));
+    for (const auto& pa : proto.agent_metadatas()) {
+        info.agent_metadatas.push_back({pa.agent_name(), pa.metadata()});
     }
     return info;
 }
@@ -182,6 +201,10 @@ wire::RemoteCopyOpProto to_proto(const RemoteCopyOp& op) {
     out.set_dst_rkey(op.dst_rkey);
     out.set_dst_offset(op.dst_offset);
     out.set_num_bytes(op.num_bytes);
+    out.set_src_tier(to_wire_tier(op.src_tier));
+    out.set_src_device_id(op.src_device_id);
+    out.set_dst_tier(to_wire_tier(op.dst_tier));
+    out.set_dst_device_id(op.dst_device_id);
     return out;
 }
 
@@ -191,12 +214,16 @@ RemoteCopyOp from_proto(const wire::RemoteCopyOpProto& proto) {
         .src_endpoint = proto.src_endpoint(),
         .src_rank = static_cast<std::size_t>(proto.src_rank()),
         .src_local_pool_id = static_cast<PoolId>(proto.src_local_pool_id()),
+        .src_tier = from_wire_tier(proto.src_tier()),
+        .src_device_id = proto.src_device_id(),
         .src_base_addr = proto.src_base_addr(),
         .src_rkey = proto.src_rkey(),
         .src_offset = static_cast<std::size_t>(proto.src_offset()),
         .dst_endpoint = proto.dst_endpoint(),
         .dst_rank = static_cast<std::size_t>(proto.dst_rank()),
         .dst_local_pool_id = static_cast<PoolId>(proto.dst_local_pool_id()),
+        .dst_tier = from_wire_tier(proto.dst_tier()),
+        .dst_device_id = proto.dst_device_id(),
         .dst_base_addr = proto.dst_base_addr(),
         .dst_rkey = proto.dst_rkey(),
         .dst_offset = static_cast<std::size_t>(proto.dst_offset()),

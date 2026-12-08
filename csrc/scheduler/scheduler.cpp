@@ -319,17 +319,21 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id,
         auto* request = active_requests_.find(item.request_id);
         if (request->state() == RequestState::Ready) {
             const auto& input = request->input();
-            plan.new_requests.push_back(
-                {input.request_id, input.prompt_token_ids, input.max_new_tokens, input.eos_token_ids});
+            std::vector<TokenId> handoff;
+            std::optional<TokenId> initial_decode_token;
+            if (role_ == InstanceRole::Decode) {
+                if (auto it = pending_handoff_tokens_.find(input.request_id); it != pending_handoff_tokens_.end()) {
+                    handoff = std::move(it->second);
+                    pending_handoff_tokens_.erase(it);
+                    if (!handoff.empty()) initial_decode_token = handoff.back();
+                }
+            }
+            plan.new_requests.push_back({input.request_id, input.prompt_token_ids, input.max_new_tokens,
+                                         input.eos_token_ids, initial_decode_token});
             dispatched_requests_.insert(input.request_id);
             if (role_ == InstanceRole::Prefill) {
                 (void)request->begin_prefill();
             } else {
-                std::vector<TokenId> handoff;
-                if (auto it = pending_handoff_tokens_.find(input.request_id); it != pending_handoff_tokens_.end()) {
-                    handoff = std::move(it->second);
-                    pending_handoff_tokens_.erase(it);
-                }
                 (void)request->begin_decode(handoff);
             }
         }

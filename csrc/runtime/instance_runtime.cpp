@@ -3,7 +3,12 @@
 #include "engine/planner/cuda_graph_planner.h"
 #include "engine/planner/kv_delta_planner.h"
 #include "engine/planner/kv_transfer_planner.h"
+#if defined(__unix__) || defined(__APPLE__)
+#include "kv_transfer/ipc_transport_backend.h"
+#include <unistd.h>
+#endif
 
+#include <chrono>
 #include <stdexcept>
 #include <utility>
 
@@ -48,6 +53,7 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, KVManager* kv_manager)
       kv_manager_(kv_manager) {
     validate_runtime_parallel(args_.parallel);
     validate_kv_manager_args(args_.kv_manager);
+    validate_kv_transfer_args(args_.kv_transfer);
     SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
     scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size,
                        args_.kv_manager.enable_watermark);
@@ -65,6 +71,7 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, std::unique_ptr<WorkerChannel>
                                        resolve_planner_factory(args_, std::move(planner_factory)), &monitor_)) {
     validate_runtime_parallel(args_.parallel);
     validate_kv_manager_args(args_.kv_manager);
+    validate_kv_transfer_args(args_.kv_transfer);
     engine_->set_wakeup([this] {
         if (!engine_->worker_healthy()) monitor_.set_healthy(false);
         wakeup_.notify();
@@ -123,10 +130,38 @@ void InstanceRuntime::start_engine() {
             auto peer_info = build_peer_transport_info(
                 std::move(spec.instance_id), engine_->topology(), *kv_manager_, engine_->pool_bindings(),
                 engine_->worker_plans(), engine_->group_specs(), std::move(spec.transport_endpoint),
-                spec.config.direction);
+                spec.config.direction, engine_->worker_transfer_metas());
             transfer_manager_ = std::make_unique<TransferManager>(
                 *kv_manager_, std::move(peer_info), std::move(spec.transport), wakeup_callback(),
                 std::move(spec.config));
+        } else if (!args_.kv_transfer.backend.empty()) {
+#if defined(__unix__) || defined(__APPLE__)
+            auto fds = engine_->take_transfer_fds();
+            if (fds.empty()) {
+                throw std::logic_error("kv_transfer.backend is set but WorkerChannel provided no transfer fds");
+            }
+            const auto dir = args_.kv_transfer.direction == "write" ? TransferDirection::RdmaWrite
+                                                                    : TransferDirection::RdmaRead;
+            std::string inst_id = args_.kv_transfer.instance_id;
+            if (inst_id.empty()) {
+                inst_id = std::string(args_.role == InstanceRole::Decode ? "decode-" : "prefill-") +
+                          std::to_string(::getpid());
+            }
+            auto transport = std::make_shared<IpcTransportBackend>(std::move(fds));
+            auto peer_info = build_peer_transport_info(
+                inst_id, engine_->topology(), *kv_manager_, engine_->pool_bindings(), engine_->worker_plans(),
+                engine_->group_specs(), inst_id, dir, engine_->worker_transfer_metas());
+            TransferManagerConfig cfg{
+                .advertise_address = args_.kv_transfer.advertise_address,
+                .direction = dir,
+                .export_ttl = std::chrono::milliseconds{args_.kv_transfer.export_ttl_ms},
+                .rpc_timeout = std::chrono::milliseconds{args_.kv_transfer.rpc_timeout_ms},
+            };
+            transfer_manager_ = std::make_unique<TransferManager>(
+                *kv_manager_, std::move(peer_info), std::move(transport), wakeup_callback(), std::move(cfg));
+#else
+            throw std::runtime_error("IpcTransportBackend requires a POSIX platform");
+#endif
         }
         scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size,
                            args_.kv_manager.enable_watermark, transfer_manager_.get());
@@ -245,14 +280,6 @@ void InstanceRuntime::run() {
 void InstanceRuntime::stop() {
     monitor_.set_healthy(false);
     wakeup_.stop();
-}
-
-std::string resolve_advertise_address(const std::string& listen_address, int bound_port) {
-    if (bound_port <= 0) return listen_address;
-    const auto colon = listen_address.rfind(':');
-    if (colon == std::string::npos) return listen_address;
-    const auto host = listen_address.substr(0, colon);
-    return (host == "0.0.0.0" || host.empty() ? "127.0.0.1" : host) + ":" + std::to_string(bound_port);
 }
 
 }  // namespace laoyao::infer

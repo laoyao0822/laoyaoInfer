@@ -21,6 +21,9 @@ class MsgType(IntEnum):
     EXEC_PLAN = 4
     EXEC_OUTPUT = 5
     SHUTDOWN = 6
+    LOAD_PEER_AGENT = 7
+    SUBMIT_TRANSFER_BATCH = 8
+    TRANSFER_BATCH_ACK = 9
 
 
 class CacheGroupKind(IntEnum):
@@ -89,9 +92,30 @@ class KVInitPlan:
 
 
 @dataclass
+class RegisteredPoolInfo:
+    local_pool_id: int = 0
+    tier: PoolTier = PoolTier.DEVICE_HBM
+    base_addr: int = 0
+    num_layers: int = 0
+    page_bytes_per_layer: int = 0
+    page_offset: int = 0
+    layer_stride_bytes: int = 0
+    device_id: int = 0
+    rkey: int = 0
+
+
+@dataclass
+class WorkerTransferMeta:
+    agent_name: str = ""
+    agent_metadata: bytes = b""
+    pools: list[RegisteredPoolInfo] = field(default_factory=list)
+
+
+@dataclass
 class InitAck:
     ok: bool = True
     error: str = ""
+    transfer_meta: Optional[WorkerTransferMeta] = None
 
 
 @dataclass
@@ -132,6 +156,7 @@ class NewRequestExec:
     end: int = 0
     sample: bool = False
     slots: list[GroupSlotDelta] = field(default_factory=list)
+    initial_decode_token: Optional[int] = None
 
 
 @dataclass
@@ -193,6 +218,17 @@ class WorkerOutput:
     completed_transfers: list[TransferResult] = field(default_factory=list)
 
 
+@dataclass(slots=True)
+class TransferSliceOp:
+    local_addr: int
+    remote_addr: int
+    num_bytes: int
+    local_dev: int
+    remote_dev: int
+    local_tier: PoolTier
+    remote_tier: PoolTier
+
+
 class _Writer:
     def __init__(self, msg_type: MsgType) -> None:
         self._msg_type = msg_type
@@ -212,6 +248,11 @@ class _Writer:
 
     def s(self, v: str) -> None:
         raw = v.encode("utf-8")
+        self.u32(len(raw))
+        if raw:
+            self._chunks.append(raw)
+
+    def b(self, raw: bytes) -> None:
         self.u32(len(raw))
         if raw:
             self._chunks.append(raw)
@@ -277,12 +318,15 @@ class _Reader:
     def opt_u64(self) -> Optional[int]:
         return self.u64() if self.flag() else None
 
-    def s(self) -> str:
+    def b(self) -> bytes:
         n = self.u32()
         self._require(n)
         raw = bytes(self._buf[self._pos : self._pos + n])
         self._pos += n
-        return raw.decode("utf-8")
+        return raw
+
+    def s(self) -> str:
+        return self.b().decode("utf-8")
 
     def i32_vec(self) -> list[int]:
         n = self.u32()
@@ -346,6 +390,22 @@ def encode_init_ack(ack: InitAck) -> bytes:
     w = _Writer(MsgType.INIT_ACK)
     w.flag(ack.ok)
     w.s(ack.error)
+    w.flag(ack.transfer_meta is not None)
+    if ack.transfer_meta is not None:
+        tm = ack.transfer_meta
+        w.s(tm.agent_name)
+        w.b(tm.agent_metadata)
+        w.u32(len(tm.pools))
+        for p in tm.pools:
+            w.u32(p.local_pool_id)
+            w.u8(int(p.tier))
+            w.u64(p.base_addr)
+            w.u64(p.num_layers)
+            w.u64(p.page_bytes_per_layer)
+            w.u64(p.page_offset)
+            w.u64(p.layer_stride_bytes)
+            w.u32(p.device_id)
+            w.u32(p.rkey)
     return w.finish()
 
 
@@ -396,6 +456,7 @@ def decode_execution_plan(payload: bytes | memoryview) -> ExecutionPlan:
                 end=r.u64(),
                 sample=r.flag(),
                 slots=_read_slot_deltas(r),
+                initial_decode_token=r.i32() if r.flag() else None,
             )
         )
 
@@ -434,6 +495,44 @@ def decode_execution_plan(payload: bytes | memoryview) -> ExecutionPlan:
         )
     r.expect_eof()
     return ExecutionPlan(step_id, rank, kind, new_requests, cached_requests, finished_ids, transfers, graph_meta)
+
+
+def encode_transfer_batch_ack(sub_batch_id: int, ok: bool, error: str) -> bytes:
+    w = _Writer(MsgType.TRANSFER_BATCH_ACK)
+    w.u64(sub_batch_id)
+    w.flag(ok)
+    w.s(error)
+    return w.finish()
+
+
+def decode_load_peer_agent(payload: bytes | memoryview) -> tuple[str, bytes]:
+    r = _Reader(payload)
+    agent_name = r.s()
+    metadata = r.b()
+    r.expect_eof()
+    return agent_name, metadata
+
+
+def decode_transfer_batch(payload: bytes | memoryview) -> tuple[int, bool, str, list[TransferSliceOp]]:
+    r = _Reader(payload)
+    sub_batch_id = r.u64()
+    is_write = r.flag()
+    remote_agent = r.s()
+    n_ops = r.u32()
+    ops = [
+        TransferSliceOp(
+            local_addr=r.u64(),
+            remote_addr=r.u64(),
+            num_bytes=r.u64(),
+            local_dev=r.u32(),
+            remote_dev=r.u32(),
+            local_tier=PoolTier(r.u8()),
+            remote_tier=PoolTier(r.u8()),
+        )
+        for _ in range(n_ops)
+    ]
+    r.expect_eof()
+    return sub_batch_id, is_write, remote_agent, ops
 
 
 class IpcSocket:
@@ -510,6 +609,12 @@ class IpcSocket:
                 except OSError:
                     pass
             raise
+
+    def shutdown(self) -> None:
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def close(self) -> None:
         self._sock.close()

@@ -58,6 +58,10 @@ public:
     [[nodiscard]] const PoolBindingTable& pool_bindings() const { return bindings_; }
     [[nodiscard]] std::span<const KVInitPlan> worker_plans() const { return worker_plans_; }
     [[nodiscard]] std::span<const CacheGroupSpec> group_specs() const { return group_specs_; }
+    [[nodiscard]] std::span<const std::optional<WorkerTransferMeta>> worker_transfer_metas() const {
+        return channel_->worker_transfer_metas();
+    }
+    [[nodiscard]] std::vector<int> take_transfer_fds() { return channel_->take_transfer_fds(); }
     [[nodiscard]] bool started() const { return started_; }
     [[nodiscard]] bool healthy() const { return !error().has_value(); }
     // 线程安全查询底层 Worker 通道是否无故障（可供异步唤醒回调安全调用）。

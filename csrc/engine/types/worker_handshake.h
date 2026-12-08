@@ -86,4 +86,28 @@ struct KVInitPlan {
     bool operator==(const KVInitPlan&) const = default;
 };
 
+// Worker 在 InitKV 分配完物理池并完成跨实例传输注册后，通过 InitAck 回报的单池 Layer-First 几何与地址。
+struct RegisteredPoolInfo {
+    PoolId local_pool_id = 0;
+    PoolTier tier = PoolTier::DeviceHBM;
+    std::uint64_t base_addr = 0;
+    std::size_t num_layers = 0;
+    std::size_t page_bytes_per_layer = 0;
+    std::size_t page_offset = 0;         // HBM = 1（0 号 padding 槽）；HostDRAM = 0。
+    std::size_t layer_stride_bytes = 0;  // (num_blocks + page_offset) * page_bytes_per_layer。
+    std::uint32_t device_id = 0;
+    std::uint32_t rkey = 0;
+
+    bool operator==(const RegisteredPoolInfo&) const = default;
+};
+
+// 单个 rank Worker 在 InitAck 中附带的跨实例传输注册元数据（C++ 侧不透明透传，零 NIXL/UCX 依赖）。
+struct WorkerTransferMeta {
+    std::string agent_name;
+    std::string agent_metadata;  // 不透明二进制 blob（如 NIXL get_agent_metadata()）。
+    std::vector<RegisteredPoolInfo> pools = {};
+
+    bool operator==(const WorkerTransferMeta&) const = default;
+};
+
 }  // namespace laoyao::infer

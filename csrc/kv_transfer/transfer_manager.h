@@ -95,6 +95,7 @@ private:
     struct InboundWriteRequest {
         std::string lease_id;
         std::vector<RemoteCopyOp> ops;
+        std::vector<AgentMetadata> peer_agents;
         std::shared_ptr<std::promise<TransferBatchCompletion>> promise;
     };
 
@@ -135,7 +136,8 @@ private:
     // 供 GrpcServiceImpl 在 gRPC 线程调用的内部入口。
     std::optional<SourceDescriptor> lookup_export_fast(const std::string& export_id);
     std::optional<SourceDescriptor> acquire_prefix_blocking(std::vector<BlockHash> hashes);
-    TransferBatchCompletion trigger_write_blocking(const std::string& lease_id, std::vector<RemoteCopyOp> ops);
+    TransferBatchCompletion trigger_write_blocking(const std::string& lease_id, std::vector<RemoteCopyOp> ops,
+                                                   std::vector<AgentMetadata> peer_agents);
     void enqueue_release(std::string lease_id);
 
     // 控制线程驱动子步骤。
