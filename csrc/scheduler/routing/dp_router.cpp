@@ -62,7 +62,7 @@ std::vector<kv::Request> DpRouter::route_waiting(std::vector<const ActiveRequest
     kv_requests.reserve(waiting.size());
     for (const auto* req : waiting) {
         const auto& id = req->input().request_id;
-        kv_requests.push_back({id, req->input().prompt_token_ids, {}, target_pools(*placement_.domain_of(id))});
+        kv_requests.push_back({id, req->input().prompt_token_ids, {}, allowed_pools(*placement_.domain_of(id))});
     }
     return kv_requests;
 }

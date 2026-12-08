@@ -132,6 +132,9 @@ class KVPoolStore:
         max_blocks: Optional[int] = None,
         dram_kv_gb: float = 0.0,
         dram_kv_blocks: int = 0,
+        tp_size: int = 1,
+        pp_size: int = 1,
+        cp_size: int = 1,
     ) -> WorkerSpec:
         """Compute available HBM and optional HostDRAM block budgets and build the handshake WorkerSpec."""
         if not group_specs:
@@ -173,7 +176,12 @@ class KVPoolStore:
 
         if dram_kv_gb > 0.0 or dram_kv_blocks > 0:
             if dram_kv_gb > 0.0:
-                dram_blocks = int(dram_kv_gb * (1024**3)) // total_bytes_per_block
+                # dram_kv_gb 表示整机共享 DRAM 总预算：TP 非共享分片乘 tp_size、多 PP/CP 乘对应并行度，多 DP 共享不重复计费。
+                host_bytes_per_block = sum(
+                    g.bytes_per_block * (1 if g.tp_shared_dram else tp_size) * pp_size * cp_size
+                    for g in group_specs
+                )
+                dram_blocks = int(dram_kv_gb * (1024**3)) // host_bytes_per_block
                 if dram_kv_blocks > 0:
                     dram_blocks = min(dram_blocks, dram_kv_blocks)
             else:

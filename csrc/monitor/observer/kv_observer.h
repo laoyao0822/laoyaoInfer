@@ -11,6 +11,7 @@ public:
     virtual void on_prefix_hit(std::size_t hit_tokens) = 0;
     virtual void on_watermark_demote(std::size_t pages) = 0;
     virtual void on_watermark_drop(std::size_t pages) = 0;
+    virtual void on_dram_promote(std::size_t pages) = 0;
 };
 
 }  // namespace laoyao::infer

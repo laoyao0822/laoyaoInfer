@@ -46,6 +46,10 @@ public:
     [[nodiscard]] std::span<const PoolId> target_pools(std::size_t domain_id) const {
         return placement_.dp_size() > 1 ? placement_.hbm_pools(domain_id) : std::span<const PoolId>{};
     }
+    // 入场前缀匹配允许的池集合（单 DP 留空允许本实例全部池；多 DP 为本域 HBM ∪ 配对共享 DRAM）。
+    [[nodiscard]] std::span<const PoolId> allowed_pools(std::size_t domain_id) const {
+        return placement_.dp_size() > 1 ? placement_.allowed_pools(domain_id) : std::span<const PoolId>{};
+    }
 
 private:
     DpLoadBalancer balancer_;

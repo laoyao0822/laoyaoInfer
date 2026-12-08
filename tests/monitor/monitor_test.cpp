@@ -140,6 +140,7 @@ void instance_monitor_multi_dp_kv_bottleneck_and_concurrency() {
     monitor.on_prefix_hit(64);
     monitor.on_watermark_demote(5);
     monitor.on_watermark_drop(3);
+    monitor.on_dram_promote(4);
     // DP 0 首次 1000us，第二次 2000us -> EMA = 0.2 * 2000 + 0.8 * 1000 = 1200.0；DP 1 首次 900us -> 900.0。
     monitor.on_step_completed(dp0, 1000, 4);
     monitor.on_step_completed(dp0, 2000, 5);
@@ -166,6 +167,7 @@ void instance_monitor_multi_dp_kv_bottleneck_and_concurrency() {
           metrics->requests_failed_total == 1 && metrics->prompt_tokens_total == 400 &&
           metrics->generated_tokens_total == 80 && metrics->prefix_hit_tokens_total == 64 &&
           metrics->watermark_demote_pages_total == 5 && metrics->watermark_drop_pages_total == 3 &&
+          metrics->dram_promote_pages_total == 4 &&
           metrics->executed_steps_total == 3 && metrics->dummy_steps_total == 4 &&
           metrics->mtp_accepted_tokens_total == 9 && metrics->last_step_latency_us == 900);
 

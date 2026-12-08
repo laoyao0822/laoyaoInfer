@@ -48,9 +48,11 @@ public:
                                        std::span<const MigrationCompletion> migrations = {},
                                        bool plan_watermark = false);
     // 为请求备齐到 target_tokens 所需的全部槽位（含未满尾页）；
+    // 若请求账本含 L2 HostDRAM 命中页，将其与新增缺口合并原子预留 HBM、原地替换为 HBM 页并向 promotions 追加 Promote 租约；
     // target_pools 显式指定本步写入的目标存储池，留空时默认仅使用各组的 DeviceHBM 池（不误领共享 DRAM）。
     [[nodiscard]] bool prepare(const std::string& request_id, std::size_t target_tokens,
-                               std::span<const PoolId> target_pools = {});
+                               std::span<const PoolId> target_pools = {},
+                               std::vector<std::shared_ptr<const MigrationLease>>* promotions = nullptr);
     // 确认 GPU 已完成计算到 confirmed_inputs：自动发布新写满整页并裁剪过期槽位，归还不再需要的物理引用。
     void confirm(const std::string& request_id, std::span<const std::int32_t> confirmed_inputs);
     // 只读查看活跃请求的 KV 账本，不存在返回空指针。

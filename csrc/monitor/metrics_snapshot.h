@@ -21,6 +21,7 @@ struct InstanceMetricsSnapshot {
     std::uint64_t prefix_hit_tokens_total = 0;
     std::uint64_t watermark_demote_pages_total = 0;
     std::uint64_t watermark_drop_pages_total = 0;
+    std::uint64_t dram_promote_pages_total = 0;
 
     // Engine 侧累积统计
     std::uint64_t executed_steps_total = 0;

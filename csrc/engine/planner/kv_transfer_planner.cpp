@@ -12,11 +12,15 @@ namespace {
 PhysicalPage resolve_src_page(std::span<const PhysicalPage> src_pages, const PhysicalPage& dst, std::size_t dst_idx,
                               std::size_t dst_count, std::span<const PoolMeta> metas) {
     if (src_pages.size() == dst_count) return src_pages[dst_idx];
-    if (src_pages.size() < dst_count) {
-        throw std::logic_error("MigrationLease src_pages cannot be fewer than dst_pages");
-    }
+    // Demote 多源折叠至单共享 DRAM：匹配 demote_pool == dst.pool_id 的首条源页。
     for (const auto& src : src_pages) {
         if (src.pool_id < metas.size() && metas[src.pool_id].demote_pool == dst.pool_id) return src;
+    }
+    // Promote 单共享 DRAM 扇出至多目标 HBM：匹配 dst.demote_pool == src.pool_id 的源页。
+    if (dst.pool_id < metas.size() && metas[dst.pool_id].demote_pool) {
+        for (const auto& src : src_pages) {
+            if (src.pool_id == *metas[dst.pool_id].demote_pool) return src;
+        }
     }
     throw std::logic_error("MigrationLease dst page has no matching src pool via demote_pool");
 }

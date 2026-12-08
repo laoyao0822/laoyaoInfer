@@ -156,6 +156,7 @@ class ModelRunner:
     @torch.inference_mode()
     def probe_worker_spec(self) -> WorkerSpec:
         """Profile activation peak and delegate local HBM/DRAM pool sizing to KVPoolStore."""
+        ps = get_parallel_state()
         return KVPoolStore.build_worker_spec(
             rank=self.rank,
             page_size=self.config.page_size,
@@ -168,6 +169,9 @@ class ModelRunner:
             max_blocks=self.config.max_blocks,
             dram_kv_gb=self.config.dram_kv_gb,
             dram_kv_blocks=self.config.dram_kv_blocks,
+            tp_size=ps.tp_size,
+            pp_size=ps.pp_size,
+            cp_size=ps.cp_size,
         )
 
     def init_kv(self, init_plan: KVInitPlan, shm_fds: Sequence[int] = ()) -> None:

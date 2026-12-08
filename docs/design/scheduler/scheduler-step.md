@@ -11,8 +11,8 @@
 2. **退场释放、多 DP 路由准入与前缀匹配**：
    - 将已停止或 P 侧交接完成且在途归零的请求经 `KVManager::exchange(..., released)` 释放资源、移出活跃表并同步解绑 `DomainPlacement`；
    - 对新到的未绑定 `WAITING` 请求：单 DP 直接绑定域 `0`；多 DP（要求 `domain_loads.size() == dp_size`，否则 fail-fast）先将 `DomainPlacement` 各域 HBM 池清单传给 `KVManager::prefix_hits_by_pools()` 只读探测各域前缀命中长度，再一次调用 `DpLoadBalancer::select_domains()` 批量防惊群选域并登记 `DomainPlacement`（Decode 未就绪重试请求沿用已绑定域）；
-   - 带目标池集合过滤（`kv::Request::allowed_pools = placement.hbm_pools(dp)`）调 `KVManager::exchange(..., plan_watermark)`：匹配并 pin 目标域 HBM 前缀页；当未满在途上限且当前无在途搬运时开启 `plan_watermark`，执行 DRAM Drop 并返回本步新颁发的 `MigrationLease` 列表。
-3. **分域独立选批、全局 EP 锁步合并与备齐 KV**：未满在途上限时，按 `DomainPlacement` 将可执行候选分桶到各 DP 域，对每个 `dp ∈ [0, dp_size)` **独立按单域 `{max_batch_size, max_batch_tokens}` 预算**调用 `SchedulingPolicy::select_batch()` 并传 `placement.hbm_pools(dp)` 调 `KVManager::prepare()`（单域满批或显存不足仅结束该域本轮选批，不阻塞其他 DP 域）；合并为 1 份全局 `StepPlan`（每条 `ScheduledItem` 携带 `compute_domains = {dp}`），并随路挂入本步 `StepPlan::migrations`（由 `InFlightSteps` 在途保活、由 `Engine` 的 `KvTransferPlanner` 翻译下发），登记在途后返回。
+   - 带目标池集合过滤（`kv::Request::allowed_pools = placement.allowed_pools(dp)`，即本域 `HBM ∪ 配对共享 DRAM`，未开 L2 时自动退化为纯 `HBM`）调 `KVManager::exchange(..., plan_watermark)`：匹配并 pin 前缀页（此时命中的 L2 DRAM 页仅持共享读 pin，尚未占用新 HBM）；当未满在途上限且当前无在途搬运时开启 `plan_watermark`，执行 DRAM Drop 并返回本步新颁发的 Demote `MigrationLease` 列表。
+3. **分域独立选批、全局 EP 锁步合并与备齐 KV**：未满在途上限时，按 `DomainPlacement` 将可执行候选分桶到各 DP 域，对每个 `dp ∈ [0, dp_size)` **独立按单域 `{max_batch_size, max_batch_tokens}` 预算**调用 `SchedulingPolicy::select_batch()` 并传 `placement.hbm_pools(dp)` 与升迁输出列表调 `KVManager::prepare()`（若请求命中了 L2 DRAM 前缀，在此处将升迁 HBM 与新增槽位一次原子预留并产出 Promote `MigrationLease`；单域满批或显存不足仅结束该域本轮选批，不阻塞其他 DP 域）；合并为 1 份全局 `StepPlan`（每条 `ScheduledItem` 携带 `compute_domains = {dp}`），按「Promote 在前、Demote 在后」顺序挂入本步 `StepPlan::migrations`（由 `InFlightSteps` 在途保活、由 `Engine` 的 `KvTransferPlanner` 翻译下发），登记在途后返回。
    - **当前并发模式约束（Fail-Fast）**：实例运行时当前仅支持**单 DP（`dp_size == 1`）**与 **MoE EP 锁步多 DP（`dp_size > 1 && ep_size > 1`）**，`dp_size > 1 && ep_size == 1` 在 `ServerArgs::parse` 与 `InstanceRuntime` 构造期直接报错；EP 锁步下 `InFlightSteps` 保持全局严格 FIFO，全实例空闲返回 `nullopt` 挂起，仅部分域有活时由 `Engine` 的 `StepPlanPipeline` 自动为空闲 DP 域下发 `Dummy`。[DP 负载均衡](dp-load-balancer.md)
 
 GPU 执行第 N 步 forward 期间，控制线程可为第 N+1 步取件和组批；依赖可由设备按序满足时提前提交，需要 CPU 确认依赖的请求留到后续轮次，其他就绪请求继续组批。
@@ -38,7 +38,7 @@ Scheduler 将本轮可执行请求、单步区间上限和剩余预算交给 `Sc
 
 `StepPlan` 提交后计划固定，Scheduler 登记各请求已提交的计算范围，后续就绪请求竞争下一份计划。[逻辑计划与在途追踪](step-plan.md)
 
-`StepResult` 返回后，经 `Scheduler::apply_result()` 按提交顺序确认结果：先由 `InFlightSteps::complete()` 弹出本步持有的 `MigrationLease` 并与 `completed_transfers` 配对立即经 `KVManager::exchange()` 结算迁址（成功原地切址释放旧 HBM，失败/变热回滚目标 DRAM），再确认计算请求的 KV 终点并调用 `KVManager::confirm()` 自动发布新写满整页、裁剪过期槽位及交付增量 `RequestOutput`。达到停止条件的请求待全部在途工作归零后经 `KVManager::exchange(..., released)` 释放资源；P 交接成功后结束本地请求，D 继续生成。[请求进度与 KV 范围](request/request.md#进度归属)
+`StepResult` 返回后，经 `Scheduler::apply_result()` 按提交顺序确认结果：先由 `InFlightSteps::complete()` 弹出本步持有的 `MigrationLease` 并与 `completed_transfers` 配对立即经 `KVManager::exchange()` 结算迁址（Demote 原地切址释放旧 HBM 或回滚；Promote 机会式切回热 HBM 或在并发读时保留 DRAM 副本），再确认计算请求的 KV 终点并调用 `KVManager::confirm()` 自动发布新写满整页、裁剪过期槽位及交付增量 `RequestOutput`。达到停止条件的请求待全部在途工作归零后经 `KVManager::exchange(..., released)` 释放资源；P 交接成功后结束本地请求，D 继续生成。[请求进度与 KV 范围](request/request.md#进度归属)
 
 ## 双步重叠示例
 

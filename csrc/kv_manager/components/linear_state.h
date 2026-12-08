@@ -89,6 +89,16 @@ public:
         return logical_idx == 0 ? std::span<const PhysicalPage>(slot_) : std::span<const PhysicalPage>{};
     }
     std::span<const PhysicalPage> restore_from() const { return restore_from_; }
+    std::size_t restore_end() const { return restore_end_; }
+    SlotPages replace_slot(std::size_t, SlotPages) {
+        throw std::logic_error("LinearStateRequestKV prefix promotion uses replace_restore_from");
+    }
+    SlotPages replace_restore_from(SlotPages new_pages) {
+        if (restore_from_.empty() || new_pages.empty()) {
+            throw std::logic_error("LinearStateRequestKV replace_restore_from requires existing restore_from");
+        }
+        return std::exchange(restore_from_, std::move(new_pages));
+    }
 
 private:
     SlotPages slot_;

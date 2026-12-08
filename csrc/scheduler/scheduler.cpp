@@ -220,6 +220,7 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id,
     }
     if (!any_candidate && migrations.empty()) return std::nullopt;
 
+    std::vector<std::shared_ptr<const MigrationLease>> promotions;
     StepPlan plan{step_id, role_ == InstanceRole::Prefill ? StepKind::Prefill : StepKind::Decode, {}};
     for (std::size_t dp = 0; dp < dp_size; ++dp) {
         if (candidates_by_domain[dp].empty()) continue;
@@ -228,12 +229,15 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id,
              policy_.select_batch(candidates_by_domain[dp], {args_.max_batch_size, args_.max_batch_tokens})) {
             const auto& req = item.request.get();
             const auto& id = req.input().request_id;
-            if (!kv_manager_->prepare(id, item.end, target_pools)) break;
+            if (!kv_manager_->prepare(id, item.end, target_pools, &promotions)) break;
             const bool sample = role_ == InstanceRole::Decode || item.end == req.input().prompt_token_ids.size();
             plan.items.push_back({id, item.begin, item.end, sample, {dp}});
         }
     }
-    plan.migrations = std::move(migrations);
+    // Promote（H2D）排在 Demote（D2H）之前，确保同一步内先升迁热页、前向计算、再降级冷页。
+    plan.migrations = std::move(promotions);
+    plan.migrations.insert(plan.migrations.end(), std::make_move_iterator(migrations.begin()),
+                           std::make_move_iterator(migrations.end()));
     if (plan.items.empty() && plan.migrations.empty()) return std::nullopt;
 
     for (const auto& item : plan.items) {

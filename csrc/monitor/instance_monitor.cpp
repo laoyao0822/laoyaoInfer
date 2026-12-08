@@ -109,6 +109,11 @@ void InstanceMonitor::on_watermark_drop(std::size_t pages) {
     working_metrics_.watermark_drop_pages_total += pages;
 }
 
+void InstanceMonitor::on_dram_promote(std::size_t pages) {
+    if (!enable_metrics_) return;
+    working_metrics_.dram_promote_pages_total += pages;
+}
+
 void InstanceMonitor::on_step_completed(std::span<const std::size_t> dp_domains, std::uint64_t step_latency_us,
                                         std::size_t mtp_accepted_tokens) {
     constexpr double kEmaAlpha = 0.2;

@@ -23,10 +23,12 @@ flowchart LR
 
 1. **源→目标页配对**：
    - **`src_pages.size() == dst_pages.size()`**（单池 1→1 或 `tp_shared = false` 分片 N→N）：按位一一配对 `(src_pages[i], dst_pages[i])`；
-   - **`tp_shared = true` 多源去重映射到单目标页**（如多个 TP 副本 HBM 池指向同一个共享 DRAM 池）：按 `pool_metas[src.pool_id].demote_pool == dst.pool_id` 匹配，每个目标页仅取首条源页执行单次 D2H 写入，避免重复拷贝。
-2. **按 rank 过滤与单写者约束**：
+   - **Demote 多源折叠至单共享 DRAM**（如多个 TP 副本 HBM 池指向同一个共享 DRAM 池）：按 `pool_metas[src.pool_id].demote_pool == dst.pool_id` 匹配，每个目标页仅取首条源页执行单次 D2H 写入，避免重复拷贝；
+   - **Promote 单共享 DRAM 扇出至多目标 HBM**：按 `pool_metas[dst.pool_id].demote_pool == src.pool_id` 匹配，将单共享 DRAM 源页扇出配对给对应目标 HBM 池。
+2. **按 rank 过滤与单写者 / 全员读约束**：
    - 遍历全部 rank，仅当该 rank 在 `PoolBindingTable` 中同时绑定了 `src.pool_id` 与 `dst.pool_id` 时才下发（自动跳过其他 DP 域及非对应 PP stage）；
-   - 若目标池 `pool_metas[dst.pool_id].tp_shared == true`，仅派发给 `tp_rank == 0` 单写者；`tp_shared == false` 时由各 TP rank 各自搬运本分片；
+   - **Demote（写入共享 DRAM）**：若目标池 `pool_metas[dst.pool_id].tp_shared == true`，仅派发给 `tp_rank == 0` 单写者；`tp_shared == false` 时由各 TP rank 各自写回本分片；
+   - **Promote（从共享 DRAM 读向本地 HBM）**：目标池为 `DeviceHBM`（`tp_shared == false`），自动派发给目标 DP 域全部 TP rank 并发从共享 DRAM 读入各自本地 HBM；
    - 写入 `draft.ranks[rank].transfers`：`KVTransferOp{lease->migration_id(), *src_local, src.page_id, *dst_local, dst.page_id}`。
 3. **零匹配 Fail-Fast**：若某对 `(src, dst)` 在全实例没有任何 rank 同时绑定了源池与目标池，立即抛 `std::logic_error`，绝不静默丢弃导致上层永等回执。
 
@@ -34,6 +36,6 @@ flowchart LR
 
 - `StepResultCollector::track_step()` 除 `Prefill` / `Decode` 外，也将携带 `!exec.transfers.empty()` 的 `output_rank` 纳入 `expected_output_ranks`。
 - 即使某 DP 域本步处于 `Dummy`（无计算请求但捎带了冷页降级搬运），其 `output_rank` 回报的 `completed_transfers` 仍会按步收齐并透传至 `StepResult::completed_transfers`，在 `Scheduler::apply_result()` 中与 `InFlightSteps` 弹出的本步 `MigrationLease` 列表配对并立即经 `KVManager::exchange()` 结算。
-- 未来接入 L2 DRAM → L1 HBM 升迁复用（Ascend）时，反向搬运翻译直接扩展在此 Planner 内（Worker 按「H2D → Forward → D2H」顺序执行），`Scheduler` 与 `StepPlanPipeline` 无需改架构。
+- 同一步同时存在 Promote（H2D）与 Demote（D2H）时，Worker 严格按「H2D → Forward → D2H」顺序执行，确保本步前向立即可见已升迁的热页且不影响冷页降级回执。
 
 [KvTransferPlanner](../../../csrc/engine/planner/kv_transfer_planner.h) · [StepPlanPipeline](step-plan-pipeline.md) · [KvDeltaPlanner](kv-delta-planner.md) · [执行计划协议](execution-plan.md) · [迁址租约](../kv_manager/migration-lease.md) · [StepPlan](../scheduler/step-plan.md)

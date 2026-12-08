@@ -578,6 +578,22 @@ def test_shared_pinned_dram_kv_pool_and_model_runner(model_dir: Path, ref_a: lis
     )
     assert out is not None and out.items[0].output_tokens == [ref_a[0]]
     runner.close()
+
+    # 验证 dram_kv_gb 表示整机总预算：TP=4 非共享分片按 tp_size 折算，tp_shared=True 不折算。
+    from laoyao_infer.ipc.wire_codec import CacheGroupSpec
+    from laoyao_infer.kv_pool import GroupPoolSpec
+    g_sharded = [GroupPoolSpec(CacheGroupSpec(CacheGroupKind.FULL), num_layers=1, page_bytes_per_layer=1 << 20, tp_shared_dram=False)]
+    g_shared = [GroupPoolSpec(CacheGroupSpec(CacheGroupKind.FULL), num_layers=1, page_bytes_per_layer=1 << 20, tp_shared_dram=True)]
+    sp_sharded = KVPoolStore.build_worker_spec(
+        rank=0, page_size=4, group_specs=g_sharded, device=device, gpu_memory_utilization=0.5,
+        activation_peak_bytes=0, max_reqs=4, max_model_len=64, max_blocks=8, dram_kv_gb=1.0, tp_size=4,
+    )
+    sp_shared = KVPoolStore.build_worker_spec(
+        rank=0, page_size=4, group_specs=g_shared, device=device, gpu_memory_utilization=0.5,
+        activation_peak_bytes=0, max_reqs=4, max_model_len=64, max_blocks=8, dram_kv_gb=1.0, tp_size=4,
+    )
+    assert sp_sharded.pools[1].available_blocks == 256  # 4 × 256 MiB = 1 GiB 整机总预算
+    assert sp_shared.pools[1].available_blocks == 1024  # 1 × 1024 MiB = 1 GiB 整机总预算
     print("[PASS] Layer-First KVPoolStore + memfd/mmap/cudaHostRegister/mlock + ModelRunner shared DRAM init")
 
 

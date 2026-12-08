@@ -43,6 +43,20 @@ std::span<const PhysicalPage> GroupKV::restore_from() const {
     return std::visit([](const auto& state) { return state.restore_from(); }, state_);
 }
 
+std::size_t GroupKV::restore_end() const {
+    return std::visit([](const auto& state) { return state.restore_end(); }, state_);
+}
+
+SlotPages GroupKV::replace_slot(std::size_t logical_idx, SlotPages new_pages) {
+    return std::visit([logical_idx, &new_pages](auto& state) {
+        return state.replace_slot(logical_idx, std::move(new_pages));
+    }, state_);
+}
+
+SlotPages GroupKV::replace_restore_from(SlotPages new_pages) {
+    return std::visit([&new_pages](auto& state) { return state.replace_restore_from(std::move(new_pages)); }, state_);
+}
+
 // 创建要求整个历史前缀连续就绪的缓存组。
 CacheGroup CacheGroup::full() { return CacheGroup{detail::FullGroup{}}; }
 

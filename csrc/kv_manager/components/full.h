@@ -84,6 +84,14 @@ public:
                                            : std::span<const PhysicalPage>{};
     }
     std::span<const PhysicalPage> restore_from() const { return {}; }
+    std::size_t restore_end() const { return 0; }
+    SlotPages replace_slot(std::size_t logical_idx, SlotPages new_pages) {
+        if (logical_idx >= pages_.size() || pages_[logical_idx].empty() || new_pages.empty()) {
+            throw std::out_of_range("FullRequestKV replace_slot index out of range or empty");
+        }
+        return std::exchange(pages_[logical_idx], std::move(new_pages));
+    }
+    SlotPages replace_restore_from(SlotPages) { throw std::logic_error("FullRequestKV has no restore_from slot"); }
 
 private:
     std::vector<SlotPages> pages_;

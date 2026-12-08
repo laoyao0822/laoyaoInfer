@@ -32,6 +32,9 @@ public:
     [[nodiscard]] std::size_t slot_count() const;
     [[nodiscard]] std::span<const PhysicalPage> slot(std::size_t logical_idx) const;
     [[nodiscard]] std::span<const PhysicalPage> restore_from() const;
+    [[nodiscard]] std::size_t restore_end() const;
+    [[nodiscard]] SlotPages replace_slot(std::size_t logical_idx, SlotPages new_pages);
+    [[nodiscard]] SlotPages replace_restore_from(SlotPages new_pages);
 
 private:
     friend class CacheGroup;

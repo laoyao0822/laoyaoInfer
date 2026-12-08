@@ -1,10 +1,12 @@
 #include "scheduler/routing/domain_placement.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace laoyao::infer {
 
-DomainPlacement::DomainPlacement(std::size_t dp_size, std::span<const PoolMeta> pool_metas) : hbm_pools_(dp_size) {
+DomainPlacement::DomainPlacement(std::size_t dp_size, std::span<const PoolMeta> pool_metas)
+    : hbm_pools_(dp_size), allowed_pools_(dp_size) {
     if (dp_size == 0) throw std::invalid_argument("DomainPlacement dp_size must be positive");
 
     for (std::size_t p = 0; p < pool_metas.size(); ++p) {
@@ -12,7 +14,13 @@ DomainPlacement::DomainPlacement(std::size_t dp_size, std::span<const PoolMeta> 
         if (pool_metas[p].domain_id >= dp_size) {
             throw std::out_of_range("DeviceHBM pool domain_id exceeds dp_size");
         }
-        hbm_pools_[pool_metas[p].domain_id].push_back(p);
+        const auto dp = pool_metas[p].domain_id;
+        hbm_pools_[dp].push_back(p);
+        allowed_pools_[dp].push_back(p);
+        if (const auto dram = pool_metas[p].demote_pool;
+            dram && std::ranges::find(allowed_pools_[dp], *dram) == allowed_pools_[dp].end()) {
+            allowed_pools_[dp].push_back(*dram);
+        }
     }
 
     if (dp_size > 1 && !pool_metas.empty()) {
@@ -44,6 +52,11 @@ std::optional<std::size_t> DomainPlacement::domain_of(const std::string& request
 std::span<const PoolId> DomainPlacement::hbm_pools(std::size_t domain_id) const {
     if (domain_id >= hbm_pools_.size()) throw std::out_of_range("DomainPlacement domain_id out of range");
     return hbm_pools_[domain_id];
+}
+
+std::span<const PoolId> DomainPlacement::allowed_pools(std::size_t domain_id) const {
+    if (domain_id >= allowed_pools_.size()) throw std::out_of_range("DomainPlacement domain_id out of range");
+    return allowed_pools_[domain_id];
 }
 
 }  // namespace laoyao::infer

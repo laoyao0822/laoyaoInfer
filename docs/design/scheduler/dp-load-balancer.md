@@ -10,8 +10,8 @@
 ```text
 csrc/scheduler/routing/
 ├── dp_load_balancer.{h,cpp}   # 纯路由算法：RoundRobin / LeastLoaded / PrefixAffinity + 批量虚拟负载投影
-├── domain_placement.{h,cpp}   # 请求 ↔ DP 域粘性账本 + 启动期预计算各域 DeviceHBM 池清单
-└── dp_router.{h,cpp}          # 组合入口：编排 Waiting 批量前缀探测、选域绑定与目标池查询（供 Scheduler 单行调用）
+├── domain_placement.{h,cpp}   # 请求 ↔ DP 域粘性账本 + 启动期预计算各域 DeviceHBM 与入场 allowed_pools（HBM ∪ 配对 DRAM）
+└── dp_router.{h,cpp}          # 组合入口：编排 Waiting 批量 L1 HBM 前缀探测、选域绑定与目标/允许池查询（供 Scheduler 单行调用）
 ```
 
 ```mermaid

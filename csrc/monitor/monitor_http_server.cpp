@@ -326,6 +326,7 @@ std::string MonitorHttpServer::format_prometheus_metrics(const InstanceLoadSnaps
     emit("laoyao_prefix_hit_tokens_total", "counter", m.prefix_hit_tokens_total);
     emit("laoyao_watermark_demote_pages_total", "counter", m.watermark_demote_pages_total);
     emit("laoyao_watermark_drop_pages_total", "counter", m.watermark_drop_pages_total);
+    emit("laoyao_dram_promote_pages_total", "counter", m.dram_promote_pages_total);
     emit("laoyao_engine_executed_steps_total", "counter", m.executed_steps_total);
     emit("laoyao_engine_dummy_steps_total", "counter", m.dummy_steps_total);
     emit("laoyao_engine_mtp_accepted_tokens_total", "counter", m.mtp_accepted_tokens_total);

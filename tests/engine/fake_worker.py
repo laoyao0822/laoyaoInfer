@@ -188,7 +188,8 @@ def main() -> int:
                             if shm_mm[0:4] != b"\xb1\xb2\xb3\xb4":
                                 raise RuntimeError(f"rank 3 sharded shm mismatch: {shm_mm[0:4]!r}")
 
-            if mode == "dp2_dram" and plan.transfers and rank != output_rank:
+            # dp2_dram 中 pool 1 为 tp_shared=True 共享 DRAM：仅 D2H 写入(dst==1)限定单写者，H2D 升迁(dst==0)全 TP 并发读。
+            if mode == "dp2_dram" and rank != output_rank and any(x.dst_local_pool_id == 1 for x in plan.transfers):
                 raise RuntimeError(f"tp_shared single-writer violated on non-output rank {rank}")
 
             if plan.kind in (ExecutionKind.CLEANUP, ExecutionKind.DUMMY):

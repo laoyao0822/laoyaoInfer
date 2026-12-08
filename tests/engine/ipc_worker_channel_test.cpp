@@ -522,6 +522,16 @@ void ipc_dp2_tp2_ep2_watermark_demote_closed_loop(const std::string& python_root
     CHECK(metrics_resp.find("laoyao_domain_hbm_free_pages{domain=\"0\"} 8\n") != std::string::npos);
     CHECK(metrics_resp.find("laoyao_domain_hbm_free_pages{domain=\"1\"} 9\n") != std::string::npos);
 
+    // 请求 3（RoundRobin -> DP 0）：复用 wm-r1 40-token 前缀（其中 6 页已降级至共享 DRAM、4 页仍在 DP 0 HBM）+ 4 新 token，
+    // 自动触发 6 页 DRAM -> DP 0 HBM 升迁并释放共享 DRAM（64 - 9 + 6 = 61 空闲，随后退场可能再度触发水位降级）。
+    CHECK(run_grpc_prefill_one(grpc_port, "wm-r3", make_seq(1000, 44)) == 10);
+    CHECK(wait_until([&] {
+        const auto m = runtime.monitor().metrics_snapshot();
+        return m && m->dram_promote_pages_total == 6;
+    }));
+    const auto promote_metrics = http_get(monitor_port, "/metrics");
+    CHECK(promote_metrics.find("laoyao_dram_promote_pages_total 6\n") != std::string::npos);
+
     runtime.stop();
     loop.join();
     CHECK(runtime.engine()->healthy());

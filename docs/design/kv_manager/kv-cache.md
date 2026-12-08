@@ -32,7 +32,7 @@ flowchart TD
 | --- | --- | --- |
 | **只读查询** | `capacities()` / `search()` / `prefix_hits_by_pools()` / `find_request()` | 读取各池容量、近似前缀命中长度、按候选存储池集合（`PoolId` 视角，不感知计算域）统计的连续可恢复前缀命中（不加 pin、不污染 LRU）与单条请求真实块表 |
 | **批量交接** | `exchange(requests, completions, released, migrations, plan_watermark)` | 调度边界依次结算 `PendingKV` 与 `MigrationLease` 回报、释放退出请求、为新请求匹配前缀入表（支持可选 `allowed_pools` 仅复用全部物理页均落在指定池集合内的槽位，与 `prepare(..., target_pools)` 纯存储视角一致）与登记生产目标，并按需执行水位 Drop 与颁发新 `MigrationLease` |
-| **备齐显存** | `prepare(request_id, target_tokens, target_pools)` | 同步已就绪异步段，按组件向显式指定的目标存储池（`target_pools`，留空默认仅各组 `DeviceHBM` 池，不误领共享 DRAM）算净缺口，余量不足时按目标 `PoolId` 经 `EvictionPolicy` 精准淘汰兜底再跨池原子领页；仍不足返回 `false` 且不改账本（`KVManager` 保持纯存储视角，不感知计算落点） |
+| **备齐显存** | `prepare(request_id, target_tokens, target_pools, promotions)` | 同步已就绪异步段，若请求账本含 L2 `HostDRAM` 前缀页则将升迁所需 HBM 与新算缺口合并做一次原子 `try_reserve`（不足时按目标 `PoolId` 精准淘汰兜底），领页后原地替换请求账本为 HBM 页并输出 `Promote` `MigrationLease`（未开 L2 或纯 HBM 命中时零开销跳过）；仍不足返回 `false` 且不改账本 |
 | **确认发布** | `confirm(request_id, confirmed_inputs)` | GPU 回报后将新写满整页（Full/SWA）自动发布进 `PrefixManager`，再裁剪 SWA 出窗老页与 KDA 只读初态快照 |
 
 ## 选批前近似查询（`search`）
@@ -52,5 +52,5 @@ flowchart TD
 | 所需段已有生产者 | 在申请方的 `PendingKV` 中标明前置依赖，复用同一次计算或传输 |
 | 所需段尚无人生产 | 为缺失的页和缓存组登记唯一生产者，把发布权交给该任务 |
 
-- **本地 L1↔L2 迁址闭环（`MigrationLease`）**：实例内部 L1（HBM）与 L2（整机共享 DRAM）之间的水位降级与升迁不走跨实例的 `TransferManager`，也不单独暴露裸页回收或 `commit_demote` 接口；统一通过显式 RAII 租约 **`MigrationLease`** 闭环（租约持有源页不刷 LRU 的独占 `PrefixPin` 与预领目标页，经 `Engine` 下发 `ExecutionPlan.transfers` 交由本实例 Worker 异步拷贝——拷贝成功在 `exchange()` 边界结算触发原子 `PrefixManager::relocate()` 与旧页释放，失败、取消或提前销毁则由租约析构自动回滚）。[迁址租约](migration-lease.md)
+- **本地 L1↔L2 双向迁址闭环（`MigrationLease`）**：实例内部 L1（HBM）与 L2（整机共享 DRAM）之间的水位降级（`Demote`）与命中升迁（`Promote`）不走跨实例的 `TransferManager`，也不暴露裸页回收或散装 commit 接口；统一通过显式 RAII 租约 **`MigrationLease`** 经 `Engine` 下发 `ExecutionPlan.transfers` 并在 `exchange()` 边界统一结算（未开启 L2 时零开销、零行为变化）。[迁址租约](migration-lease.md)
 - **跨实例 / L3 边界**：仅 L3（SSD / 分布式集群存储）与跨实例（P→D）搬运由 `TransferManager` 独立接入，不侵入本地 L1/L2 核心账本；Decode Sparse Offload 当前暂不实现，仅在多级池与策略接口预留扩展位。[组件与多级物理池模型](kv-allocator.md#组件与多级物理池模型) · [待发布租约](pending-kv.md)

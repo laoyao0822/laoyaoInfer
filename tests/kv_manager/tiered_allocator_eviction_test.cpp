@@ -552,6 +552,189 @@ void multi_pool_tp_shared_and_cp_watermark_demotion() {
           cp2_non_shared.capacities()[2].free == 0);
 }
 
+// 7. 验证 Step 2B L2 DRAM -> L1 HBM 升迁闭环：Full/SWA/KDA 混合升迁、多 DP 并发读 Pin 机会式切回、HBM 不足原子回退与失败不二次释放。
+void dram_promote_lifecycle_concurrent_and_hybrid_groups() {
+    // 7a. Full + SWA + KDA 混合组：Demote 至共享 DRAM -> 命中后 prepare() 原子升迁回 HBM -> 结算切回热 HBM。
+    const WatermarkConfig wm{
+        .hbm_high_watermark = 0.20,
+        .hbm_low_watermark = 0.0,
+        .dram_high_watermark = 0.95,
+        .dram_low_watermark = 0.80,
+        .max_demote_per_step = 8,
+        .max_drop_per_step = 4,
+    };
+    KVManager hybrid({
+        .page_size = 4,
+        .cache_namespace = "hybrid-promote",
+        .groups = {CacheGroup::full(), CacheGroup::swa(4), CacheGroup::kda(4)},
+        .policy_factory = [wm] { return make_watermark_lru_policy(wm); },
+        .pool_sizes = {6, 8, 6, 8, 4, 4},  // (HBM, DRAM) × 3 组
+        .group_pools = {{0, 1}, {2, 3}, {4, 5}},
+        .pool_metas = {
+            {.tier = PoolTier::DeviceHBM, .domain_id = 0, .demote_pool = PoolId{1}},
+            {.tier = PoolTier::HostDRAM, .domain_id = 0, .tp_shared = true},
+            {.tier = PoolTier::DeviceHBM, .domain_id = 0, .demote_pool = PoolId{3}},
+            {.tier = PoolTier::HostDRAM, .domain_id = 0, .tp_shared = true},
+            {.tier = PoolTier::DeviceHBM, .domain_id = 0, .demote_pool = PoolId{5}},
+            {.tier = PoolTier::HostDRAM, .domain_id = 0, .tp_shared = true},
+        },
+    });
+    const auto tok8 = make_tokens(6000, 8);
+    // 预热 Full(2页) + SWA(2页) + KDA(1个 checkpoint 在 end=8)。
+    const std::array<PendingKV::Target, 1> kda_targets{{{2, 8, {}}}};
+    auto g0 = hybrid.exchange(std::array{KVManager::Request{"seed", tok8, kda_targets}});
+    CHECK(hybrid.prepare("seed", 8));
+    hybrid.confirm("seed", tok8);
+    const auto kda_page = hybrid.find_request("seed")->groups[2].slot(0)[0];
+    CHECK(hybrid.exchange({}, std::array{KVManager::Completion{g0.grants[0].pending, 0, {kda_page}}},
+                          std::array<std::string, 1>{"seed"})
+              .accepted[0]);
+    g0.grants.clear();
+    // 确认 3 组 HBM 均被占（Full 2, SWA 2, KDA 1）。
+    CHECK(hybrid.capacities()[0].used() == 2 && hybrid.capacities()[2].used() == 2 && hybrid.capacities()[4].used() == 1);
+
+    // 水位 Demote 将 3 组全部冷页降入各自 DRAM（Full 2, SWA 2, KDA 1 -> 共 5 条 Demote 租约）。
+    auto dem = hybrid.exchange({}, {}, {}, {}, /*plan_watermark=*/true);
+    CHECK(dem.migrations.size() == 5);
+    std::vector<KVManager::MigrationCompletion> dem_done;
+    for (const auto& l : dem.migrations) {
+        CHECK(l->kind() == MigrationLease::Kind::Demote);
+        dem_done.push_back({l, true});
+    }
+    (void)hybrid.exchange({}, {}, {}, dem_done);
+    CHECK(hybrid.capacities()[0].used() == 0 && hybrid.capacities()[2].used() == 0 && hybrid.capacities()[4].used() == 0);
+    CHECK(hybrid.capacities()[1].used() == 2 && hybrid.capacities()[3].used() == 2 && hybrid.capacities()[5].used() == 1);
+
+    // 新请求命中全部 8 token（均位于 DRAM）：不传 promotions 必须 fail-fast！
+    const auto tok12 = make_tokens(6000, 12);
+    auto hit = match_req(hybrid, "r1", tok12);
+    CHECK(hit.matched_tokens == 8);
+    hit.pin.reset();  // 释放测试侧额外拷贝，与 Scheduler 行为一致。
+    bool threw_no_out = false;
+    try {
+        (void)hybrid.prepare("r1", 12);
+    } catch (const std::logic_error&) {
+        threw_no_out = true;
+    }
+    CHECK(threw_no_out);
+
+    // 传入 promotions：Full 升迁 2 页 + 新 1 页；SWA 仅窗口内 1 页升迁 + 新 1 页；KDA 升迁 restore_from 1 页 + 新 working 1 页。
+    std::vector<std::shared_ptr<const MigrationLease>> promos;
+    CHECK(hybrid.prepare("r1", 12, {}, &promos));
+    CHECK(promos.size() == 4);  // Full:2 + SWA:1 + KDA:1
+    for (const auto& l : promos) {
+        CHECK(l->kind() == MigrationLease::Kind::Promote);
+        CHECK(hybrid.pool_tier(l->src_pages()[0].pool_id) == PoolTier::HostDRAM);
+        CHECK(hybrid.pool_tier(l->dst_pages()[0].pool_id) == PoolTier::DeviceHBM);
+    }
+    // 确认 RequestKV 中全部页已原地切换为 HBM（KvDeltaPlanner 零感知 DRAM）。
+    const auto* r1_kv = hybrid.find_request("r1");
+    CHECK(r1_kv->groups[0].slot(0)[0].pool_id == 0 && r1_kv->groups[0].slot(1)[0].pool_id == 0 &&
+          r1_kv->groups[0].slot(2)[0].pool_id == 0);
+    CHECK(r1_kv->groups[1].slot(1)[0].pool_id == 2 && r1_kv->groups[1].slot(2)[0].pool_id == 2);
+    CHECK(r1_kv->groups[2].restore_from()[0].pool_id == 4 && r1_kv->groups[2].slot(0)[0].pool_id == 4);
+
+    // 结算全部 Promote：无并发读 -> 机会式切回热 HBM，对应 DRAM 页立即释放！
+    std::vector<KVManager::MigrationCompletion> pro_done;
+    for (const auto& l : promos) pro_done.push_back({l, true});
+    const auto pro_res = hybrid.exchange({}, {}, {}, pro_done);
+    CHECK(std::ranges::all_of(pro_res.migration_accepted, [](bool ok) { return ok; }));
+    // Full 2 页、SWA 窗口页(idx 1)、KDA checkpoint 已切回 HBM 并释放 DRAM（SWA 过期页 idx 0 留在 DRAM）。
+    CHECK(hybrid.capacities()[1].used() == 0 && hybrid.capacities()[3].used() == 1 && hybrid.capacities()[5].used() == 0);
+    hybrid.confirm("r1", tok12);
+    (void)hybrid.exchange({}, {}, std::array<std::string, 1>{"r1"});
+
+    // 下一条请求再命中 tok8（KDA 未发布 end=12 快照，因此 3 组共同可恢复前缀为 8 token）：已全部在 L1 HBM，prepare() 产出 0 条 Promote 租约！
+    auto hit2 = match_req(hybrid, "r2", tok12);
+    CHECK(hit2.matched_tokens == 8);
+    hit2.pin.reset();
+    std::vector<std::shared_ptr<const MigrationLease>> promos2;
+    CHECK(hybrid.prepare("r2", 12, {}, &promos2));
+    CHECK(promos2.empty());
+    (void)hybrid.exchange({}, {}, std::array<std::string, 1>{"r2"});
+
+    // 7b. 多 DP 同一步并发 Promote 同一共享 DRAM 页 + 7c. HBM 不足原子回退与失败不二次释放。
+    KVManager multi_dp({
+        .page_size = 4,
+        .cache_namespace = "dp-concurrent-promote",
+        .groups = {CacheGroup::full()},
+        .policy_factory = [wm] { return make_watermark_lru_policy(wm); },
+        .pool_sizes = {2, 4, 2},  // pool 0: DP0 HBM(2), pool 1: Shared DRAM(4), pool 2: DP1 HBM(2)
+        .group_pools = {{0, 1, 2}},
+        .pool_metas = {
+            {.tier = PoolTier::DeviceHBM, .domain_id = 0, .demote_pool = PoolId{1}},
+            {.tier = PoolTier::HostDRAM, .domain_id = 0, .tp_shared = true},
+            {.tier = PoolTier::DeviceHBM, .domain_id = 1, .demote_pool = PoolId{1}},
+        },
+    });
+    const auto tok4 = make_tokens(7000, 4);
+    const std::array<PoolId, 1> dp0_hbm{0};
+    const std::array<PoolId, 1> dp1_hbm{2};
+    const std::array<PoolId, 2> dp0_allow{0, 1};
+    const std::array<PoolId, 2> dp1_allow{2, 1};
+    (void)multi_dp.exchange(std::array{KVManager::Request{"s0", tok4, {}, dp0_allow}});
+    CHECK(multi_dp.prepare("s0", 4, dp0_hbm));
+    multi_dp.confirm("s0", tok4);
+    (void)multi_dp.exchange({}, {}, std::array<std::string, 1>{"s0"});
+    auto d0 = multi_dp.exchange({}, {}, {}, {}, /*plan_watermark=*/true);
+    CHECK(d0.migrations.size() == 1);
+    (void)multi_dp.exchange({}, {}, {}, std::array{KVManager::MigrationCompletion{d0.migrations[0], true}});
+    CHECK(multi_dp.capacities()[0].free == 2 && multi_dp.capacities()[1].used() == 1 &&
+          multi_dp.capacities()[2].free == 2);
+
+    // 同一步中 DP0("a") 与 DP1("b") 并发命中同一共享 DRAM 页并各自升迁到本域 HBM。
+    const auto tok8_p = make_tokens(7000, 8);
+    auto g_ab = multi_dp.exchange(std::array{
+        KVManager::Request{"a", tok8_p, {}, dp0_allow},
+        KVManager::Request{"b", tok8_p, {}, dp1_allow},
+    });
+    CHECK(g_ab.grants[0].matched_tokens == 4 && g_ab.grants[1].matched_tokens == 4);
+    g_ab.grants.clear();
+
+    // 先测 HBM 不足原子回退：要求 target_tokens=12（需 1 升迁 + 2 新页 = 3 > HBM 容量 2）必须失败且零副作用！
+    std::vector<std::shared_ptr<const MigrationLease>> failed_p;
+    CHECK(!multi_dp.prepare("a", 12, dp0_hbm, &failed_p));
+    CHECK(failed_p.empty() && multi_dp.capacities()[0].free == 2 && multi_dp.find_request("a")->groups[0].slot(0)[0].pool_id == 1);
+
+    // 正常并发升迁（各需 1 升迁 + 1 新页 = 2 == HBM 容量）。
+    std::vector<std::shared_ptr<const MigrationLease>> pa_leases;
+    std::vector<std::shared_ptr<const MigrationLease>> pb_leases;
+    CHECK(multi_dp.prepare("a", 8, dp0_hbm, &pa_leases));
+    CHECK(multi_dp.prepare("b", 8, dp1_hbm, &pb_leases));
+    CHECK(pa_leases.size() == 1 && pb_leases.size() == 1);
+    CHECK(multi_dp.capacities()[0].free == 0 && multi_dp.capacities()[2].free == 0 && multi_dp.capacities()[1].used() == 1);
+
+    // 结算 a（pins==2，保留 DRAM 副本）；再结算 b（pins==1，机会式切回 DP1 HBM 并释放 DRAM）。
+    const auto sa = multi_dp.exchange({}, {}, {}, std::array{KVManager::MigrationCompletion{pa_leases[0], true}});
+    CHECK(sa.migration_accepted == (std::vector<bool>{true}) && pa_leases[0]->state() == MigrationLease::State::Committed);
+    CHECK(multi_dp.capacities()[1].used() == 1);
+
+    const auto sb = multi_dp.exchange({}, {}, {}, std::array{KVManager::MigrationCompletion{pb_leases[0], true}});
+    CHECK(sb.migration_accepted == (std::vector<bool>{true}) && pb_leases[0]->state() == MigrationLease::State::Committed);
+    CHECK(multi_dp.capacities()[1].used() == 0);  // DRAM 已释放！
+
+    // 退场两请求：DP0 HBM 2 页全部释放，DP1 HBM 留 1 页已切回的前缀页（DRAM 0 页），零泄漏！
+    (void)multi_dp.exchange({}, {}, std::array<std::string, 2>{"a", "b"});
+    CHECK(multi_dp.capacities()[0].free == 2 && multi_dp.capacities()[1].used() == 0 &&
+          multi_dp.capacities()[2].used() == 1);
+
+    // 7c. 验证 Promote H2D 失败时不误释放 RequestKV HBM 页，请求退场后全额归还且 DRAM 完好。
+    auto d1 = multi_dp.exchange({}, {}, {}, {}, /*plan_watermark=*/true);
+    CHECK(d1.migrations.size() == 1);
+    (void)multi_dp.exchange({}, {}, {}, std::array{KVManager::MigrationCompletion{d1.migrations[0], true}});
+    auto g_fail = multi_dp.exchange(std::array{KVManager::Request{"f", tok8_p, {}, dp0_allow}});
+    g_fail.grants.clear();
+    std::vector<std::shared_ptr<const MigrationLease>> pf;
+    CHECK(multi_dp.prepare("f", 8, dp0_hbm, &pf));
+    CHECK(pf.size() == 1 && multi_dp.capacities()[0].free == 0);
+    // 上报 H2D 失败：仅解锁源 DRAM pin，不双重释放 RequestKV 的 HBM 页；待请求 f 退出时统一归还。
+    const auto sf = multi_dp.exchange({}, {}, {}, std::array{KVManager::MigrationCompletion{pf[0], false}});
+    CHECK(sf.migration_accepted == (std::vector<bool>{true}) && pf[0]->state() == MigrationLease::State::Aborted);
+    CHECK(multi_dp.capacities()[0].free == 0 && multi_dp.capacities()[1].used() == 1);
+    (void)multi_dp.exchange({}, {}, std::array<std::string, 1>{"f"});
+    CHECK(multi_dp.capacities()[0].free == 2 && multi_dp.capacities()[1].used() == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -561,5 +744,6 @@ int main() {
     prefix_manager_relocate_guards_and_non_lru_pin();
     migration_lease_full_lifecycle_via_exchange();
     multi_pool_tp_shared_and_cp_watermark_demotion();
+    dram_promote_lifecycle_concurrent_and_hybrid_groups();
     return 0;
 }

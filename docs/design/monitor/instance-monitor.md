@@ -61,7 +61,7 @@ flowchart TD
 | 通道 | 结构体 | 内容 | 消费方与开关 |
 | --- | --- | --- | --- |
 | **热负载（Gauge）** | `InstanceLoadSnapshot` + `DomainLoad[]` | `version`、`timestamp_us`、`healthy`、`waiting_requests`、`active_requests`、`in_flight_steps`、`dram_free_pages` / `dram_total_pages`；各 DP 域 `DomainLoad{domain_id, active_requests, active_tokens, hbm_free_pages, hbm_total_pages, ema_step_latency_us}` | 内部 `LoadBalancer`（控制线程零锁直读）+ 外部 `laoyaoGateway`（`GET /load`）；**永远常开** |
-| **可观测（Counter）** | `InstanceMetricsSnapshot` | 累积请求完成/取消/失败数、prompt/generated token、前缀命中 token、水位 Demote/Drop 页数、执行步数、EP `Dummy` 步数、MTP 接受 token、最近步耗时（预留 TTFT/TPOT 直方图扩展位） | Prometheus 刮取（`GET /metrics`）与旁路日志；**可按 `enable_metrics` 开关** |
+| **可观测（Counter）** | `InstanceMetricsSnapshot` | 累积请求完成/取消/失败数、prompt/generated token、前缀命中 token、水位 Demote/Drop 及 DRAM Promote 页数、执行步数、EP `Dummy` 步数、MTP 接受 token、最近步耗时（预留 TTFT/TPOT 直方图扩展位） | Prometheus 刮取（`GET /metrics`）与旁路日志；**可按 `enable_metrics` 开关** |
 
 - **客观状态与单请求信号分离**：`DomainLoad` 仅表达客观域负载；单条请求独有的前缀命中槽数（`prefix_hit_slots`）留在路由层 `RouteContext` 中与 `std::span<const DomainLoad>` 组合，不混入 `Monitor`。
 
@@ -70,7 +70,7 @@ flowchart TD
 | 来源模块 | 步末热负载直读（Gauge） | 实时事件回调（`Observer`，控制线程无锁直写 `InstanceMonitor`） |
 | --- | --- | --- |
 | **`Scheduler`** | `load()` → `SchedulerLoad`（`waiting_requests`、`active_requests`、各域 `active_requests / active_tokens`） | `SchedulerObserver`：`on_request_admitted(prompt_tokens)`、`on_tokens_generated(count)`、`on_request_finished()`、`on_request_cancelled()`、`on_request_failed()` |
-| **`KVManager`** | `capacities()` / `pool_metas()`（各 DP 域 HBM 瓶颈池 `free / total`、整机共享 DRAM `free / total`） | `KVObserver`：`on_prefix_hit(tokens)`、`on_watermark_demote(pages)`、`on_watermark_drop(pages)` |
+| **`KVManager`** | `capacities()` / `pool_metas()`（各 DP 域 HBM 瓶颈池 `free / total`、整机共享 DRAM `free / total`） | `KVObserver`：`on_prefix_hit(tokens)`、`on_watermark_demote(pages)`、`on_watermark_drop(pages)`、`on_dram_promote(pages)` |
 | **`Engine`** | `healthy()`、`in_flight_count()` | `EngineObserver`：`on_step_completed(dp_domains, latency_us, mtp_accepted)`（常开更新各 DP 域步耗时 EMA，开启 metrics 时同步累计步数/MTP/最近步耗时）、`on_dummy_steps(count)` |
 
 ## 旁路 HTTP 端点与容错契约（`MonitorHttpServer`）

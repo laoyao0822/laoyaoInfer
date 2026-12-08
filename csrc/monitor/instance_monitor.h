@@ -50,6 +50,7 @@ public:
     void on_prefix_hit(std::size_t hit_tokens) override;
     void on_watermark_demote(std::size_t pages) override;
     void on_watermark_drop(std::size_t pages) override;
+    void on_dram_promote(std::size_t pages) override;
 
     // EngineObserver
     void on_step_completed(std::span<const std::size_t> dp_domains, std::uint64_t step_latency_us,

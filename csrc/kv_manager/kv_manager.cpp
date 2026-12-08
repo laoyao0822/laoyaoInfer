@@ -311,7 +311,8 @@ bool KVManager::settle(const Completion& completion) {
     return published.accepted;
 }
 
-// 结算在途本地原地迁址租约：成功时校验独占 pin 原子迁址并释放旧池索引引用，变热或失败时回滚预领目标页。
+// 结算在途本地迁址租约：Demote 校验独占 pin 原子迁址并释放旧池索引引用；
+// Promote 机会式原地切回热 HBM（并发读时保留 DRAM 副本仅解锁本租约 pin）。
 bool KVManager::settle_migration(const MigrationCompletion& completion) {
     const auto& lease = completion.lease;
     if (!lease || lease->state_ != MigrationLease::State::Pending ||
@@ -320,6 +321,20 @@ bool KVManager::settle_migration(const MigrationCompletion& completion) {
     }
     if (!completion.success) {
         lease->abort();
+        return true;
+    }
+    if (lease->kind_ == MigrationLease::Kind::Promote) {
+        if (auto old_dram = prefixes_.relocate(lease->src_pin_, lease->dst_pages_)) {
+            if (has_pools()) {
+                acquire_physical_pages(lease->dst_pages_);
+                release_physical_pages(*old_dram);
+            }
+        } else {
+            PrefixManager::unpin(lease->src_pin_);
+        }
+        lease->state_ = MigrationLease::State::Committed;
+        lease->rollback_.reset();
+        if (observer_ && !lease->dst_pages_.empty()) observer_->on_dram_promote(lease->dst_pages_.size());
         return true;
     }
     auto old_pages = prefixes_.relocate(lease->src_pin_, lease->dst_pages_);
@@ -381,15 +396,16 @@ void KVManager::apply_watermark(std::vector<std::shared_ptr<const MigrationLease
             }
             std::vector<PhysicalPage> src_pages(src_pin[0].pages.begin(), src_pin[0].pages.end());
             out.push_back(std::shared_ptr<MigrationLease>(new MigrationLease(
-                next_migration_id_++, key, std::move(src_pin), std::move(src_pages), std::move(dst_pages),
-                migration_rollback_)));
+                next_migration_id_++, MigrationLease::Kind::Demote, key, std::move(src_pin), std::move(src_pages),
+                std::move(dst_pages), migration_rollback_)));
         }
     }
 }
 
-// 为请求备齐到 target_tokens 的全部槽位：按 target_pools（或默认 DeviceHBM 池）跨池原子预留与领页写入块表。
+// 为请求备齐到 target_tokens 的全部槽位：合并 L2 DRAM 升迁与新增缺口做一次原子预留，领页写入块表并签发 Promote 租约。
 bool KVManager::prepare(const std::string& request_id, std::size_t target_tokens,
-                        std::span<const PoolId> target_pools) {
+                        std::span<const PoolId> target_pools,
+                        std::vector<std::shared_ptr<const MigrationLease>>* promotions) {
     auto& req = requests_.at(request_id);
     sync_pending_ready(req);
     const auto group_count = req.groups.size();
@@ -399,18 +415,107 @@ bool KVManager::prepare(const std::string& request_id, std::size_t target_tokens
         missing[g] = req.groups[g].missing_slots(req.confirmed_tokens, target_tokens, req.page_size());
         total_missing += missing[g];
     }
-    if (total_missing == 0) return true;
-    if (!has_pools()) throw std::logic_error("KVManager has no physical pools configured");
 
-    const auto per_group_pools = resolve_target_pools(target_pools, missing);
+    struct PromoteSlot {
+        std::size_t group_id = 0;
+        std::size_t page_idx = 0;
+        bool is_restore_from = false;
+    };
+    auto has_host_dram = [this](std::span<const PhysicalPage> pages) {
+        return std::ranges::any_of(pages, [this](const PhysicalPage& p) {
+            return allocator_.tier(p.pool_id) == PoolTier::HostDRAM;
+        });
+    };
+    auto for_each_slot = [&](auto&& fn) {
+        for (std::size_t g = 0; g < group_count; ++g) {
+            if (const auto rf = req.groups[g].restore_from(); !rf.empty()) {
+                fn(g, req.groups[g].restore_end() / req.page_size() - 1, rf, true);
+                continue;
+            }
+            const auto base = req.groups[g].slot_base();
+            const auto end = base + req.groups[g].slot_count();
+            for (std::size_t idx = base; idx < end; ++idx) {
+                if (const auto sp = req.groups[g].slot(idx); !sp.empty()) fn(g, idx, sp, false);
+            }
+        }
+    };
+
+    std::vector<PromoteSlot> promote_slots;
+    std::vector<std::size_t> promote_counts(group_count, 0);
+    if (has_pools()) {
+        for_each_slot([&](std::size_t g, std::size_t idx, std::span<const PhysicalPage> pages, bool is_rf) {
+            if (has_host_dram(pages)) {
+                promote_slots.push_back({g, idx, is_rf});
+                ++promote_counts[g];
+            }
+        });
+    }
+
+    if (total_missing == 0 && promote_slots.empty()) return true;
+    if (!has_pools()) throw std::logic_error("KVManager has no physical pools configured");
+    if (!promote_slots.empty() && !promotions) {
+        throw std::logic_error("KVManager::prepare encountered HostDRAM pages without promotions output");
+    }
+
+    std::vector<std::size_t> needed(group_count, 0);
+    for (std::size_t g = 0; g < group_count; ++g) needed[g] = missing[g] + promote_counts[g];
+    const auto per_group_pools = resolve_target_pools(target_pools, needed);
+
     std::vector<std::size_t> counts(allocator_.pool_count(), 0);
     for (std::size_t g = 0; g < group_count; ++g) {
-        if (missing[g] == 0) continue;
-        for (const PoolId pool : per_group_pools[g]) counts[pool] += missing[g];
+        if (needed[g] == 0) continue;
+        for (const PoolId pool : per_group_pools[g]) counts[pool] += needed[g];
     }
 
     const auto reservation = try_reserve(counts);
     if (!reservation) return false;
+
+    if (!promote_slots.empty()) {
+        const auto chain_pages = req.chain.pages();
+        // 先为仍留在 HBM 的前缀槽独立保活 pin，并为待升迁 DRAM 槽各自取得 src_pin，再释放整体 grant.pin，
+        // 保证无并发读时 Promote 租约可独占 relocate 回热 HBM，同时已命中的 HBM 槽不被误降级。
+        if (req.grant.pin) {
+            for_each_slot([&](std::size_t g, std::size_t idx, std::span<const PhysicalPage> pages, bool) {
+                if (has_host_dram(pages) || idx >= chain_pages.size() || req.published_pins[g].contains(idx)) return;
+                if (auto pin = prefixes_.pin_ready({chain_pages[idx], g}); pin.size() > 0) {
+                    req.published_pins[g].emplace(idx, std::move(pin));
+                }
+            });
+        }
+
+        std::vector<PrefixPin> src_pins;
+        src_pins.reserve(promote_slots.size());
+        for (const auto& ps : promote_slots) {
+            if (ps.page_idx >= chain_pages.size()) {
+                throw std::out_of_range("Promote slot page_idx exceeds prefix hash chain length");
+            }
+            auto pin = prefixes_.pin_ready({chain_pages[ps.page_idx], ps.group_id});
+            if (pin.size() != 1) throw std::logic_error("DRAM prefix slot disappeared before Promote");
+            src_pins.push_back(std::move(pin));
+        }
+        req.grant.pin.reset();
+
+        for (std::size_t i = 0; i < promote_slots.size(); ++i) {
+            const auto& ps = promote_slots[i];
+            const auto& pools = per_group_pools[ps.group_id];
+            SlotPages dst_pages;
+            dst_pages.reserve(pools.size());
+            for (const PoolId pool : pools) {
+                const auto pages = allocator_.acquire(pool, *reservation, 1);
+                dst_pages.push_back({pool, pages.front()});
+            }
+            std::vector<PhysicalPage> dst_copy(dst_pages.begin(), dst_pages.end());
+            SlotPages old_src = ps.is_restore_from
+                                    ? req.groups[ps.group_id].replace_restore_from(std::move(dst_pages))
+                                    : req.groups[ps.group_id].replace_slot(ps.page_idx, std::move(dst_pages));
+            // 释放请求侧 DRAM 物理引用；源 DRAM 页继续由 Promote 租约的 src_pin 经 PrefixIndex 保活至 H2D 完成。
+            release_physical_pages(old_src);
+            const PrefixKey key{chain_pages[ps.page_idx], ps.group_id};
+            promotions->push_back(std::shared_ptr<MigrationLease>(new MigrationLease(
+                next_migration_id_++, MigrationLease::Kind::Promote, key, std::move(src_pins[i]),
+                std::move(old_src), std::move(dst_copy), migration_rollback_)));
+        }
+    }
 
     for (std::size_t g = 0; g < group_count; ++g) {
         if (missing[g] == 0) continue;

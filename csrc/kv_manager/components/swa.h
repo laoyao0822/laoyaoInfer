@@ -138,6 +138,15 @@ public:
         return pages_[logical_idx - base_page_];
     }
     std::span<const PhysicalPage> restore_from() const { return {}; }
+    std::size_t restore_end() const { return 0; }
+    SlotPages replace_slot(std::size_t logical_idx, SlotPages new_pages) {
+        if (logical_idx < base_page_ || logical_idx - base_page_ >= pages_.size() ||
+            pages_[logical_idx - base_page_].empty() || new_pages.empty()) {
+            throw std::out_of_range("SwaRequestKV replace_slot index out of range or empty");
+        }
+        return std::exchange(pages_[logical_idx - base_page_], std::move(new_pages));
+    }
+    SlotPages replace_restore_from(SlotPages) { throw std::logic_error("SwaRequestKV has no restore_from slot"); }
 
 private:
     std::size_t first_live_page(std::size_t confirmed_tokens, std::size_t page_size) const {

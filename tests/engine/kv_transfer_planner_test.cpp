@@ -378,6 +378,92 @@ void watermark_migration_rollback_on_failure_conflict_and_crash() {
     CHECK(monitor.metrics_snapshot()->watermark_demote_pages_total == 0);
 }
 
+// 5. 端到端跨 DP 域 Demote -> Promote 闭环（DP=2×TP=2, tp_shared=true）：
+//    DP0 预热 2 页 -> 水位 Demote（仅 tp_rank=0 rank 0 收 D2H）-> 同前缀路由到 DP1 ->
+//    DP1 全部 TP rank (2, 3) 均收到 H2D Promote + 同一步仅算尾块 -> 结算切回 DP1 HBM、后续直接 L1 命中。
+void scheduler_engine_cross_dp_demote_to_promote_closed_loop() {
+    ParallelTopology topo({.tp_size = 2, .dp_size = 2, .ep_size = 2});
+    const std::vector<CacheGroupSpec> groups{{CacheGroupKind::Full}};
+    std::vector<WorkerSpec> specs;
+    for (std::size_t r = 0; r < 4; ++r) {
+        specs.push_back({r, 4, groups, {{0, 4, {0}, PoolTier::DeviceHBM, false}, {1, 8, {0}, PoolTier::HostDRAM, true}}});
+    }
+
+    std::vector<std::vector<KVTransferOp>> captured(4);
+    auto ch_ptr = std::make_unique<InProcessWorkerChannel>(specs);
+    auto* ch = ch_ptr.get();
+    ch->set_dispatch_handler([&](std::span<const ExecutionPlan> plans) {
+        for (const auto& p : plans) {
+            captured[p.rank].insert(captured[p.rank].end(), p.transfers.begin(), p.transfers.end());
+            if (!topo.is_output_rank(p.rank)) continue;
+            WorkerOutput out{.step_id = p.step_id, .rank = p.rank};
+            for (const auto& req : p.new_requests) out.items.push_back({req.request_id, req.end, {77}, false});
+            for (const auto& x : p.transfers) out.completed_transfers.push_back({x.transfer_id, true});
+            if (!out.items.empty() || !out.completed_transfers.empty()) ch->push_output(std::move(out));
+        }
+    });
+
+    InstanceMonitor monitor(2, true);
+    Engine engine(topo, std::move(ch_ptr), "dp-promote-e2e", {}, &monitor);
+    auto layout = engine.start();
+    WatermarkConfig wm{.hbm_high_watermark = 0.25, .hbm_low_watermark = 0.0, .max_demote_per_step = 4};
+    layout.policy_factory = [wm] { return make_watermark_lru_policy(wm); };
+    KVManager kv(std::move(layout), &monitor);
+
+    RequestIO io;
+    Scheduler scheduler(io, {.dp_balance_policy = DpBalancePolicy::RoundRobin, .max_in_flight_steps = 2},
+                        InstanceRole::Prefill, &kv, &monitor, 2, true);
+
+    auto sync_loads = [&] {
+        monitor.update_scheduler_load(scheduler.load());
+        monitor.update_kv_load(kv.capacities(), kv.pool_metas());
+        monitor.publish();
+    };
+
+    // Step 1: r1 (8 tokens = 2 pages) 路由到 DP0 (pool 0) -> 预热并退场。
+    const auto p8 = make_tokens(9000, 8);
+    CHECK(io.try_submit(GatewayRequest{"r1", p8, 4, {}}));
+    sync_loads();
+    const auto s1 = scheduler.step(monitor.domains());
+    CHECK(s1 && s1->items.size() == 1 && s1->items[0].compute_domains == (std::vector<std::size_t>{0}));
+    engine.submit(*s1, kv);
+    scheduler.apply_result(*engine.poll_result());
+
+    // Step 2: 空闲水位 Demote 将 DP0 的 2 页降入共享 DRAM (pool 1)，且仅 rank 0 (tp_rank==0) 收到 D2H！
+    for (auto& v : captured) v.clear();
+    sync_loads();
+    const auto s2 = scheduler.step(monitor.domains());
+    CHECK(s2 && s2->items.empty() && s2->migrations.size() == 2);
+    engine.submit(*s2, kv);
+    scheduler.apply_result(*engine.poll_result());
+    CHECK(captured[0].size() == 2 && captured[1].empty() && captured[2].empty() && captured[3].empty());
+    CHECK(kv.capacities()[0].used() == 0 && kv.capacities()[1].used() == 2 && kv.capacities()[2].used() == 0);
+
+    // Step 3: r2 (同前缀 8 token + 4 新 token) 由 RoundRobin 路由到 DP1 (pool 2)！
+    //         跨 DP 命中共享 DRAM 8 token，同一步只算 [8, 12)，且 DP1 的全部 TP rank (rank 2 & 3) 均收到 2 条 H2D Promote！
+    for (auto& v : captured) v.clear();
+    const auto p12 = make_tokens(9000, 12);
+    CHECK(io.try_submit(GatewayRequest{"r2", p12, 4, {}}));
+    sync_loads();
+    const auto s3 = scheduler.step(monitor.domains());
+    CHECK(s3 && s3->items.size() == 1 && s3->items[0].begin == 8 && s3->items[0].end == 12 &&
+          s3->items[0].compute_domains == (std::vector<std::size_t>{1}));
+    CHECK(s3->migrations.size() == 2);
+    CHECK(s3->migrations[0]->kind() == MigrationLease::Kind::Promote &&
+          s3->migrations[1]->kind() == MigrationLease::Kind::Promote);
+
+    engine.submit(*s3, kv);
+    scheduler.apply_result(*engine.poll_result());
+    CHECK(captured[0].empty() && captured[1].empty() && captured[2].size() == 2 && captured[3].size() == 2);
+    for (const auto& op : captured[2]) CHECK(op.src_local_pool_id == 1 && op.dst_local_pool_id == 0);
+    for (const auto& op : captured[3]) CHECK(op.src_local_pool_id == 1 && op.dst_local_pool_id == 0);
+    // 结算后 2 页切回 DP1 HBM + 1 页新算页 = DP1 占 3 页，DRAM 归 0，指标记录 dram_promote_pages_total == 2！
+    CHECK(kv.capacities()[1].used() == 0 && kv.capacities()[2].used() == 3);
+    monitor.publish();
+    CHECK(monitor.metrics_snapshot()->watermark_demote_pages_total == 2);
+    CHECK(monitor.metrics_snapshot()->dram_promote_pages_total == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -385,5 +471,6 @@ int main() {
     transfer_planner_filters_by_dp_and_tp_shared();
     scheduler_engine_watermark_idle_draining_closed_loop();
     watermark_migration_rollback_on_failure_conflict_and_crash();
+    scheduler_engine_cross_dp_demote_to_promote_closed_loop();
     return 0;
 }
