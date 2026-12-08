@@ -94,6 +94,9 @@ class FullAttnBackend(AttentionBackend, PagedBlockTableMixin):
         # 零拷贝绑定统一 Layer-First HBM 物理池，单层形状 [num_blocks+1, 2, page_size, H_kv, D]（0 号块为 padding sink）。
         self.kv_cache = hbm_pool.view_as(self.dtype, (2, page_size, self.num_kv_heads, self.head_dim))
 
+    def release_pool(self) -> None:
+        self.kv_cache = None
+
     def free_slots(self, freed_slots: list[int]) -> None:
         self._free_block_table_slots(freed_slots)
 

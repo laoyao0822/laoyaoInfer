@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import math
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
 import torch.nn as nn
 
-from laoyao_infer.ipc.wire_codec import CacheGroupSpec, FullSlotDelta, GroupSlotDelta
+from laoyao_infer.ipc.wire_codec import CacheGroupSpec, FullSlotDelta, GroupSlotDelta, LinearStateDelta
 from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
-from laoyao_infer.worker.forward_context import StepBatch
+
+if TYPE_CHECKING:
+    from laoyao_infer.worker.forward_context import StepBatch
 
 
 class AttentionLayerBase(nn.Module, ABC):
@@ -64,6 +66,9 @@ class AttentionBackend(ABC):
     @abstractmethod
     def init_pool(self, hbm_pool: PhysicalKVPool, page_size: int, max_reqs: int, max_model_len: int) -> None:
         """Bind zero-copy views onto the allocated HBM PhysicalKVPool and initialize block/state tables."""
+
+    def release_pool(self) -> None:
+        """Release all zero-copy views referencing PhysicalKVPool tensors before pool shutdown."""
 
     @abstractmethod
     def free_slots(self, freed_slots: list[int]) -> None:
@@ -148,3 +153,70 @@ class PagedBlockTableMixin:
         block_offset = (batch.positions % self.page_size).long()
         phys_block = self.block_table[token_slots, logical_block].long()
         return phys_block, block_offset
+
+
+class LinearStateTableMixin:
+    """Reusable 1D GPU state-slot table for Linear Attention backends (KDA / GDN / Mamba).
+
+    Maps C++ PageId `p` -> physical slot `p + 1`, keeping slot `0` permanently reserved
+    as a padding sink / no-snapshot sentinel (`in_state_indices` / `out_state_indices <= 0`).
+    """
+
+    def _init_state_table(self, max_reqs: int, device: torch.device) -> None:
+        self.working_slot = torch.zeros((max_reqs + 1,), dtype=torch.int32, device=device)
+        self.restore_from = torch.zeros((max_reqs + 1,), dtype=torch.int32, device=device)
+
+    def _free_state_slots(self, freed_slots: list[int]) -> None:
+        if not freed_slots:
+            return
+        idx = torch.tensor(freed_slots, dtype=torch.long, device=self.working_slot.device)
+        self.working_slot.index_fill_(0, idx, 0)
+        self.restore_from.index_fill_(0, idx, 0)
+
+    def _apply_linear_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
+        if not deltas:
+            return
+        work_rows: list[int] = []
+        work_vals: list[int] = []
+        rest_rows: list[int] = []
+        rest_vals: list[int] = []
+
+        for req_slot, is_new, delta in deltas:
+            if not isinstance(delta.payload, LinearStateDelta):
+                raise TypeError(f"expected LinearStateDelta, got {type(delta.payload).__name__}")
+            p = delta.payload
+            if is_new:
+                work_rows.append(req_slot)
+                work_vals.append(0 if p.working_slot is None else p.working_slot + 1)
+                rest_rows.append(req_slot)
+                rest_vals.append(0 if p.restore_from is None else p.restore_from + 1)
+                continue
+
+            if p.working_slot is not None:
+                work_rows.append(req_slot)
+                work_vals.append(p.working_slot + 1)
+            if p.restore_from is not None:
+                rest_rows.append(req_slot)
+                rest_vals.append(p.restore_from + 1)
+            elif p.clear_restore_from:
+                rest_rows.append(req_slot)
+                rest_vals.append(0)
+
+        dev = self.working_slot.device
+        if work_rows:
+            self.working_slot[torch.tensor(work_rows, dtype=torch.long, device=dev)] = torch.tensor(
+                work_vals, dtype=torch.int32, device=dev
+            )
+        if rest_rows:
+            self.restore_from[torch.tensor(rest_rows, dtype=torch.long, device=dev)] = torch.tensor(
+                rest_vals, dtype=torch.int32, device=dev
+            )
+
+    def _gather_state_indices(self, batch: StepBatch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        req_slots = batch.req_slots.long()
+        out_idx = self.working_slot.index_select(0, req_slots).contiguous()
+        restore = self.restore_from.index_select(0, req_slots)
+        in_idx = torch.where(restore > 0, restore, out_idx).contiguous()
+        seq_start_pos = batch.positions.index_select(0, batch.cu_seqlens_q[:-1].long())
+        has_init = (((restore > 0) | (seq_start_pos > 0)) & (in_idx > 0)).contiguous()
+        return in_idx, out_idx, has_init

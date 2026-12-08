@@ -1,0 +1,445 @@
+"""Kimi K3.1 Pro (KimiLinearForCausalLM / KimiK31ForConditionalGeneration language backbone).
+
+Pure PyTorch forward delegating all SM103 AOT compute to `layers/` and `attention/` with zero
+IPC, block-table, or CUDA Graph coupling.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Iterable, Optional
+
+import torch
+import torch.nn as nn
+
+from laoyao_infer.attention.kda_attn import KdaAttention
+from laoyao_infer.attention.mla_dsa_attn import MlaDsaAttention
+from laoyao_infer.layers.latent_moe import DenseMLP, LatentMoE
+from laoyao_infer.layers.linear import ColumnParallelLinear, VocabParallelEmbedding
+from laoyao_infer.layers.norm import AttnResidual, RMSNorm
+
+_IGNORED_MM_PREFIXES = ("vision_tower.", "mm_projector.")
+
+
+class KimiLinearDecoderLayer(nn.Module):
+    """One Kimi-K3.1 hybrid decoder layer: (KDA | MLA+DSA) + (Dense SiTU | Latent MXFP4 MoE) + Block AttnRes."""
+
+    def __init__(self, layer_id: int, config: dict[str, Any], dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__()
+        self.layer_id = layer_id
+        hidden_size = int(config["hidden_size"])
+        rms_eps = float(config.get("rms_norm_eps", 1e-5))
+        layer_num_1based = layer_id + 1
+
+        linear_cfg = config.get("linear_attn_config") or {}
+        kda_layers = set(int(x) for x in linear_cfg.get("kda_layers", ()))
+        full_attn_layers = set(int(x) for x in linear_cfg.get("full_attn_layers", ()))
+        dsa_cfg = config.get("dsa_config")
+        dsa_layers = set(int(x) for x in (dsa_cfg.get("dsa_layers", ()) if isinstance(dsa_cfg, dict) else ()))
+
+        if layer_num_1based in kda_layers:
+            self.self_attn: KdaAttention | MlaDsaAttention = KdaAttention(
+                layer_id=layer_id,
+                hidden_size=hidden_size,
+                num_heads=int(linear_cfg["num_heads"]),
+                head_dim=int(linear_cfg.get("head_dim", 128)),
+                dtype=dtype,
+                device=device,
+                conv_kernel_size=int(linear_cfg.get("short_conv_kernel_size", 4)),
+                gate_lower_bound=linear_cfg.get("gate_lower_bound", -5.0),
+                use_full_rank_gate=bool(linear_cfg.get("use_full_rank_gate", True)),
+                rms_norm_eps=rms_eps,
+                checkpoint_interval=int(linear_cfg.get("checkpoint_interval", 16)),
+            )
+        elif not full_attn_layers or layer_num_1based in full_attn_layers:
+            layer_dsa_cfg = dsa_cfg if (isinstance(dsa_cfg, dict) and layer_num_1based in dsa_layers) else None
+            self.self_attn = MlaDsaAttention(
+                layer_id=layer_id,
+                hidden_size=hidden_size,
+                num_heads=int(config["num_attention_heads"]),
+                q_lora_rank=int(config["q_lora_rank"]),
+                kv_lora_rank=int(config["kv_lora_rank"]),
+                qk_nope_head_dim=int(config["qk_nope_head_dim"]),
+                qk_rope_head_dim=int(config["qk_rope_head_dim"]),
+                v_head_dim=int(config["v_head_dim"]),
+                dtype=dtype,
+                device=device,
+                mla_use_nope=bool(config.get("mla_use_nope", True)),
+                mla_use_output_gate=bool(config.get("mla_use_output_gate", True)),
+                rms_norm_eps=rms_eps,
+                dsa_config=layer_dsa_cfg,
+            )
+        else:
+            raise ValueError(f"layer {layer_num_1based} is in neither kda_layers nor full_attn_layers")
+
+        first_k_dense = int(config.get("first_k_dense_replace", 1))
+        moe_freq = int(config.get("moe_layer_freq", 1))
+        num_experts = int(config.get("num_experts", 0))
+        hidden_act = str(config.get("hidden_act", "situ"))
+        situ_beta = float(config.get("activation_situ_beta", 4.0))
+        situ_linear_beta_raw = config.get("activation_situ_linear_beta", 25.0)
+        situ_linear_beta = None if situ_linear_beta_raw is None else float(situ_linear_beta_raw)
+
+        self.is_moe = num_experts > 0 and layer_id >= first_k_dense and (layer_id % moe_freq == 0)
+        if self.is_moe:
+            latent_size = int(config.get("routed_expert_hidden_size", hidden_size))
+            self.mlp: DenseMLP | LatentMoE = LatentMoE(
+                hidden_size=hidden_size,
+                latent_size=latent_size,
+                moe_intermediate_size=int(config["moe_intermediate_size"]),
+                num_experts=num_experts,
+                top_k=int(config["num_experts_per_token"]),
+                dtype=dtype,
+                device=device,
+                rms_norm_eps=rms_eps,
+                use_latent_norm=bool(config.get("latent_moe_use_norm", True)),
+                use_e_score_correction_bias=(str(config.get("topk_method", "noaux_tc")) == "noaux_tc"),
+                scoring_func=str(config.get("moe_router_activation_func", "sigmoid")),
+                renormalize=bool(config.get("moe_renormalize", True)),
+                routed_scaling_factor=float(config.get("routed_scaling_factor", 1.0)),
+                num_expert_group=int(config.get("num_expert_group", 1)),
+                topk_group=int(config.get("topk_group", 1)),
+                activation=hidden_act,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                num_shared_experts=int(config.get("num_shared_experts", 0)),
+            )
+        else:
+            self.mlp = DenseMLP(
+                hidden_size=hidden_size,
+                intermediate_size=int(config["intermediate_size"]),
+                dtype=dtype,
+                device=device,
+                activation=hidden_act,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                reduce_results=True,
+            )
+
+        self.input_layernorm = RMSNorm(hidden_size, rms_eps, dtype, device)
+        self.post_attention_layernorm = RMSNorm(hidden_size, rms_eps, dtype, device)
+
+        attn_res_block_size = config.get("attn_res_block_size")
+        self.use_attn_res = attn_res_block_size is not None
+        self.is_block_write_layer = False
+        self.prev_valid_blocks = 0
+        self.self_attention_res: Optional[AttnResidual] = None
+        self.mlp_res: Optional[AttnResidual] = None
+        if self.use_attn_res:
+            bs = int(attn_res_block_size)
+            self.is_block_write_layer = (layer_id % bs) == 0
+            self.prev_valid_blocks = math.ceil(layer_id / bs)
+            self.self_attention_res = AttnResidual(hidden_size, rms_eps, dtype, device)
+            self.mlp_res = AttnResidual(hidden_size, rms_eps, dtype, device)
+
+    def forward_attn_res(
+        self,
+        positions: torch.Tensor,
+        delta: Optional[torch.Tensor],
+        prefix_sum: torch.Tensor,
+        bank: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.self_attention_res is not None and self.mlp_res is not None
+        if delta is not None:
+            prefix_sum = prefix_sum + delta
+
+        if self.prev_valid_blocks == 0:
+            bank[:, 0, :].copy_(prefix_sum)
+            attn_in = self.input_layernorm(prefix_sum)
+        else:
+            attn_in = self.self_attention_res(
+                prefix_sum,
+                bank,
+                self.input_layernorm.weight,
+                nvb=self.prev_valid_blocks,
+                write_prefix=self.is_block_write_layer,
+            )
+
+        attn_out = self.self_attn(attn_in, positions)
+
+        if self.is_block_write_layer:
+            prefix_sum = attn_out
+            mlp_nvb = self.prev_valid_blocks + 1
+        else:
+            prefix_sum = prefix_sum + attn_out
+            mlp_nvb = self.prev_valid_blocks
+
+        mlp_in = self.mlp_res(
+            prefix_sum,
+            bank,
+            self.post_attention_layernorm.weight,
+            nvb=mlp_nvb,
+            write_prefix=False,
+        )
+        mlp_out = self.mlp(mlp_in)
+        return mlp_out, prefix_sum
+
+    def forward_standard(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        hidden_states = hidden_states + self.self_attn(self.input_layernorm(hidden_states), positions)
+        hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+        return hidden_states
+
+
+class KimiLinearForCausalLM(nn.Module):
+    """Kimi K3.1 Pro causal language model (handles both raw and `language_model.` prefixed checkpoints)."""
+
+    def __init__(self, config: dict[str, Any], dtype: torch.dtype, device: torch.device) -> None:
+        super().__init__()
+        self.config = config
+        self.dtype = dtype
+        self.device = device
+        vocab_size = int(config["vocab_size"])
+        self.hidden_size = int(config["hidden_size"])
+        num_layers = int(config["num_hidden_layers"])
+        rms_eps = float(config.get("rms_norm_eps", 1e-5))
+        self.tie_word_embeddings = bool(config.get("tie_word_embeddings", False))
+
+        attn_res_block_size = config.get("attn_res_block_size")
+        self.use_attn_res = attn_res_block_size is not None
+        self.num_attn_res_blocks = math.ceil(num_layers / int(attn_res_block_size)) if self.use_attn_res else 0
+
+        self.embed_tokens = VocabParallelEmbedding(vocab_size, self.hidden_size, dtype, device)
+        self.layers = nn.ModuleList([KimiLinearDecoderLayer(i, config, dtype, device) for i in range(num_layers)])
+        self.norm = RMSNorm(self.hidden_size, rms_eps, dtype, device)
+        self.output_attn_res = (
+            AttnResidual(self.hidden_size, rms_eps, dtype, device) if self.use_attn_res else None
+        )
+        self.lm_head = ColumnParallelLinear(self.hidden_size, vocab_size, dtype, device, bias=False, gather_output=True)
+        if self.tie_word_embeddings:
+            self.lm_head.weight = self.embed_tokens.weight
+
+        first_moe = next((layer.mlp for layer in self.layers if isinstance(layer.mlp, LatentMoE)), None)
+        self._expert_lo = first_moe.expert_offset if first_moe is not None else 0
+        self._expert_hi = (first_moe.expert_offset + first_moe.num_local_experts) if first_moe is not None else 0
+
+    def should_load_weight(self, name: str) -> bool:
+        """Skip vision weights and non-local EP experts before reading them from safetensors shards."""
+        if name.startswith(_IGNORED_MM_PREFIXES):
+            return False
+        stripped = name.removeprefix("language_model.")
+        marker = ".block_sparse_moe.experts."
+        pos = stripped.find(marker)
+        if pos != -1:
+            rest = stripped[pos + len(marker) :]
+            expert_id = int(rest.split(".", 1)[0])
+            return self._expert_lo <= expert_id < self._expert_hi
+        return True
+
+    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        hidden = self.embed_tokens(input_ids)
+        if not self.use_attn_res:
+            for layer in self.layers:
+                assert isinstance(layer, KimiLinearDecoderLayer)
+                hidden = layer.forward_standard(hidden, positions)
+            return self.norm(hidden)
+
+        assert self.output_attn_res is not None
+        prefix_sum = hidden
+        bank = torch.empty(
+            (prefix_sum.shape[0], self.num_attn_res_blocks, self.hidden_size),
+            dtype=prefix_sum.dtype,
+            device=prefix_sum.device,
+        )
+        delta: Optional[torch.Tensor] = None
+        for layer in self.layers:
+            assert isinstance(layer, KimiLinearDecoderLayer)
+            delta, prefix_sum = layer.forward_attn_res(positions, delta, prefix_sum, bank)
+        assert delta is not None
+        prefix_sum = prefix_sum + delta
+        return self.output_attn_res(
+            prefix_sum,
+            bank,
+            self.norm.weight,
+            nvb=self.num_attn_res_blocks,
+            write_prefix=False,
+        )
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.lm_head(hidden_states)
+
+    def _load_kda_weight(self, attn: KdaAttention, suffix: str, tensor: torch.Tensor, full_name: str) -> None:
+        if suffix == "q_proj.weight":
+            attn.qkv_proj.load_sub_weight(0, tensor)
+        elif suffix == "k_proj.weight":
+            attn.qkv_proj.load_sub_weight(1, tensor)
+        elif suffix == "v_proj.weight":
+            attn.qkv_proj.load_sub_weight(2, tensor)
+        elif suffix == "g_proj.weight":
+            attn.g_proj.load_weight(tensor)
+        elif suffix == "b_proj.weight":
+            attn.b_proj.load_weight(tensor)
+        elif suffix == "f_a_proj.weight":
+            attn.f_a_proj.load_weight(tensor)
+        elif suffix == "f_b_proj.weight":
+            attn.f_b_proj.load_weight(tensor)
+        elif suffix == "o_proj.weight":
+            attn.o_proj.load_weight(tensor)
+        elif suffix == "q_conv1d.weight":
+            attn.load_conv_weight("q", tensor)
+        elif suffix == "k_conv1d.weight":
+            attn.load_conv_weight("k", tensor)
+        elif suffix == "v_conv1d.weight":
+            attn.load_conv_weight("v", tensor)
+        elif suffix == "A_log":
+            attn.load_a_log(tensor)
+        elif suffix == "dt_bias":
+            attn.load_dt_bias(tensor)
+        elif suffix == "o_norm.weight":
+            attn.o_norm.load_weight(tensor)
+        else:
+            raise ValueError(f"unexpected KDA weight key: {full_name}")
+
+    def _load_mla_dsa_weight(self, attn: MlaDsaAttention, suffix: str, tensor: torch.Tensor, full_name: str) -> None:
+        if suffix == "q_a_proj.weight":
+            attn.q_a_proj.load_weight(tensor)
+        elif suffix == "q_a_layernorm.weight":
+            attn.q_a_layernorm.load_weight(tensor)
+        elif suffix == "q_b_proj.weight":
+            attn.q_b_proj.load_weight(tensor)
+        elif suffix == "kv_a_proj_with_mqa.weight":
+            attn.kv_a_proj_with_mqa.load_weight(tensor)
+        elif suffix == "kv_a_layernorm.weight":
+            attn.kv_a_layernorm.load_weight(tensor)
+        elif suffix == "kv_b_proj.weight":
+            attn.kv_b_proj.load_weight(tensor)
+        elif suffix == "g_proj.weight":
+            assert attn.g_proj is not None
+            attn.g_proj.load_weight(tensor)
+        elif suffix == "o_proj.weight":
+            attn.o_proj.load_weight(tensor)
+        elif suffix == "indexer.wq_b.weight":
+            assert attn.indexer_wq_b is not None
+            attn.indexer_wq_b.load_weight(tensor)
+        elif suffix == "indexer.wk.weight":
+            assert attn.indexer_wk is not None
+            attn.indexer_wk.load_weight(tensor)
+        elif suffix == "indexer.weights_proj.weight":
+            assert attn.indexer_weights_proj is not None
+            attn.indexer_weights_proj.load_weight(tensor)
+        elif suffix == "indexer.k_norm.weight":
+            assert attn.indexer_k_norm is not None
+            attn.indexer_k_norm.load_weight(tensor)
+        elif suffix == "indexer.k_norm.bias":
+            assert attn.indexer_k_norm is not None
+            attn.indexer_k_norm.load_bias(tensor)
+        else:
+            raise ValueError(f"unexpected MLA/DSA weight key: {full_name}")
+
+    def _load_moe_weight(self, moe: LatentMoE, suffix: str, tensor: torch.Tensor, full_name: str) -> None:
+        if suffix == "gate.weight":
+            moe.gate.load_weight(tensor)
+        elif suffix == "gate.e_score_correction_bias":
+            moe.load_correction_bias(tensor)
+        elif suffix == "routed_expert_down_proj.weight":
+            moe.routed_expert_down_proj.load_weight(tensor)
+        elif suffix == "routed_expert_norm.weight":
+            assert moe.routed_expert_norm is not None
+            moe.routed_expert_norm.load_weight(tensor)
+        elif suffix == "routed_expert_up_proj.weight":
+            moe.routed_expert_up_proj.load_weight(tensor)
+        elif suffix == "shared_experts.gate_proj.weight":
+            assert moe.shared_experts is not None
+            moe.shared_experts.gate_up_proj.load_sub_weight(0, tensor)
+        elif suffix == "shared_experts.up_proj.weight":
+            assert moe.shared_experts is not None
+            moe.shared_experts.gate_up_proj.load_sub_weight(1, tensor)
+        elif suffix == "shared_experts.down_proj.weight":
+            assert moe.shared_experts is not None
+            moe.shared_experts.down_proj.load_weight(tensor)
+        elif suffix.startswith("experts."):
+            parts = suffix.split(".")
+            if len(parts) != 4:
+                raise ValueError(f"unexpected MoE expert weight key: {full_name}")
+            expert_id = int(parts[1])
+            part_name = parts[2]
+            kind = parts[3]
+            if kind == "weight_packed":
+                moe.load_expert_packed(expert_id, part_name, tensor)
+            elif kind == "weight_scale":
+                moe.load_expert_scale(expert_id, part_name, tensor)
+            else:
+                raise ValueError(f"unexpected MoE expert tensor kind {kind!r} in {full_name}")
+        else:
+            raise ValueError(f"unexpected LatentMoE weight key: {full_name}")
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        loaded_top: set[str] = set()
+        for raw_name, tensor in weights:
+            if raw_name.startswith(_IGNORED_MM_PREFIXES):
+                continue
+            name = raw_name.removeprefix("language_model.")
+            if name == "model.embed_tokens.weight":
+                self.embed_tokens.load_weight(tensor)
+                loaded_top.add(name)
+            elif name == "model.norm.weight":
+                self.norm.load_weight(tensor)
+                loaded_top.add(name)
+            elif name == "model.output_attn_res_norm.weight":
+                assert self.output_attn_res is not None
+                self.output_attn_res.load_res_norm_weight(tensor)
+                loaded_top.add(name)
+            elif name == "model.output_attn_res_proj.weight":
+                assert self.output_attn_res is not None
+                self.output_attn_res.load_res_proj_weight(tensor)
+                loaded_top.add(name)
+            elif name == "lm_head.weight":
+                if not self.tie_word_embeddings:
+                    self.lm_head.load_weight(tensor)
+                loaded_top.add(name)
+            elif name.startswith("model.layers."):
+                parts = name.split(".")
+                layer_idx = int(parts[2])
+                suffix = ".".join(parts[3:])
+                layer = self.layers[layer_idx]
+                assert isinstance(layer, KimiLinearDecoderLayer)
+
+                if suffix == "input_layernorm.weight":
+                    layer.input_layernorm.load_weight(tensor)
+                elif suffix == "post_attention_layernorm.weight":
+                    layer.post_attention_layernorm.load_weight(tensor)
+                elif suffix == "self_attention_res_norm.weight":
+                    assert layer.self_attention_res is not None
+                    layer.self_attention_res.load_res_norm_weight(tensor)
+                elif suffix == "self_attention_res_proj.weight":
+                    assert layer.self_attention_res is not None
+                    layer.self_attention_res.load_res_proj_weight(tensor)
+                elif suffix == "mlp_res_norm.weight":
+                    assert layer.mlp_res is not None
+                    layer.mlp_res.load_res_norm_weight(tensor)
+                elif suffix == "mlp_res_proj.weight":
+                    assert layer.mlp_res is not None
+                    layer.mlp_res.load_res_proj_weight(tensor)
+                elif suffix.startswith("self_attn."):
+                    attn_suffix = suffix[len("self_attn.") :]
+                    if isinstance(layer.self_attn, KdaAttention):
+                        self._load_kda_weight(layer.self_attn, attn_suffix, tensor, raw_name)
+                    else:
+                        self._load_mla_dsa_weight(layer.self_attn, attn_suffix, tensor, raw_name)
+                elif suffix.startswith("mlp."):
+                    assert isinstance(layer.mlp, DenseMLP)
+                    mlp_suffix = suffix[len("mlp.") :]
+                    if mlp_suffix == "gate_proj.weight":
+                        layer.mlp.gate_up_proj.load_sub_weight(0, tensor)
+                    elif mlp_suffix == "up_proj.weight":
+                        layer.mlp.gate_up_proj.load_sub_weight(1, tensor)
+                    elif mlp_suffix == "down_proj.weight":
+                        layer.mlp.down_proj.load_weight(tensor)
+                    else:
+                        raise ValueError(f"unexpected dense MLP weight key: {raw_name}")
+                elif suffix.startswith("block_sparse_moe."):
+                    assert isinstance(layer.mlp, LatentMoE)
+                    self._load_moe_weight(layer.mlp, suffix[len("block_sparse_moe.") :], tensor, raw_name)
+                else:
+                    raise ValueError(f"unexpected KimiLinear weight key: {raw_name}")
+            else:
+                raise ValueError(f"unexpected KimiLinear weight key: {raw_name}")
+
+        if "model.embed_tokens.weight" not in loaded_top or "model.norm.weight" not in loaded_top:
+            raise ValueError("checkpoint missing required embed_tokens or final norm weight")
+        if not self.tie_word_embeddings and "lm_head.weight" not in loaded_top:
+            raise ValueError("checkpoint missing lm_head.weight")
+        if self.use_attn_res and (
+            "model.output_attn_res_norm.weight" not in loaded_top
+            or "model.output_attn_res_proj.weight" not in loaded_top
+        ):
+            raise ValueError("checkpoint missing output_attn_res weights")

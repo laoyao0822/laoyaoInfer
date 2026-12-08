@@ -1,0 +1,305 @@
+"""Dense gated MLP and Kimi-K3 Latent MXFP4 MoE layers backed by laoyaoOps SM103 AOT kernels."""
+
+from __future__ import annotations
+
+from typing import Optional
+
+import laoyao_ops
+import torch
+import torch.nn as nn
+
+from laoyao_infer.distributed.parallel_state import get_parallel_state
+from laoyao_infer.layers.activation import SiLUAndMul, SiTUAndMul
+from laoyao_infer.layers.linear import MergedColumnParallelLinear, ReplicatedLinear, RowParallelLinear
+from laoyao_infer.layers.norm import RMSNorm
+
+_DEFAULT_MOE_DECODE_MAX_TOKENS = 128
+
+
+def swizzle_mxfp4_scales(scale_2d: torch.Tensor) -> torch.Tensor:
+    """Pack linear `[N, G]` uint8 UE8M0 scales into Blackwell `SWIZZLE_32_4_4` 128x4 layout.
+
+    Requires `N % 128 == 0` and `G % 4 == 0` so gate/up blocks (`[I, G]`) swizzle independently
+    with zero cross-block dependency.
+    """
+    if scale_2d.ndim != 2 or scale_2d.dtype != torch.uint8:
+        raise ValueError(f"expected 2D uint8 scale tensor, got shape={tuple(scale_2d.shape)}, dtype={scale_2d.dtype}")
+    n, g = scale_2d.shape
+    if n == 0 or (n % 128) != 0 or g == 0 or (g % 4) != 0:
+        raise ValueError(f"swizzle_mxfp4_scales requires N % 128 == 0 and G % 4 == 0, got {(n, g)}")
+    # [N//128, 4, 32, G//4, 4] -> permute to [N//128, G//4, 32, 4, 4] matching SWIZZLE_32_4_4.
+    return (
+        scale_2d.contiguous()
+        .view(n // 128, 4, 32, g // 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .view(n, g)
+    )
+
+
+class DenseMLP(nn.Module):
+    """TP-sharded gated dense MLP supporting `situ` and `silu` activations."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        *,
+        activation: str = "situ",
+        situ_beta: float = 4.0,
+        situ_linear_beta: Optional[float] = 25.0,
+        reduce_results: bool = True,
+    ) -> None:
+        super().__init__()
+        self.gate_up_proj = MergedColumnParallelLinear(
+            hidden_size, (intermediate_size, intermediate_size), dtype, device
+        )
+        if activation == "situ":
+            self.act: nn.Module = SiTUAndMul(beta=situ_beta, linear_beta=situ_linear_beta)
+        elif activation == "silu":
+            self.act = SiLUAndMul()
+        else:
+            raise ValueError(f"unsupported DenseMLP activation: {activation!r}")
+        self.down_proj = RowParallelLinear(
+            intermediate_size, hidden_size, dtype, device, bias=False, reduce_results=reduce_results
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.act(self.gate_up_proj(x)))
+
+
+class LatentMoE(nn.Module):
+    """Kimi-K3 Latent MXFP4 MoE with TP-domain expert sharding and single-AllReduce fusion.
+
+    Layout:
+      router:  x [T, H] -> router_logits [T, E] -> (topk_weights, topk_ids)
+      routed:  x [T, H] -> down_proj [T, L] -> rmsnorm -> local MXFP4 experts -> up_proj [T, H]
+      shared:  x [T, H] -> DenseMLP(reduce_results=False) [T, H]
+      reduce:  single tp_all_reduce(routed_up + shared_partial)
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        latent_size: int,
+        moe_intermediate_size: int,
+        num_experts: int,
+        top_k: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        *,
+        rms_norm_eps: float = 1e-5,
+        use_latent_norm: bool = True,
+        use_e_score_correction_bias: bool = True,
+        scoring_func: str = "sigmoid",
+        renormalize: bool = True,
+        routed_scaling_factor: float = 1.0,
+        num_expert_group: int = 1,
+        topk_group: int = 1,
+        activation: str = "situ",
+        situ_beta: float = 4.0,
+        situ_linear_beta: Optional[float] = 25.0,
+        num_shared_experts: int = 0,
+        decode_max_tokens: int = _DEFAULT_MOE_DECODE_MAX_TOKENS,
+    ) -> None:
+        super().__init__()
+        ps = get_parallel_state()
+        if num_experts % ps.tp_size != 0:
+            raise ValueError(f"num_experts ({num_experts}) must be divisible by tp_size ({ps.tp_size})")
+        if latent_size % 128 != 0 or moe_intermediate_size % 128 != 0:
+            raise ValueError(
+                f"LatentMoE requires latent_size ({latent_size}) and moe_intermediate_size ({moe_intermediate_size}) "
+                "to be positive multiples of 128"
+            )
+
+        self.hidden_size = hidden_size
+        self.latent_size = latent_size
+        self.moe_intermediate_size = moe_intermediate_size
+        self.num_experts = num_experts
+        self.num_local_experts = num_experts // ps.tp_size
+        self.expert_offset = ps.tp_rank * self.num_local_experts
+        self.top_k = top_k
+        self.scoring_func = scoring_func
+        self.renormalize = renormalize
+        self.routed_scaling_factor = float(routed_scaling_factor)
+        self.num_expert_group = num_expert_group
+        self.topk_group = topk_group
+        self.activation = activation
+        self.situ_beta = float(situ_beta)
+        self.situ_linear_beta = None if situ_linear_beta is None else float(situ_linear_beta)
+        self.decode_max_tokens = decode_max_tokens
+
+        self.gate = ReplicatedLinear(hidden_size, num_experts, dtype, device, bias=False)
+        self.e_score_correction_bias = (
+            nn.Parameter(torch.zeros((num_experts,), dtype=torch.float32, device=device), requires_grad=False)
+            if use_e_score_correction_bias
+            else None
+        )
+
+        self.routed_expert_down_proj = ReplicatedLinear(hidden_size, latent_size, dtype, device, bias=False)
+        self.routed_expert_norm = (
+            RMSNorm(latent_size, rms_norm_eps, dtype, device) if use_latent_norm else None
+        )
+        self.routed_expert_up_proj = ReplicatedLinear(latent_size, hidden_size, dtype, device, bias=False)
+
+        # Unified non-interleaved [gate; up] MXFP4 weights shared by Prefill and Decode AOT kernels.
+        self.register_buffer(
+            "w13_q",
+            torch.empty((self.num_local_experts, 2 * moe_intermediate_size, latent_size // 2), dtype=torch.uint8, device=device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "w13_sf",
+            torch.empty((self.num_local_experts, 2 * moe_intermediate_size, latent_size // 32), dtype=torch.uint8, device=device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "w2_q",
+            torch.empty((self.num_local_experts, latent_size, moe_intermediate_size // 2), dtype=torch.uint8, device=device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "w2_sf",
+            torch.empty((self.num_local_experts, latent_size, moe_intermediate_size // 32), dtype=torch.uint8, device=device),
+            persistent=False,
+        )
+
+        self.shared_experts: Optional[DenseMLP] = None
+        if num_shared_experts > 0:
+            self.shared_experts = DenseMLP(
+                hidden_size,
+                num_shared_experts * moe_intermediate_size,
+                dtype,
+                device,
+                activation=activation,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                reduce_results=False,
+            )
+
+    def owns_expert(self, global_expert_id: int) -> bool:
+        return self.expert_offset <= global_expert_id < self.expert_offset + self.num_local_experts
+
+    def load_correction_bias(self, loaded: torch.Tensor) -> None:
+        if self.e_score_correction_bias is None:
+            raise ValueError("LatentMoE has no e_score_correction_bias")
+        if loaded.shape != self.e_score_correction_bias.shape:
+            raise ValueError(
+                f"e_score_correction_bias shape mismatch: expected {tuple(self.e_score_correction_bias.shape)}, "
+                f"got {tuple(loaded.shape)}"
+            )
+        self.e_score_correction_bias.data.copy_(
+            loaded.to(dtype=torch.float32, device=self.e_score_correction_bias.device)
+        )
+
+    def load_expert_packed(self, global_expert_id: int, part: str, loaded: torch.Tensor) -> None:
+        if not self.owns_expert(global_expert_id):
+            return
+        local_id = global_expert_id - self.expert_offset
+        inter = self.moe_intermediate_size
+        if part == "w1":
+            dst = self.w13_q[local_id, :inter]
+        elif part == "w3":
+            dst = self.w13_q[local_id, inter:]
+        elif part == "w2":
+            dst = self.w2_q[local_id]
+        else:
+            raise ValueError(f"unknown MXFP4 expert part: {part!r}")
+        if loaded.shape != dst.shape or loaded.dtype != torch.uint8:
+            raise ValueError(
+                f"expert {global_expert_id} {part}.weight_packed mismatch: "
+                f"expected uint8 {tuple(dst.shape)}, got {loaded.dtype} {tuple(loaded.shape)}"
+            )
+        dst.copy_(loaded.to(device=dst.device))
+
+    def load_expert_scale(self, global_expert_id: int, part: str, loaded: torch.Tensor) -> None:
+        if not self.owns_expert(global_expert_id):
+            return
+        local_id = global_expert_id - self.expert_offset
+        inter = self.moe_intermediate_size
+        if part == "w1":
+            dst = self.w13_sf[local_id, :inter]
+        elif part == "w3":
+            dst = self.w13_sf[local_id, inter:]
+        elif part == "w2":
+            dst = self.w2_sf[local_id]
+        else:
+            raise ValueError(f"unknown MXFP4 expert part: {part!r}")
+        if loaded.shape != dst.shape or loaded.dtype != torch.uint8:
+            raise ValueError(
+                f"expert {global_expert_id} {part}.weight_scale mismatch: "
+                f"expected uint8 {tuple(dst.shape)}, got {loaded.dtype} {tuple(loaded.shape)}"
+            )
+        dst.copy_(swizzle_mxfp4_scales(loaded.to(device=dst.device)))
+
+    def load_unquantized_experts(self, w1: torch.Tensor, w3: torch.Tensor, w2: torch.Tensor) -> None:
+        """Quantize & pack full `[E, ...]` or local `[E_local, ...]` BF16/FP32 expert weights."""
+        if w1.shape[0] == self.num_experts and self.num_local_experts < self.num_experts:
+            lo = self.expert_offset
+            hi = lo + self.num_local_experts
+            w1, w3, w2 = w1[lo:hi], w3[lo:hi], w2[lo:hi]
+        dev = self.w13_q.device
+        w13_q, w13_sf, w2_q, w2_sf = laoyao_ops.pack_mxfp4_moe_weights(
+            w1.to(dev), w3.to(dev), w2.to(dev), swizzled=True
+        )
+        self.w13_q.copy_(w13_q)
+        self.w13_sf.copy_(w13_sf)
+        self.w2_q.copy_(w2_q)
+        self.w2_sf.copy_(w2_sf)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        router_logits = laoyao_ops.moe_router_gemm(x, self.gate.weight)
+        topk_weights, topk_ids = laoyao_ops.moe_topk_routing(
+            router_logits,
+            self.top_k,
+            e_score_correction_bias=self.e_score_correction_bias,
+            scoring_func=self.scoring_func,
+            renormalize=self.renormalize,
+            routed_scaling_factor=self.routed_scaling_factor,
+            num_expert_group=self.num_expert_group,
+            topk_group=self.topk_group,
+        )
+
+        latent_x = self.routed_expert_down_proj(x)
+        if self.routed_expert_norm is not None:
+            latent_x = self.routed_expert_norm(latent_x)
+
+        if x.shape[0] <= self.decode_max_tokens:
+            routed_latent = laoyao_ops.mxfp4_moe_decode(
+                latent_x,
+                topk_ids,
+                self.w13_q,
+                self.w13_sf,
+                self.w2_q,
+                self.w2_sf,
+                topk_weights=topk_weights,
+                expert_offset=self.expert_offset,
+                num_global_experts=self.num_experts,
+                activation=self.activation,
+                beta=self.situ_beta,
+                linear_beta=self.situ_linear_beta,
+                combine=True,
+                routed_scaling_factor=1.0,
+            )
+        else:
+            routed_latent = laoyao_ops.mxfp4_moe_prefill(
+                latent_x,
+                topk_ids,
+                topk_weights,
+                self.w13_q,
+                self.w13_sf,
+                self.w2_q,
+                self.w2_sf,
+                expert_offset=self.expert_offset,
+                activation=self.activation,
+                beta=self.situ_beta,
+                linear_beta=self.situ_linear_beta,
+                routed_scaling_factor=1.0,
+            )
+
+        out = self.routed_expert_up_proj(routed_latent)
+        if self.shared_experts is not None:
+            out = out + self.shared_experts(x)
+        return get_parallel_state().tp_all_reduce(out)

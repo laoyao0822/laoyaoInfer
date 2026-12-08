@@ -6,9 +6,9 @@ from typing import Any, Iterable
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from laoyao_infer.attention.full_attn import FullAttention
+from laoyao_infer.layers.activation import SiLUAndMul
 from laoyao_infer.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -55,12 +55,11 @@ class LlamaMLP(nn.Module):
         hidden_size = int(config["hidden_size"])
         intermediate_size = int(config["intermediate_size"])
         self.gate_up_proj = MergedColumnParallelLinear(hidden_size, (intermediate_size, intermediate_size), dtype, device)
+        self.act = SiLUAndMul()
         self.down_proj = RowParallelLinear(intermediate_size, hidden_size, dtype, device, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up = self.gate_up_proj(x)
-        gate, up = gate_up.chunk(2, dim=-1)
-        return self.down_proj(F.silu(gate) * up)
+        return self.down_proj(self.act(self.gate_up_proj(x)))
 
 
 class LlamaDecoderLayer(nn.Module):

@@ -9,11 +9,14 @@ from typing import Any, Callable
 import torch
 import torch.nn as nn
 
+from laoyao_infer.models.kimi_k3 import KimiLinearForCausalLM
 from laoyao_infer.models.llama import LlamaForCausalLM
 
 ModelFactory = Callable[[dict[str, Any], torch.dtype, torch.device], nn.Module]
 
 _REGISTRY: dict[str, ModelFactory] = {
+    "KimiK31ForConditionalGeneration": KimiLinearForCausalLM,
+    "KimiLinearForCausalLM": KimiLinearForCausalLM,
     "LlamaForCausalLM": LlamaForCausalLM,
     "Qwen2ForCausalLM": LlamaForCausalLM,
 }
@@ -40,7 +43,14 @@ def load_model_config(model_path: str | Path) -> dict[str, Any]:
     cfg_path = Path(model_path) / "config.json"
     if not cfg_path.exists():
         raise FileNotFoundError(f"config.json not found in {model_path}")
-    return json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    # 多模态包装（如 KimiK31ForConditionalGeneration）直接提取 text_config 供语言骨干与 ModelRunner 使用。
+    if isinstance(raw.get("text_config"), dict):
+        text_cfg = dict(raw["text_config"])
+        if not text_cfg.get("architectures") and raw.get("architectures"):
+            text_cfg["architectures"] = raw["architectures"]
+        return text_cfg
+    return raw
 
 
 def build_model(config: dict[str, Any], device: torch.device, dtype_override: str | None = None) -> nn.Module:

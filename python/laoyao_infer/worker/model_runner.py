@@ -74,7 +74,8 @@ class ModelRunner:
 
         self.model = build_model(self.model_config, self.device, config.dtype)
         self.model.eval()
-        self.model.load_weights(iter_safetensors_weights(config.model_path))
+        key_filter = getattr(self.model, "should_load_weight", None)
+        self.model.load_weights(iter_safetensors_weights(config.model_path, key_filter=key_filter))
 
         self.attn_backends: list[AttentionBackend] = []
         self._group_layers_into_backends()
@@ -199,8 +200,7 @@ class ModelRunner:
     def close(self) -> None:
         """Release all shared pinned HostDRAM registrations and pool handles."""
         for backend in self.attn_backends:
-            if hasattr(backend, "kv_cache"):
-                backend.kv_cache = None
+            backend.release_pool()
         if self.kv_pool_store is not None:
             self.kv_pool_store.close()
             self.kv_pool_store = None

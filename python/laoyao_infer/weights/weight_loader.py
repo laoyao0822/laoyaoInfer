@@ -4,19 +4,28 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator, Optional
 
 from safetensors import safe_open
 import torch
 
 
-def iter_safetensors_weights(model_path: str | Path) -> Iterator[tuple[str, torch.Tensor]]:
+def iter_safetensors_weights(
+    model_path: str | Path,
+    *,
+    key_filter: Optional[Callable[[str], bool]] = None,
+) -> Iterator[tuple[str, torch.Tensor]]:
     """Stream (tensor_name, cpu_tensor) pairs from single or sharded safetensors checkpoints."""
     root = Path(model_path)
     index_file = root / "model.safetensors.index.json"
     if index_file.exists():
         index = json.loads(index_file.read_text(encoding="utf-8"))
-        shard_files = [root / name for name in sorted(set(index["weight_map"].values()))]
+        weight_map: dict[str, str] = index["weight_map"]
+        if key_filter is not None:
+            needed_shards = sorted({fname for k, fname in weight_map.items() if key_filter(k)})
+        else:
+            needed_shards = sorted(set(weight_map.values()))
+        shard_files = [root / name for name in needed_shards]
     else:
         shard_files = sorted(root.glob("*.safetensors"))
     if not shard_files:
@@ -25,6 +34,8 @@ def iter_safetensors_weights(model_path: str | Path) -> Iterator[tuple[str, torc
     for shard in shard_files:
         with safe_open(str(shard), framework="pt", device="cpu") as f:
             for name in f.keys():
+                if key_filter is not None and not key_filter(name):
+                    continue
                 yield name, f.get_tensor(name)
 
 

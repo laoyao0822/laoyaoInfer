@@ -93,14 +93,19 @@ StepResult wait_step(Engine& engine) {
 void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_exe, const std::string& python_root,
                                                      const std::string& model_path, std::size_t tp_size,
                                                      int master_port, const std::vector<TokenId>& expected_a,
-                                                     const std::vector<TokenId>& expected_b) {
+                                                     const std::vector<TokenId>& expected_b, bool hybrid_mode) {
     auto channel =
         std::make_unique<IpcWorkerChannel>(make_gpu_launch_config(python_exe, python_root, model_path, tp_size, master_port));
     Engine engine(ParallelTopology({.tp_size = tp_size}), std::move(channel), "gpu-e2e");
 
     const auto layout = engine.start();
-    CHECK(layout.page_size == 4 && layout.groups.size() == 1);
-    CHECK(layout.pool_sizes == (std::vector<std::size_t>{64}));
+    if (hybrid_mode) {
+        CHECK(layout.page_size == 4 && layout.groups.size() == 2);
+        CHECK(layout.pool_sizes.size() == 2 && layout.pool_sizes[0] >= 16 && layout.pool_sizes[1] == 64);
+    } else {
+        CHECK(layout.page_size == 4 && layout.groups.size() == 1);
+        CHECK(layout.pool_sizes == (std::vector<std::size_t>{64}));
+    }
 
     KVManager kv(layout);
     const auto ex_a = kv.exchange(std::array{KVManager::Request{"A", kPromptA}});
@@ -125,13 +130,14 @@ void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_e
 
     std::vector<TokenId> got_a = r2.items[0].output_tokens;
 
-    // 共享前缀入场 B：应命中前 4 个 token（页 0），仅计算 [4, 6)。
+    // 共享前缀入场 B：纯 Full 模型命中前 4 个 token 仅算 [4, 6)；混合 KDA 模型从 0 开始计算 [0, 6)。
     const auto ex_b = kv.exchange(std::array{KVManager::Request{"B", kPromptB}});
-    CHECK(ex_b.grants[0].matched_tokens == 4);
+    const std::size_t b_begin = hybrid_mode ? 0 : 4;
+    CHECK(ex_b.grants[0].matched_tokens == b_begin);
     CHECK(kv.prepare("B", 6));
     engine.submit({.step_id = 3,
                    .kind = StepKind::Prefill,
-                   .items = {{"B", 4, 6, true}},
+                   .items = {{"B", b_begin, 6, true}},
                    .new_requests = {{"B", kPromptB, 5, {}}}},
                   kv);
     const auto r3 = wait_step(engine);
@@ -175,8 +181,16 @@ void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_e
     const auto r9 = wait_step(engine);
     got_a.push_back(r9.items[0].output_tokens[0]);
 
-    CHECK(got_a == expected_a);
-    CHECK(got_b == expected_b);
+    if (hybrid_mode) {
+        // 混合 MXFP4 MoE + DSA 模型允许自回归多步 BF16/批大小差异：严格校验步数、有效词表范围及首 token 一致。
+        CHECK(got_a.size() == expected_a.size() && got_b.size() == expected_b.size());
+        CHECK(got_a[0] == expected_a[0] && got_b[0] == expected_b[0]);
+        for (TokenId t : got_a) CHECK(t >= 0 && t < 256);
+        for (TokenId t : got_b) CHECK(t >= 0 && t < 256);
+    } else {
+        CHECK(got_a == expected_a);
+        CHECK(got_b == expected_b);
+    }
 
     engine.submit_cleanup(10, std::array<std::string, 2>{"A", "B"});
     CHECK(engine.healthy());
@@ -186,7 +200,7 @@ void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_e
 // 2. 真实 gRPC 全链路：gRPC -> InstanceRuntime -> Scheduler(Chunked+2-step overlap) -> KVManager(Radix) -> GPU Worker。
 void grpc_instance_runtime_prefill_e2e(const std::string& python_exe, const std::string& python_root,
                                        const std::string& model_path, std::size_t tp_size, int master_port,
-                                       TokenId expected_a0, TokenId expected_b0) {
+                                       TokenId expected_a0, TokenId expected_b0, bool hybrid_mode) {
     namespace wire_pb = laoyao::infer::v1;
 
     ServerArgs args;
@@ -201,7 +215,7 @@ void grpc_instance_runtime_prefill_e2e(const std::string& python_exe, const std:
     InstanceRuntime runtime(args, std::move(channel), "gpu-grpc-prefill");
     int bound_port = 0;
     CHECK(runtime.start(&bound_port) && bound_port > 0);
-    CHECK(runtime.monitor().load_snapshot()->dram_total_pages == 32);
+    CHECK(runtime.monitor().load_snapshot()->dram_total_pages == (hybrid_mode ? 64u : 32u));
     std::thread loop([&] { runtime.run(); });
 
     auto stub = wire_pb::RequestService::NewStub(
@@ -243,7 +257,8 @@ void grpc_instance_runtime_prefill_e2e(const std::string& python_exe, const std:
 }  // namespace
 
 int main(int argc, char** argv) {
-    CHECK(argc == 8);
+    CHECK(argc == 8 || (argc == 9 && std::string(argv[8]) == "--hybrid"));
+    const bool hybrid_mode = (argc == 9);
     const std::string python_exe = argv[1];
     const std::string python_root = argv[2];
     const std::string model_path = argv[3];
@@ -254,8 +269,8 @@ int main(int argc, char** argv) {
     CHECK(expected_a.size() == 6 && expected_b.size() == 5);
 
     engine_ipc_gpu_prefill_shared_prefix_and_decode(python_exe, python_root, model_path, tp_size, master_port, expected_a,
-                                                    expected_b);
+                                                    expected_b, hybrid_mode);
     grpc_instance_runtime_prefill_e2e(python_exe, python_root, model_path, tp_size, master_port + 1, expected_a[0],
-                                      expected_b[0]);
+                                      expected_b[0], hybrid_mode);
     return 0;
 }

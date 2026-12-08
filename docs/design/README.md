@@ -39,6 +39,7 @@ flowchart TD
 | | [attention-cache.md](worker/attention-cache.md) | 按模型架构拆 `attention/`、零拷贝池视图、块表/状态表与共享前缀 |
 | | [plan-execution.md](worker/plan-execution.md) | `RequestSlots`、5 扁平张量、`ForwardContext` 与 `ExecutionPlan` 显式同步 |
 | | [cuda-graph.md](worker/cuda-graph.md) | 控制面定 bucket、两域静态缓冲分离、`AttentionBackend` 3 钩子与降序捕获 |
+| | [kimi-k3.md](worker/kimi-k3.md) | Kimi K3.1 Pro 与 `laoyaoOps`（SM103 AOT）接入设计：KDA/MLA+DSA 池布局、Latent MXFP4 MoE 与 Block AttnRes |
 | **kv_manager** | [kv-cache.md](kv_manager/kv-cache.md) | 本地 KV Cache 总体分层、对外 6 个接口与主链路 |
 | | [request-kv.md](kv_manager/request-kv.md) | 每条请求的 `RequestKV` 账本与 Full/SWA/KDA 组件规则 |
 | | [prefix-manager.md](kv_manager/prefix-manager.md) | 链式 SHA-256 前缀索引、跨组件匹配与按组淘汰 |

@@ -9,7 +9,7 @@ from typing import Optional, Sequence
 
 import torch
 
-from laoyao_infer.ipc.wire_codec import CacheGroupSpec, KVInitPlan, LocalPoolSpec, PoolTier, WorkerSpec
+from laoyao_infer.ipc.wire_codec import CacheGroupKind, CacheGroupSpec, KVInitPlan, LocalPoolSpec, PoolTier, WorkerSpec
 from laoyao_infer.kv_pool.host_memory import SharedPinnedBuffer
 
 
@@ -150,22 +150,56 @@ class KVPoolStore:
         block_table_bytes = len(group_specs) * (max_reqs + 1) * max_blocks_per_req * 4
         avail_for_kv = target_used - current_used - activation_peak_bytes - block_table_bytes
 
-        # 每个后端预留 1 块作 0 号 padding sink，因此净可上报块数减 1。
-        avail_blocks = avail_for_kv // total_bytes_per_block - 1
-        if max_blocks is not None:
-            avail_blocks = min(avail_blocks, max_blocks)
-        if avail_blocks < 1:
-            raise RuntimeError(
-                f"insufficient GPU memory for KV cache on rank {rank}: "
-                f"avail_for_kv={avail_for_kv}, bytes_per_block={total_bytes_per_block}"
-            )
+        linear_gids = [gid for gid, g in enumerate(group_specs) if g.cache_group.kind == CacheGroupKind.LINEAR_STATE]
+        paged_gids = [gid for gid, g in enumerate(group_specs) if g.cache_group.kind != CacheGroupKind.LINEAR_STATE]
+
+        if linear_gids and paged_gids:
+            # 混合模型（如 KDA + MLA）：LinearState 按并发请求槽预算，避免大状态槽挤占页式 KV 池。
+            linear_bpb = sum(group_specs[gid].bytes_per_block for gid in linear_gids)
+            paged_bpb = sum(group_specs[gid].bytes_per_block for gid in paged_gids)
+            # 至少预留 2 倍 max_reqs 槽位（工作槽 + 前缀快照），但不超过可用 KV 显存的一半（若足够放下）。
+            desired_linear = max_reqs * 2
+            if max_blocks is not None:
+                desired_linear = min(desired_linear, max_blocks)
+            max_linear_by_mem = (avail_for_kv - 2 * paged_bpb) // linear_bpb - 1
+            half_mem_linear = max(max_reqs, (avail_for_kv // 2) // linear_bpb - 1)
+            linear_blocks = min(desired_linear, half_mem_linear, max_linear_by_mem)
+            if linear_blocks < 1:
+                raise RuntimeError(
+                    f"insufficient GPU memory for LinearState cache on rank {rank}: "
+                    f"avail_for_kv={avail_for_kv}, linear_bpb={linear_bpb}, paged_bpb={paged_bpb}"
+                )
+            rem_for_paged = avail_for_kv - (linear_blocks + 1) * linear_bpb
+            paged_blocks = rem_for_paged // paged_bpb - 1
+            if max_blocks is not None:
+                paged_blocks = min(paged_blocks, max_blocks)
+            if paged_blocks < 1:
+                raise RuntimeError(
+                    f"insufficient GPU memory for paged KV cache on rank {rank}: "
+                    f"rem_for_paged={rem_for_paged}, paged_bpb={paged_bpb}"
+                )
+            hbm_blocks_by_gid = [
+                int(linear_blocks if g.cache_group.kind == CacheGroupKind.LINEAR_STATE else paged_blocks)
+                for g in group_specs
+            ]
+        else:
+            # 每个后端预留 1 块作 0 号 padding sink，因此净可上报块数减 1。
+            avail_blocks = avail_for_kv // total_bytes_per_block - 1
+            if max_blocks is not None:
+                avail_blocks = min(avail_blocks, max_blocks)
+            if avail_blocks < 1:
+                raise RuntimeError(
+                    f"insufficient GPU memory for KV cache on rank {rank}: "
+                    f"avail_for_kv={avail_for_kv}, bytes_per_block={total_bytes_per_block}"
+                )
+            hbm_blocks_by_gid = [int(avail_blocks) for _ in group_specs]
 
         num_groups = len(group_specs)
         groups = [g.cache_group for g in group_specs]
         pools = [
             LocalPoolSpec(
                 local_pool_id=gid,
-                available_blocks=int(avail_blocks),
+                available_blocks=hbm_blocks_by_gid[gid],
                 group_indices=[gid],
                 tier=PoolTier.DEVICE_HBM,
                 tp_shared=False,

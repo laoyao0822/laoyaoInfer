@@ -179,7 +179,9 @@ class QKVParallelLinear(nn.Module):
         return qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
 
 
-class RowParallelLinear(nn.Module):
+class ReplicatedLinear(nn.Module):
+    """Unsharded linear projection replicated identically across TP ranks."""
+
     def __init__(
         self,
         in_features: int,
@@ -189,15 +191,51 @@ class RowParallelLinear(nn.Module):
         bias: bool = False,
     ) -> None:
         super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight = nn.Parameter(
+            torch.empty((out_features, in_features), dtype=dtype, device=device), requires_grad=False
+        )
+        self.bias = (
+            nn.Parameter(torch.empty((out_features,), dtype=dtype, device=device), requires_grad=False)
+            if bias
+            else None
+        )
+
+    def load_weight(self, loaded: torch.Tensor) -> None:
+        copy_sharded_weight(self.weight, loaded, shard_dim=None, tp_rank=0, tp_size=1)
+
+    def load_bias(self, loaded: torch.Tensor) -> None:
+        assert self.bias is not None
+        copy_sharded_weight(self.bias, loaded, shard_dim=None, tp_rank=0, tp_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight, self.bias)
+
+
+class RowParallelLinear(nn.Module):
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        bias: bool = False,
+        reduce_results: bool = True,
+    ) -> None:
+        super().__init__()
         ps = get_parallel_state()
         if in_features % ps.tp_size != 0:
             raise ValueError(f"in_features ({in_features}) must be divisible by tp_size ({ps.tp_size})")
         self.tp_rank = ps.tp_rank
         self.tp_size = ps.tp_size
         self.in_per_rank = in_features // ps.tp_size
+        self.reduce_results = reduce_results
         self.weight = nn.Parameter(torch.empty((out_features, self.in_per_rank), dtype=dtype, device=device), requires_grad=False)
         self.bias = (
-            nn.Parameter(torch.empty((out_features,), dtype=dtype, device=device), requires_grad=False) if bias else None
+            nn.Parameter(torch.empty((out_features,), dtype=dtype, device=device), requires_grad=False)
+            if bias
+            else None
         )
 
     def load_weight(self, loaded: torch.Tensor) -> None:
@@ -209,7 +247,8 @@ class RowParallelLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = F.linear(x, self.weight)
-        out = get_parallel_state().tp_all_reduce(out)
+        if self.reduce_results:
+            out = get_parallel_state().tp_all_reduce(out)
         if self.bias is not None:
             out = out + self.bias
         return out
