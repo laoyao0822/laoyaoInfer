@@ -21,7 +21,7 @@ P/D 分离时，同一个 `request_id` 在 P、D 实例上各有一份本地 `Ac
 | `WAITING` | 构造 `ActiveRequest` | 已收到 Gateway 提交的 token IDs，等待前缀匹配、KV 就绪或准入。 |
 | `READY` | `admit()` | 准入完成，本步计算所需输入与资源已就绪。 |
 | `PROMPT` | `begin_prefill()` | 首个 Prefill 计划已提交，中间 chunk 完成后保持此状态续排。 |
-| `PROMPT_LAST` | `confirm_computation()` | 末块 Prefill 已确认（含首 token 输出）；P 侧交接完成通知入队并收尾后经 `finish_after_handoff()` 结束（`finish_reason` 留空），同实例续解则由 `begin_decode()` 推进到 `DECODE`。 |
+| `PROMPT_LAST` | `confirm_computation()` | 末块 Prefill 已确认（含首 token 输出）；启用跨实例传输时先导出并立即通知 Gateway `HandoffComplete`，继续保页直至远端释放或 TTL 超时后再经 `finish_after_handoff()` 结束（[跨实例 KV 传输](../../kv_transfer/kv-transfer.md)），同实例续解则由 `begin_decode()` 推进到 `DECODE`。 |
 | `DECODE` | `begin_decode()` | Decode KV 已就绪、交接历史已恢复，每步重新参与调度。 |
 | `DECODE_LAST` | `stop_generation()` | 已确认 EOS、长度上限、取消或错误，等待在途与资源收尾。 |
 | `FINISHED` | `finish_after_cleanup()` / `finish_after_handoff()` | 终止输出或交接通知已入队、在途工作与资源已收尾，可移出活跃表。 |

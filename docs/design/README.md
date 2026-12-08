@@ -13,7 +13,7 @@ flowchart TD
     ENG -.只读块表.-> KV
     ENG <--> WK["worker · Python GPU Worker / kv_pool / attention / models"]
     RT --> MON["monitor · InstanceMonitor (热负载快照 / 旁路指标)"]
-    RT --> XFER["kv_transfer（待接入）· 跨节点 KV 搬运"]
+    RT --> XFER["kv_transfer · 跨实例统一 Pull 搬运"]
 ```
 
 ## 文档清单
@@ -48,3 +48,4 @@ flowchart TD
 | | [prefix-pin.md](kv_manager/prefix-pin.md) | `PrefixPin` 就绪前缀租约与托管释放规则 |
 | | [pending-kv.md](kv_manager/pending-kv.md) | `PendingKV` 异步/共享生产租约与级联失败撤销 |
 | | [migration-lease.md](kv_manager/migration-lease.md) | `MigrationLease` 本地 L1↔L2 原地迁址租约与 RAII 回滚规则 |
+| **kv_transfer** | [kv-transfer.md](kv_transfer/kv-transfer.md) | 跨实例统一对称 Pull（P→D / P→P / D→P）、`PromptLast`/`PendingKV` 联动与极简 `KVTransferService` |
