@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import laoyao_ops
 import torch
 import torch.nn as nn
 
 from laoyao_infer.distributed.parallel_state import get_parallel_state
+from laoyao_infer.ipc.wire_codec import EpStepMeta
 from laoyao_infer.layers.activation import SiLUAndMul, SiTUAndMul
 from laoyao_infer.layers.linear import MergedColumnParallelLinear, ReplicatedLinear, RowParallelLinear
 from laoyao_infer.layers.norm import RMSNorm
+from laoyao_infer.worker.forward_context import get_forward_context
 
 _DEFAULT_MOE_DECODE_MAX_TOKENS = 128
 
@@ -71,14 +73,7 @@ class DenseMLP(nn.Module):
 
 
 class LatentMoE(nn.Module):
-    """Kimi-K3 Latent MXFP4 MoE with TP-domain expert sharding and single-AllReduce fusion.
-
-    Layout:
-      router:  x [T, H] -> router_logits [T, E] -> (topk_weights, topk_ids)
-      routed:  x [T, H] -> down_proj [T, L] -> rmsnorm -> local MXFP4 experts -> up_proj [T, H]
-      shared:  x [T, H] -> DenseMLP(reduce_results=False) [T, H]
-      reduce:  single tp_all_reduce(routed_up + shared_partial)
-    """
+    """Kimi-K3 Latent MXFP4 MoE supporting both TP-domain sharding (ep=1) and NVLink MegaMoE EP (ep>1)."""
 
     def __init__(
         self,
@@ -106,8 +101,11 @@ class LatentMoE(nn.Module):
     ) -> None:
         super().__init__()
         ps = get_parallel_state()
-        if num_experts % ps.tp_size != 0:
-            raise ValueError(f"num_experts ({num_experts}) must be divisible by tp_size ({ps.tp_size})")
+        self.use_ep = ps.ep_size > 1
+        expert_par_size = ps.ep_size if self.use_ep else ps.tp_size
+        expert_par_rank = ps.ep_rank if self.use_ep else ps.tp_rank
+        if num_experts % expert_par_size != 0:
+            raise ValueError(f"num_experts ({num_experts}) must be divisible by expert shard size ({expert_par_size})")
         if latent_size % 128 != 0 or moe_intermediate_size % 128 != 0:
             raise ValueError(
                 f"LatentMoE requires latent_size ({latent_size}) and moe_intermediate_size ({moe_intermediate_size}) "
@@ -118,8 +116,9 @@ class LatentMoE(nn.Module):
         self.latent_size = latent_size
         self.moe_intermediate_size = moe_intermediate_size
         self.num_experts = num_experts
-        self.num_local_experts = num_experts // ps.tp_size
-        self.expert_offset = ps.tp_rank * self.num_local_experts
+        self.num_local_experts = num_experts // expert_par_size
+        self.expert_offset = expert_par_rank * self.num_local_experts
+        self.symm_buf: Optional[Any] = None
         self.top_k = top_k
         self.scoring_func = scoring_func
         self.renormalize = renormalize
@@ -181,6 +180,9 @@ class LatentMoE(nn.Module):
 
     def owns_expert(self, global_expert_id: int) -> bool:
         return self.expert_offset <= global_expert_id < self.expert_offset + self.num_local_experts
+
+    def bind_symm_buffer(self, symm_buf: Optional[Any]) -> None:
+        self.symm_buf = symm_buf
 
     def load_correction_bias(self, loaded: torch.Tensor) -> None:
         if self.e_score_correction_bias is None:
@@ -249,6 +251,94 @@ class LatentMoE(nn.Module):
         self.w2_q.copy_(w2_q)
         self.w2_sf.copy_(w2_sf)
 
+    def _forward_ep(
+        self,
+        latent_x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        ep_meta: EpStepMeta,
+        is_dummy: bool,
+    ) -> torch.Tensor:
+        symm_buf = self.symm_buf
+        if symm_buf is None:
+            raise RuntimeError("LatentMoE with ep_size > 1 requires a bound MegaMoESymmBuffer")
+        ps = get_parallel_state()
+        dev = latent_x.device
+        t_dp = latent_x.shape[0]
+        t_ep = ep_meta.padded_tokens
+
+        if ps.tp_size > 1:
+            # 同一 DP 域内跨 TP 均分 token 再送入 MegaMoE，避免 TP 副本重复计算专家。
+            chunk_len = (t_dp + ps.tp_size - 1) // ps.tp_size
+            lo = min(ps.tp_rank * chunk_len, t_dp)
+            hi = min(lo + chunk_len, t_dp)
+            local_x, local_ids, local_w = latent_x[lo:hi], topk_ids[lo:hi], topk_weights[lo:hi]
+        else:
+            chunk_len = t_dp
+            local_x, local_ids, local_w = latent_x, topk_ids, topk_weights
+
+        valid_len = 0 if is_dummy else local_x.shape[0]
+        if valid_len == t_ep:
+            x_in = local_x.contiguous()
+            ids_in = local_ids.contiguous()
+            w_in = local_w.contiguous()
+            is_padding: Optional[torch.Tensor] = None
+        else:
+            x_in = torch.zeros((t_ep, self.latent_size), dtype=latent_x.dtype, device=dev)
+            ids_in = torch.zeros((t_ep, self.top_k), dtype=topk_ids.dtype, device=dev)
+            w_in = torch.zeros((t_ep, self.top_k), dtype=topk_weights.dtype, device=dev)
+            if valid_len > 0:
+                x_in[:valid_len].copy_(local_x)
+                ids_in[:valid_len].copy_(local_ids)
+                w_in[:valid_len].copy_(local_w)
+                is_padding = torch.arange(t_ep, device=dev) >= valid_len
+            else:
+                is_padding = torch.ones((t_ep,), dtype=torch.bool, device=dev)
+
+        max_t = symm_buf.max_num_tokens
+        if t_ep <= max_t:
+            routed_ep = laoyao_ops.mxfp4_mega_moe(
+                x_in,
+                ids_in,
+                w_in,
+                self.w13_q,
+                self.w13_sf,
+                self.w2_q,
+                self.w2_sf,
+                symm_buf,
+                expert_offset=self.expert_offset,
+                is_padding=is_padding,
+                activation=self.activation,
+                beta=self.situ_beta,
+                linear_beta=self.situ_linear_beta,
+                routed_scaling_factor=1.0,
+            )
+        else:
+            routed_ep = torch.empty_like(x_in)
+            for s in range(0, t_ep, max_t):
+                e = min(s + max_t, t_ep)
+                laoyao_ops.mxfp4_mega_moe(
+                    x_in[s:e],
+                    ids_in[s:e],
+                    w_in[s:e],
+                    self.w13_q,
+                    self.w13_sf,
+                    self.w2_q,
+                    self.w2_sf,
+                    symm_buf,
+                    expert_offset=self.expert_offset,
+                    is_padding=None if is_padding is None else is_padding[s:e],
+                    activation=self.activation,
+                    beta=self.situ_beta,
+                    linear_beta=self.situ_linear_beta,
+                    routed_scaling_factor=1.0,
+                    out=routed_ep[s:e],
+                )
+
+        if ps.tp_size > 1:
+            return ps.tp_all_gather(routed_ep[:chunk_len].contiguous(), dim=0)[:t_dp]
+        return routed_ep[:t_dp]
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         router_logits = laoyao_ops.moe_router_gemm(x, self.gate.weight)
         topk_weights, topk_ids = laoyao_ops.moe_topk_routing(
@@ -265,6 +355,21 @@ class LatentMoE(nn.Module):
         latent_x = self.routed_expert_down_proj(x)
         if self.routed_expert_norm is not None:
             latent_x = self.routed_expert_norm(latent_x)
+
+        ps = get_parallel_state()
+        if self.use_ep:
+            ctx = get_forward_context()
+            if ctx.ep_meta is None:
+                raise RuntimeError("LatentMoE with ep_size > 1 requires ForwardContext.ep_meta")
+            routed_latent = self._forward_ep(latent_x, topk_ids, topk_weights, ctx.ep_meta, ctx.is_dummy)
+            routed_up = self.routed_expert_up_proj(routed_latent)
+            if self.shared_experts is None:
+                return routed_up
+            if ps.tp_size == 1:
+                return self.shared_experts(x, residual=routed_up)
+            # EP 已完成路由输出归约且跨 TP 复制：仅 tp_rank == 0 融合 routed_up，随后与 shared_experts 共享单次 AllReduce。
+            out = self.shared_experts(x, residual=routed_up if ps.tp_rank == 0 else None)
+            return ps.tp_all_reduce(out)
 
         if x.shape[0] <= self.decode_max_tokens:
             routed_latent = laoyao_ops.mxfp4_moe_decode(
@@ -305,4 +410,4 @@ class LatentMoE(nn.Module):
             out = self.shared_experts(x, residual=routed_up)
         else:
             out = routed_up
-        return get_parallel_state().tp_all_reduce(out)
+        return ps.tp_all_reduce(out)

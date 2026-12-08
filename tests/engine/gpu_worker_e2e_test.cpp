@@ -46,10 +46,10 @@ bool wait_until(Predicate&& pred, std::chrono::milliseconds timeout = 30000ms) {
 }
 
 WorkerLaunchConfig make_gpu_launch_config(const std::string& python_exe, const std::string& python_root,
-                                          const std::string& model_path, std::size_t tp_size, int master_port,
+                                          const std::string& model_path, ParallelArgs parallel, int master_port,
                                           std::size_t dram_kv_blocks = 0) {
     WorkerLaunchConfig cfg;
-    cfg.topology = ParallelTopology({.tp_size = tp_size});
+    cfg.topology = ParallelTopology(parallel);
     cfg.command = {
         python_exe,
         "-m",
@@ -91,12 +91,12 @@ StepResult wait_step(Engine& engine) {
 
 // 1. C++ Engine + KVManager + IpcWorkerChannel <-> 真实 Python GPU Worker 全路径数值等价验证（含双步重叠提交）。
 void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_exe, const std::string& python_root,
-                                                     const std::string& model_path, std::size_t tp_size,
+                                                     const std::string& model_path, ParallelArgs parallel,
                                                      int master_port, const std::vector<TokenId>& expected_a,
                                                      const std::vector<TokenId>& expected_b, bool hybrid_mode) {
     auto channel =
-        std::make_unique<IpcWorkerChannel>(make_gpu_launch_config(python_exe, python_root, model_path, tp_size, master_port));
-    Engine engine(ParallelTopology({.tp_size = tp_size}), std::move(channel), "gpu-e2e");
+        std::make_unique<IpcWorkerChannel>(make_gpu_launch_config(python_exe, python_root, model_path, parallel, master_port));
+    Engine engine(ParallelTopology(parallel), std::move(channel), "gpu-e2e");
 
     const auto layout = engine.start();
     if (hybrid_mode) {
@@ -197,9 +197,9 @@ void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_e
     engine.shutdown();
 }
 
-// 2. 真实 gRPC 全链路：gRPC -> InstanceRuntime -> Scheduler(Chunked+2-step overlap) -> KVManager(Radix) -> GPU Worker。
+// 2. 真实 gRPC 全链路：gRPC -> InstanceRuntime -> Scheduler(Chunked+2-step overlap+DpLoadBalancer) -> KVManager -> GPU Worker。
 void grpc_instance_runtime_prefill_e2e(const std::string& python_exe, const std::string& python_root,
-                                       const std::string& model_path, std::size_t tp_size, int master_port,
+                                       const std::string& model_path, ParallelArgs parallel, int master_port,
                                        TokenId expected_a0, TokenId expected_b0, bool hybrid_mode) {
     namespace wire_pb = laoyao::infer::v1;
 
@@ -208,10 +208,11 @@ void grpc_instance_runtime_prefill_e2e(const std::string& python_exe, const std:
     args.role = InstanceRole::Prefill;
     args.scheduler.chunked_prefill_size = 6;
     args.scheduler.max_in_flight_steps = 2;
-    args.parallel.tp_size = tp_size;
+    args.scheduler.dp_balance_policy = DpBalancePolicy::RoundRobin;
+    args.parallel = parallel;
 
     auto channel = std::make_unique<IpcWorkerChannel>(
-        make_gpu_launch_config(python_exe, python_root, model_path, tp_size, master_port, /*dram_kv_blocks=*/32));
+        make_gpu_launch_config(python_exe, python_root, model_path, parallel, master_port, /*dram_kv_blocks=*/32));
     InstanceRuntime runtime(args, std::move(channel), "gpu-grpc-prefill");
     int bound_port = 0;
     CHECK(runtime.start(&bound_port) && bound_port > 0);
@@ -245,9 +246,18 @@ void grpc_instance_runtime_prefill_e2e(const std::string& python_exe, const std:
         return tokens[0];
     };
 
-    // Request A 走 Chunked Prefill [0, 6) + [6, 10)；Request B 命中 Radix Prefix Cache [0, 4) 仅算 [4, 6)。
+    // 顺序提交 A（DP0 算、DP1 触发 EP Dummy 锁步）与 B（DP1 算、DP0 触发 EP Dummy 锁步）。
     CHECK(run_prefill("grpc-gpu-A", kPromptA) == expected_a0);
     CHECK(run_prefill("grpc-gpu-B", kPromptB) == expected_b0);
+    if (parallel.dp_size > 1) {
+        // 多 DP 并发双请求：验证 DpLoadBalancer 同时落入 DP0 与 DP1 并联合跑完 EP 锁步。
+        TokenId conc_a = -1, conc_b = -1;
+        std::thread ta([&] { conc_a = run_prefill("grpc-gpu-conc-A", kPromptA); });
+        std::thread tb([&] { conc_b = run_prefill("grpc-gpu-conc-B", kPromptB); });
+        ta.join();
+        tb.join();
+        CHECK(conc_a == expected_a0 && conc_b == expected_b0);
+    }
 
     runtime.stop();
     loop.join();
@@ -257,8 +267,22 @@ void grpc_instance_runtime_prefill_e2e(const std::string& python_exe, const std:
 }  // namespace
 
 int main(int argc, char** argv) {
-    CHECK(argc == 8 || (argc == 9 && std::string(argv[8]) == "--hybrid"));
-    const bool hybrid_mode = (argc == 9);
+    CHECK(argc >= 8);
+    bool hybrid_mode = false;
+    std::size_t dp_size = 1;
+    std::size_t ep_size = 1;
+    for (int i = 8; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--hybrid") {
+            hybrid_mode = true;
+        } else if (arg == "--dp" && i + 1 < argc) {
+            dp_size = static_cast<std::size_t>(std::stoul(argv[++i]));
+        } else if (arg == "--ep" && i + 1 < argc) {
+            ep_size = static_cast<std::size_t>(std::stoul(argv[++i]));
+        } else {
+            CHECK(false);
+        }
+    }
     const std::string python_exe = argv[1];
     const std::string python_root = argv[2];
     const std::string model_path = argv[3];
@@ -268,9 +292,12 @@ int main(int argc, char** argv) {
     const auto expected_b = parse_csv_tokens(argv[7]);
     CHECK(expected_a.size() == 6 && expected_b.size() == 5);
 
-    engine_ipc_gpu_prefill_shared_prefix_and_decode(python_exe, python_root, model_path, tp_size, master_port, expected_a,
-                                                    expected_b, hybrid_mode);
-    grpc_instance_runtime_prefill_e2e(python_exe, python_root, model_path, tp_size, master_port + 1, expected_a[0],
+    const ParallelArgs parallel{.tp_size = tp_size, .dp_size = dp_size, .ep_size = ep_size};
+    if (dp_size == 1) {
+        engine_ipc_gpu_prefill_shared_prefix_and_decode(python_exe, python_root, model_path, parallel, master_port,
+                                                        expected_a, expected_b, hybrid_mode);
+    }
+    grpc_instance_runtime_prefill_e2e(python_exe, python_root, model_path, parallel, master_port + 1, expected_a[0],
                                       expected_b[0], hybrid_mode);
     return 0;
 }

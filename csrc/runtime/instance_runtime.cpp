@@ -1,6 +1,7 @@
 #include "runtime/instance_runtime.h"
 
 #include "engine/planner/cuda_graph_planner.h"
+#include "engine/planner/ep_meta_planner.h"
 #include "engine/planner/kv_delta_planner.h"
 #include "engine/planner/kv_transfer_planner.h"
 #if defined(__unix__) || defined(__APPLE__)
@@ -26,11 +27,14 @@ Engine::PlannerFactory resolve_planner_factory(const ServerArgs& args, Engine::P
     validate_cuda_graph_args(args.engine, args.scheduler.max_batch_size);
     if (custom || !args.engine.enable_cuda_graph) return custom;
     const auto sizes = resolve_decode_capture_sizes(args.engine, args.scheduler.max_batch_size);
-    return [sizes](const ParallelTopology&, PoolBindingTable bindings) {
+    return [sizes](const ParallelTopology& topo, PoolBindingTable bindings) {
         std::vector<std::unique_ptr<StepPlanner>> planners;
         planners.push_back(std::make_unique<KvDeltaPlanner>(bindings));
         planners.push_back(std::make_unique<KvTransferPlanner>(std::move(bindings)));
         planners.push_back(std::make_unique<CudaGraphPlanner>(CudaGraphPlannerConfig{sizes}));
+        if (topo.args().ep_size > 1) {
+            planners.push_back(std::make_unique<EpMetaPlanner>());
+        }
         return planners;
     };
 }

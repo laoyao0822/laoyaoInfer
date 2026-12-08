@@ -28,6 +28,13 @@ struct GraphStepMeta {
     bool operator==(const GraphStepMeta&) const = default;
 };
 
+// EpMetaPlanner 预计算的单步 EP 对齐元信息；未挂载 EpMetaPlanner（ep_size == 1）时 ExecutionPlan::ep_meta 为空。
+struct EpStepMeta {
+    std::size_t padded_tokens = 0;  // 组内对齐的单卡 MoE EP token 数（含 Dummy / TP 切分 padding）。
+
+    bool operator==(const EpStepMeta&) const = default;
+};
+
 // 某个 rank 首次见到该请求时下发的全量初态（非首 PP stage 的 prompt_token_ids 为空）。
 struct NewRequestExec {
     std::string request_id;
@@ -75,6 +82,7 @@ struct ExecutionPlan {
     std::vector<std::string> finished_request_ids = {};  // 排序后的退场清理列表，保证各 TP rank 槽位回收一致。
     std::vector<KVTransferOp> transfers = {};            // 可选本地池间搬运指令，无搬运时为空。
     std::optional<GraphStepMeta> graph_meta = std::nullopt;  // 可选执行形态元信息，未挂载 CudaGraphPlanner 时为空。
+    std::optional<EpStepMeta> ep_meta = std::nullopt;        // 可选 EP 对齐元信息，未挂载 EpMetaPlanner 时为空。
 
     bool operator==(const ExecutionPlan&) const = default;
 };

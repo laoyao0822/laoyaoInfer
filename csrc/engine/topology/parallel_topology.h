@@ -46,6 +46,8 @@ public:
     [[nodiscard]] std::vector<std::size_t> ranks_of_dp(std::size_t dp_rank) const;
     // 返回与指定 rank 同属一个 (dp, pp, cp) 的全部 TP rank（按 tp_rank 递增）。
     [[nodiscard]] std::vector<std::size_t> tp_group_of(std::size_t rank) const;
+    // 返回与指定 rank 同属一个 (pp, cp) 内 EP 组的全部 rank（ep_size == 1 时仅含 rank 本身）。
+    [[nodiscard]] std::vector<std::size_t> ep_group_of(std::size_t rank) const;
 
 private:
     ParallelArgs args_;

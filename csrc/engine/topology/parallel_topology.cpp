@@ -6,6 +6,13 @@ namespace laoyao::infer {
 
 ParallelTopology::ParallelTopology(ParallelArgs args) : args_(args) {
     validate_parallel_args(args_);
+    if (args_.ep_size > 1) {
+        const auto stage_ranks = args_.dp_size * args_.tp_size;
+        if (stage_ranks % args_.ep_size != 0 || args_.ep_size % args_.tp_size != 0) {
+            throw std::invalid_argument(
+                "ep_size must divide dp_size * tp_size and be divisible by tp_size");
+        }
+    }
     world_size_ = args_.dp_size * args_.pp_size * args_.cp_size * args_.tp_size;
 }
 
@@ -56,6 +63,20 @@ std::vector<std::size_t> ParallelTopology::tp_group_of(std::size_t rank) const {
     group.reserve(args_.tp_size);
     for (std::size_t tp = 0; tp < args_.tp_size; ++tp) {
         group.push_back(rank_of(coord.dp_rank, coord.pp_rank, coord.cp_rank, tp));
+    }
+    return group;
+}
+
+std::vector<std::size_t> ParallelTopology::ep_group_of(std::size_t rank) const {
+    const auto coord = coord_of(rank);
+    if (args_.ep_size == 1) return {rank};
+    const auto stage_idx = coord.dp_rank * args_.tp_size + coord.tp_rank;
+    const auto base = (stage_idx / args_.ep_size) * args_.ep_size;
+    std::vector<std::size_t> group;
+    group.reserve(args_.ep_size);
+    for (std::size_t i = 0; i < args_.ep_size; ++i) {
+        const auto idx = base + i;
+        group.push_back(rank_of(idx / args_.tp_size, coord.pp_rank, coord.cp_rank, idx % args_.tp_size));
     }
     return group;
 }

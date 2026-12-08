@@ -29,7 +29,7 @@
 
 - **可选控制面元数据（未开启功能即为 `None`，对应同步路径不执行）**：
   - `graph_meta`：指定 `Eager` 或 `FullGraph(padded_bs)`；
-  - `ep_meta`：MoE EP 各 rank token 对齐表（省掉 All-to-All 前的 `all_gather(num_tokens)`）；
+  - `ep_meta`：`EpStepMeta(padded_tokens)`，直接消费 C++ `EpMetaPlanner` 预计算的组内对齐 token 数（零运行期 GPU 同步，配合 `ForwardContext.is_dummy` 驱动 `mxfp4_mega_moe` 跨 EP 对齐与 `Dummy` 行跳过）；
   - `cp_meta`：`active_cp_size` 与切分长度表（短请求 `active_cp_size == 1` 时直接跳过 CP 通信）；
   - `pp_meta`：跨 stage P2P 收发 rank 与精确 `transfer_num_tokens`（省掉控制头握手）。
 - **单步内全部显式同步点**：

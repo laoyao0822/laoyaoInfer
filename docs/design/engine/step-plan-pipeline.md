@@ -12,7 +12,7 @@ flowchart TD
     IN["StepPlan<br/>items (compute_domains) + migrations (MigrationLease)"] --> INIT["StepPlanPipeline 初始化草稿<br/>退场 on_finish() · 按 DP 域分发 · EP 空闲域转 Dummy"]
     INIT --> P1["Phase 1 · Topology（只写 requests 归属/区间与 kind）<br/>未来：PPPlanner / CPPlanner"]
     P1 --> P2["Phase 2 · Resource（只写 slots 与 transfers，同级正交）<br/>KvDeltaPlanner · KvTransferPlanner"]
-    P2 --> P3["Phase 3 · ExecutionMeta（只读前两阶段，只写执行控制元信息）<br/>CudaGraphPlanner · 未来：EpMetaPlanner"]
+    P2 --> P3["Phase 3 · ExecutionMeta（只读前两阶段，只写执行控制元信息）<br/>CudaGraphPlanner · EpMetaPlanner"]
     P3 --> FREEZE["StepPlanPipeline::freeze()<br/>冻结为 per-rank ExecutionPlan[]"]
 ```
 
@@ -22,7 +22,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | **`Topology`** | `requests` 归属/区间、`include_prompt`、`sample`、`kind` | 未来 `PPPlanner` / `CPPlanner` | 结束后每个 rank 跑哪些请求彻底定型 |
 | **`Resource`** | `requests[].slots`、`transfers` | [KvDeltaPlanner](kv-delta-planner.md)、[KvTransferPlanner](kv-transfer-planner.md) | 仅做物理池/页号翻译，不增删请求 |
-| **`ExecutionMeta`** | 集合通信对齐与执行形态元信息（`graph_meta`） | [CudaGraphPlanner](cuda-graph-planner.md)、未来 `EpMetaPlanner` | 只能 padding 或回退 Eager，**绝不踢出请求** |
+| **`ExecutionMeta`** | 集合通信对齐与执行形态元信息（`graph_meta`、`ep_meta`） | [CudaGraphPlanner](cuda-graph-planner.md)、[EpMetaPlanner](../../../csrc/engine/planner/ep_meta_planner.h) | 只能 padding 或回退 Eager，**绝不踢出请求** |
 
 - **调度与执行分离**：决定“某条请求本步算不算、显存够不够”100% 在 `Scheduler` 敲定；`StepPlanPipeline` 只负责把确定好的 `StepPlan` 翻译成各 rank 可执行的物理计划。
 - **GPU 前向动态值边界**：MoE 每层 Router 选专家、MTP 实际接受长度与 EOS 命中无法在控制面提前决定，留在 GPU Worker 内部执行并随 `WorkerOutput` 回报，经 `InFlightSteps::Draining` 收口。

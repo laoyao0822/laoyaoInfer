@@ -8,6 +8,8 @@ from typing import Any, Iterator, Optional, Sequence
 
 import torch
 
+from laoyao_infer.ipc.wire_codec import EpStepMeta
+
 
 @dataclass
 class StepBatch:
@@ -32,7 +34,8 @@ class ForwardContext:
     attn_backends: Sequence[Any]
     attn_metadata: Sequence[Any]
     is_profile: bool = False
-    ep_meta: Any = None
+    is_dummy: bool = False
+    ep_meta: Optional[EpStepMeta] = None
     cp_meta: Any = None
     pp_meta: Any = None
 

@@ -11,7 +11,7 @@
 | --- | --- | --- | --- |
 | **启动握手** | Worker → Engine | `WorkerSpec` | `rank`、本 rank 缓存组规格（Full / SWA / KDA 及页长）、各 `LocalPoolSpec`（`local_pool_id`、`available_blocks`、`group_indices`、`PoolTier`、`tp_shared`、`bytes_per_block`） |
 | | Engine → Worker | `KVInitPlan` | 各 `LocalPoolAllocation`（`local_pool_id`、`num_blocks`、`PoolTier`、`bytes_per_block`、`shm_fd_index`）及实例 `cache_namespace`；存在真实 `HostDRAM` 池时，经 `AF_UNIX` `SCM_RIGHTS` 随帧附带对应 `memfd` 文件描述符（[GPU / 共享 DRAM 物理池](../worker/kv-pool.md)） |
-| **单步执行** | Engine → Worker | `ExecutionPlan` | `step_id`、`rank`、类型（Prefill / Decode / Cleanup / Dummy）、`new_requests`（首次全量）、`cached_requests`（续步增量）、`finished_request_ids`（排序清理列表）、`transfers: vector<KVTransferOp>`（承载 L2↔L1 搬运，无搬运时为空零开销），以及 `graph_meta: optional<GraphStepMeta>`（`{mode, padded_tokens, padded_bs}`，未挂载 `CudaGraphPlanner` 时为 `nullopt`） |
+| **单步执行** | Engine → Worker | `ExecutionPlan` | `step_id`、`rank`、类型（Prefill / Decode / Cleanup / Dummy）、`new_requests`（首次全量）、`cached_requests`（续步增量）、`finished_request_ids`（排序清理列表）、`transfers: vector<KVTransferOp>`（承载 L2↔L1 搬运，无搬运时为空零开销）、`graph_meta: optional<GraphStepMeta>`（未挂载 `CudaGraphPlanner` 时为 `nullopt`）与 `ep_meta: optional<EpStepMeta>`（由 `EpMetaPlanner` 私有填充，未挂载时为 `nullopt`） |
 | | Worker → Engine | `WorkerOutput` | `step_id`、各 DP 域 `output_rank(dp)` 回传的每条请求实际确认终点 `confirmed_end`、采样/MTP 新 token 列表、失败标记，以及 `completed_transfers: vector<TransferResult>`（`{transfer_id, success}`，透传归还 `MigrationLease` 等搬运回执） |
 
 ## 按 rank 块表增量与规划流水线（`KvDeltaPlanner`）

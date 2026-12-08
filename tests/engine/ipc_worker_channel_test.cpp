@@ -125,11 +125,12 @@ void wire_codec_round_trips_all_message_types() {
     ExecutionPlan plan_full = plan;
     plan_full.kind = ExecutionKind::Decode;
     plan_full.graph_meta = GraphStepMeta{.mode = GraphMode::Full, .padded_tokens = 8, .padded_bs = 8};
+    plan_full.ep_meta = EpStepMeta{.padded_tokens = 4};
     const auto full_frame = wire::encode_execution_plan(plan_full);
     CHECK(wire::decode_execution_plan(std::span(full_frame).subspan(wire::kFrameHeaderBytes)) == plan_full);
 
     auto bad_graph_frame = full_frame;
-    bad_graph_frame[bad_graph_frame.size() - 17] = 99;  // invalid GraphMode byte
+    bad_graph_frame[bad_graph_frame.size() - 26] = 99;  // invalid GraphMode byte (before 16B graph + 1B ep flag + 8B ep)
     bool bad_graph_threw = false;
     try {
         (void)wire::decode_execution_plan(std::span(bad_graph_frame).subspan(wire::kFrameHeaderBytes));

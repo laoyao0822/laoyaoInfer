@@ -6,12 +6,14 @@ from dataclasses import dataclass
 import math
 from typing import Any, Optional, Sequence, Union
 
+import laoyao_ops
 import torch
 
 from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase
 from laoyao_infer.distributed.parallel_state import get_parallel_state
 from laoyao_infer.ipc.wire_codec import (
     CachedRequestExec,
+    EpStepMeta,
     ExecutionKind,
     ExecutionPlan,
     GroupSlotDelta,
@@ -22,6 +24,7 @@ from laoyao_infer.ipc.wire_codec import (
     WorkerSpec,
 )
 from laoyao_infer.kv_pool import GroupPoolSpec, KVPoolStore
+from laoyao_infer.layers.latent_moe import LatentMoE
 from laoyao_infer.layers.sampler import GreedySampler
 from laoyao_infer.models.registry import build_model, load_model_config, resolve_dtype
 from laoyao_infer.weights.weight_loader import iter_safetensors_weights
@@ -40,6 +43,7 @@ class WorkerConfig:
     dram_kv_gb: float = 0.0
     dram_kv_blocks: int = 0
     profile_num_tokens: int = 256
+    ep_max_tokens: Optional[int] = None
     dtype: Optional[str] = None
 
 
@@ -80,6 +84,8 @@ class ModelRunner:
 
         self.attn_backends: list[AttentionBackend] = []
         self._group_layers_into_backends()
+        self._ep_symm_buffers: list[Any] = []
+        self._init_ep_buffers()
 
         self.sampler = GreedySampler()
         self.request_slots = RequestSlots(config.max_reqs, self.device)
@@ -123,6 +129,39 @@ class ModelRunner:
             layers[0].create_backend(layers, self.dtype, self.device) for layers in grouped_layers
         ]
 
+    def _init_ep_buffers(self) -> None:
+        """Allocate shared NVLink MegaMoE symmetric buffers before KV profiling so HBM budget stays exact."""
+        ps = get_parallel_state()
+        if ps.ep_size <= 1:
+            return
+        moe_layers = [m for m in self.model.modules() if isinstance(m, LatentMoE)]
+        if not moe_layers:
+            return
+        if self.config.ep_max_tokens is not None:
+            if self.config.ep_max_tokens <= 0:
+                raise ValueError(f"ep_max_tokens must be positive, got {self.config.ep_max_tokens}")
+            max_tokens = self.config.ep_max_tokens
+        else:
+            max_tokens = min(self.max_model_len, max(self.config.max_reqs, self.config.profile_num_tokens, 512), 2048)
+
+        by_shape: dict[tuple[int, int, int, int], Any] = {}
+        for moe in moe_layers:
+            key = (moe.latent_size, moe.moe_intermediate_size, moe.num_local_experts, moe.top_k)
+            buf = by_shape.get(key)
+            if buf is None:
+                buf = laoyao_ops.create_mxfp4_mega_moe_buffer(
+                    ps.ep_group,
+                    max_num_tokens=max_tokens,
+                    hidden_size=moe.latent_size,
+                    intermediate_size=moe.moe_intermediate_size,
+                    num_local_experts=moe.num_local_experts,
+                    top_k=moe.top_k,
+                    device=self.device,
+                )
+                by_shape[key] = buf
+                self._ep_symm_buffers.append(buf)
+            moe.bind_symm_buffer(buf)
+
     def _group_pool_specs(self, page_size: int) -> list[GroupPoolSpec]:
         return [
             GroupPoolSpec(
@@ -144,7 +183,13 @@ class ModelRunner:
 
         dummy_ids = torch.zeros((profile_tokens,), dtype=torch.long, device=self.device)
         dummy_pos = torch.arange(profile_tokens, dtype=torch.int32, device=self.device)
-        ctx = ForwardContext(attn_backends=self.attn_backends, attn_metadata=[], is_profile=True)
+        ps = get_parallel_state()
+        ep_meta = (
+            EpStepMeta(padded_tokens=(profile_tokens + ps.tp_size - 1) // ps.tp_size)
+            if ps.ep_size > 1
+            else None
+        )
+        ctx = ForwardContext(attn_backends=self.attn_backends, attn_metadata=[], is_profile=True, ep_meta=ep_meta)
         with set_forward_context(ctx):
             hidden = self.model(dummy_ids, dummy_pos)
             _ = self.model.compute_logits(hidden[:1])
@@ -199,7 +244,13 @@ class ModelRunner:
         self._kv_initialized = True
 
     def close(self) -> None:
-        """Release all shared pinned HostDRAM registrations and pool handles."""
+        """Release all shared pinned HostDRAM registrations, EP symmetric buffers, and pool handles."""
+        if self._ep_symm_buffers:
+            torch.cuda.synchronize(self.device)
+            for module in self.model.modules():
+                if isinstance(module, LatentMoE):
+                    module.bind_symm_buffer(None)
+            self._ep_symm_buffers.clear()
         for backend in self.attn_backends:
             backend.release_pool()
         if self.kv_pool_store is not None:
@@ -207,9 +258,24 @@ class ModelRunner:
             self.kv_pool_store = None
         self._kv_initialized = False
 
-    def _run_forward(self, batch: StepBatch) -> torch.Tensor:
+    def _run_forward(
+        self, batch: StepBatch, *, ep_meta: Optional[EpStepMeta] = None, is_dummy: bool = False
+    ) -> torch.Tensor:
+        ps = get_parallel_state()
+        if ps.ep_size > 1:
+            min_chunk = (batch.input_ids.shape[0] + ps.tp_size - 1) // ps.tp_size
+            if ep_meta is None or ep_meta.padded_tokens < min_chunk:
+                raise ValueError(
+                    f"ep_meta ({ep_meta}) missing or padded_tokens < required local chunk ({min_chunk}) on rank {self.rank}"
+                )
         attn_meta = [b.prepare_metadata(batch) for b in self.attn_backends]
-        ctx = ForwardContext(attn_backends=self.attn_backends, attn_metadata=attn_meta, is_profile=False)
+        ctx = ForwardContext(
+            attn_backends=self.attn_backends,
+            attn_metadata=attn_meta,
+            is_profile=False,
+            is_dummy=is_dummy,
+            ep_meta=ep_meta if ps.ep_size > 1 else None,
+        )
         with set_forward_context(ctx):
             return self.model(batch.input_ids, batch.positions)
 
@@ -313,7 +379,7 @@ class ModelRunner:
 
         # 2. Dummy 步复用保留槽 0 走完模型前向以配合多卡集合通信，不采样、不回包。
         if plan.kind == ExecutionKind.DUMMY:
-            _ = self._run_forward(self._dummy_batch)
+            _ = self._run_forward(self._dummy_batch, ep_meta=plan.ep_meta, is_dummy=True)
             return None
 
         # 3. 登记入场请求、查找驻留槽位并向各 AttentionBackend 应用 KV/State 增量。
@@ -345,7 +411,7 @@ class ModelRunner:
 
         # 4. 翻译为 5 个通用扁平张量，组装各组算子元数据并执行纯模型前向。
         batch, sampled_req_slots = self._build_step_batch(items)
-        hidden_states = self._run_forward(batch)
+        hidden_states = self._run_forward(batch, ep_meta=plan.ep_meta, is_dummy=False)
 
         # 5. 仅对 sample=True 请求计算 logits、跨 TP 广播采样结果并原地写回 last_sampled_token。
         sampled_tokens_gpu: Optional[torch.Tensor] = None

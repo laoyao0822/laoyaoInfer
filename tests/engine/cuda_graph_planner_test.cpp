@@ -1,6 +1,7 @@
 #include "../scheduler/check.h"
 #include "engine/engine.h"
 #include "engine/planner/cuda_graph_planner.h"
+#include "engine/planner/ep_meta_planner.h"
 #include "engine/planner/kv_delta_planner.h"
 #include "engine/planner/kv_transfer_planner.h"
 #include "engine/planner/step_plan_pipeline.h"
@@ -31,6 +32,7 @@ bool rejects(Op op) {
 StepPlanPipeline make_pipeline(const ParallelTopology& topo, std::vector<std::size_t> sizes) {
     std::vector<std::unique_ptr<StepPlanner>> planners;
     planners.push_back(std::make_unique<CudaGraphPlanner>(CudaGraphPlannerConfig{std::move(sizes)}));
+    if (topo.args().ep_size > 1) planners.push_back(std::make_unique<EpMetaPlanner>());
     return StepPlanPipeline(topo, std::move(planners));
 }
 
@@ -82,20 +84,33 @@ void single_dp_and_ep_lockstep_planning() {
 
     // DP=2 × TP=2 × EP=2 锁步：跨 DP 取最大请求数，空闲 Dummy 卡同步对齐，Prefill / 溢出全员回退 Eager。
     auto ep = make_pipeline(ParallelTopology({.tp_size = 2, .dp_size = 2, .ep_size = 2}), {1, 2, 4, 8});
-    for (const auto& p : ep.plan_step(make_decode(8, 3, 1), kv)) CHECK(p.graph_meta == (GraphStepMeta{GraphMode::Full, 4, 4}));
+    for (const auto& p : ep.plan_step(make_decode(8, 3, 1), kv)) {
+        CHECK(p.graph_meta == (GraphStepMeta{GraphMode::Full, 4, 4}) && p.ep_meta == (EpStepMeta{2}));
+    }
     const auto idle_ep = ep.plan_step(make_decode(9, 5, 0), kv);
     CHECK(idle_ep.size() == 4 && idle_ep[2].kind == ExecutionKind::Dummy);
-    for (const auto& p : idle_ep) CHECK(p.graph_meta == (GraphStepMeta{GraphMode::Full, 8, 8}));
-    for (const auto& p : ep.plan_step(make_decode(10, 9, 1), kv)) CHECK(p.graph_meta == eager);
+    for (const auto& p : idle_ep) {
+        CHECK(p.graph_meta == (GraphStepMeta{GraphMode::Full, 8, 8}) && p.ep_meta == (EpStepMeta{4}));
+    }
+    for (const auto& p : ep.plan_step(make_decode(10, 9, 1), kv)) {
+        CHECK(p.graph_meta == eager);
+        CHECK(p.ep_meta == (EpStepMeta{p.rank < 2 ? 5u : 1u}));
+    }
     for (const auto& p : ep.plan_step({.step_id = 11, .kind = StepKind::Prefill, .items = {{"p", 0, 4, true, {0}}}}, kv)) {
         CHECK(p.graph_meta == eager);
+        CHECK(p.ep_meta == (EpStepMeta{p.rank < 2 ? 2u : 1u}));
     }
+    auto ep4 = make_pipeline(ParallelTopology({.tp_size = 2, .dp_size = 2, .ep_size = 4}), {1, 2, 4, 8});
+    for (const auto& p : ep4.plan_step({.step_id = 12, .kind = StepKind::Prefill, .items = {{"p", 0, 7, true, {0}}}}, kv)) {
+        CHECK(p.ep_meta == (EpStepMeta{4}));
+    }
+    for (const auto& p : ep4.plan_dummy(13)) CHECK(p.ep_meta == (EpStepMeta{1}));
 
-    // 非 EP (DP=2, EP=1)：各 DP 域独立选 bucket，空闲清理域保持 Cleanup + nullopt。
+    // 非 EP (DP=2, EP=1)：各 DP 域独立选 bucket，ep_meta 保持 nullopt，空闲清理域保持 Cleanup + nullopt。
     auto no_ep = make_pipeline(ParallelTopology({.tp_size = 1, .dp_size = 2, .ep_size = 1}), {1, 2, 4, 8});
     const auto split = no_ep.plan_step(make_decode(12, 3, 1), kv);
-    CHECK(split[0].graph_meta == (GraphStepMeta{GraphMode::Full, 4, 4}));
-    CHECK(split[1].graph_meta == (GraphStepMeta{GraphMode::Full, 1, 1}));
+    CHECK(split[0].graph_meta == (GraphStepMeta{GraphMode::Full, 4, 4}) && !split[0].ep_meta.has_value());
+    CHECK(split[1].graph_meta == (GraphStepMeta{GraphMode::Full, 1, 1}) && !split[1].ep_meta.has_value());
     auto fin = make_decode(13, 2, 0);
     fin.finished_request_ids = {"b0"};
     const auto fin_plans = no_ep.plan_step(fin, kv);

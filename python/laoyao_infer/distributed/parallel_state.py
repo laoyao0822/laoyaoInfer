@@ -18,12 +18,16 @@ class ParallelState:
     tp_size: int = 1
     pp_size: int = 1
     cp_size: int = 1
+    ep_size: int = 1
     dp_rank: int = 0
     tp_rank: int = 0
     pp_rank: int = 0
     cp_rank: int = 0
+    ep_rank: int = 0
     tp_group: Optional[dist.ProcessGroup] = None
     tp_ranks: tuple[int, ...] = (0,)
+    ep_group: Optional[dist.ProcessGroup] = None
+    ep_ranks: tuple[int, ...] = (0,)
 
     @property
     def is_distributed(self) -> bool:
@@ -65,15 +69,26 @@ def init_parallel_state(
     pp_size: int = 1,
     cp_size: int = 1,
     dp_size: int = 1,
+    ep_size: int = 1,
     master_addr: Optional[str] = None,
     master_port: Optional[str] = None,
 ) -> ParallelState:
-    """Initialize CUDA device binding and DP/TP/PP/CP NCCL groups matching C++ ParallelTopology."""
+    """Initialize CUDA device binding and DP/TP/PP/CP/EP NCCL groups matching C++ ParallelTopology."""
     global _STATE
     if dp_size * pp_size * cp_size * tp_size != world_size:
         raise ValueError(
             f"dp({dp_size})*pp({pp_size})*cp({cp_size})*tp({tp_size}) != world_size({world_size})"
         )
+    if ep_size < 1:
+        raise ValueError(f"ep_size must be positive, got {ep_size}")
+    if ep_size > 1:
+        if ep_size > 8:
+            raise ValueError(f"single-node NVLink EP requires ep_size <= 8, got {ep_size}")
+        if (dp_size * tp_size) % ep_size != 0 or ep_size % tp_size != 0:
+            raise ValueError(
+                f"ep_size ({ep_size}) must divide dp_size*tp_size ({dp_size * tp_size}) "
+                f"and be divisible by tp_size ({tp_size})"
+            )
 
     tp_rank = rank % tp_size
     rem_cp = rank // tp_size
@@ -85,10 +100,19 @@ def init_parallel_state(
     device_idx = rank % torch.cuda.device_count()
     torch.cuda.set_device(device_idx)
 
+    def _rank_of(d: int, p: int, c: int, t: int) -> int:
+        return ((d * pp_size + p) * cp_size + c) * tp_size + t
+
     tp_group = None
-    tp_ranks = tuple(
-        ((dp_rank * pp_size + pp_rank) * cp_size + cp_rank) * tp_size + t for t in range(tp_size)
-    )
+    tp_ranks = tuple(_rank_of(dp_rank, pp_rank, cp_rank, t) for t in range(tp_size))
+    ep_group = None
+    ep_rank = 0
+    ep_ranks: tuple[int, ...] = (rank,)
+    if ep_size > 1:
+        stage_idx = dp_rank * tp_size + tp_rank
+        ep_base = (stage_idx // ep_size) * ep_size
+        ep_rank = stage_idx % ep_size
+        ep_ranks = tuple(_rank_of((ep_base + i) // tp_size, pp_rank, cp_rank, (ep_base + i) % tp_size) for i in range(ep_size))
 
     if world_size > 1:
         if master_addr is not None:
@@ -100,15 +124,31 @@ def init_parallel_state(
         else:
             os.environ.setdefault("MASTER_PORT", "29500")
         if not dist.is_initialized():
-            dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-        # 所有 rank 必须按完全一致的 (dp, pp, cp) 顺序创建子通信组，避免 NCCL 初始化死锁。
+            dist.init_process_group(
+                backend="nccl",
+                rank=rank,
+                world_size=world_size,
+                device_id=torch.device("cuda", device_idx),
+            )
+        # 所有 rank 必须按完全一致的顺序创建 TP 与 EP 子通信组，避免 NCCL 初始化死锁。
         for d in range(dp_size):
             for p in range(pp_size):
                 for c in range(cp_size):
-                    group_ranks = [((d * pp_size + p) * cp_size + c) * tp_size + t for t in range(tp_size)]
+                    group_ranks = [_rank_of(d, p, c, t) for t in range(tp_size)]
                     grp = dist.new_group(ranks=group_ranks)
                     if d == dp_rank and p == pp_rank and c == cp_rank:
                         tp_group = grp
+        if ep_size > 1:
+            stage_size = dp_size * tp_size
+            for p in range(pp_size):
+                for c in range(cp_size):
+                    for base in range(0, stage_size, ep_size):
+                        group_ranks = [
+                            _rank_of((base + i) // tp_size, p, c, (base + i) % tp_size) for i in range(ep_size)
+                        ]
+                        grp = dist.new_group(ranks=group_ranks)
+                        if p == pp_rank and c == cp_rank and rank in group_ranks:
+                            ep_group = grp
 
     _STATE = ParallelState(
         rank=rank,
@@ -117,11 +157,15 @@ def init_parallel_state(
         tp_size=tp_size,
         pp_size=pp_size,
         cp_size=cp_size,
+        ep_size=ep_size,
         dp_rank=dp_rank,
         tp_rank=tp_rank,
         pp_rank=pp_rank,
         cp_rank=cp_rank,
+        ep_rank=ep_rank,
         tp_group=tp_group,
         tp_ranks=tp_ranks,
+        ep_group=ep_group,
+        ep_ranks=ep_ranks,
     )
     return _STATE

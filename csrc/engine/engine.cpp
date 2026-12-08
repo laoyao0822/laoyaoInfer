@@ -1,5 +1,6 @@
 #include "engine/engine.h"
 
+#include "engine/planner/ep_meta_planner.h"
 #include "engine/planner/kv_delta_planner.h"
 #include "engine/planner/kv_transfer_planner.h"
 
@@ -39,6 +40,9 @@ KVLayout Engine::start() {
     } else {
         planners.push_back(std::make_unique<KvDeltaPlanner>(built.bindings));
         planners.push_back(std::make_unique<KvTransferPlanner>(std::move(built.bindings)));
+        if (topology_.args().ep_size > 1) {
+            planners.push_back(std::make_unique<EpMetaPlanner>());
+        }
     }
     StepPlanPipeline pipeline(topology_, std::move(planners));
 

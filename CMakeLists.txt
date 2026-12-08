@@ -33,6 +33,7 @@ add_library(laoyao_engine STATIC
     csrc/engine/topology/parallel_topology.cpp
     csrc/engine/topology/kv_pool_builder.cpp
     csrc/engine/planner/cuda_graph_planner.cpp
+    csrc/engine/planner/ep_meta_planner.cpp
     csrc/engine/planner/kv_delta_planner.cpp
     csrc/engine/planner/kv_transfer_planner.cpp
     csrc/engine/planner/step_plan_pipeline.cpp

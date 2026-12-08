@@ -185,6 +185,11 @@ class GraphStepMeta:
 
 
 @dataclass
+class EpStepMeta:
+    padded_tokens: int = 0
+
+
+@dataclass
 class ExecutionPlan:
     step_id: int = 0
     rank: int = 0
@@ -194,6 +199,7 @@ class ExecutionPlan:
     finished_request_ids: list[str] = field(default_factory=list)
     transfers: list[KVTransferOp] = field(default_factory=list)
     graph_meta: Optional[GraphStepMeta] = None
+    ep_meta: Optional[EpStepMeta] = None
 
 
 @dataclass
@@ -493,8 +499,11 @@ def decode_execution_plan(payload: bytes | memoryview) -> ExecutionPlan:
             padded_tokens=r.u64(),
             padded_bs=r.u64(),
         )
+    ep_meta: Optional[EpStepMeta] = EpStepMeta(padded_tokens=r.u64()) if r.flag() else None
     r.expect_eof()
-    return ExecutionPlan(step_id, rank, kind, new_requests, cached_requests, finished_ids, transfers, graph_meta)
+    return ExecutionPlan(
+        step_id, rank, kind, new_requests, cached_requests, finished_ids, transfers, graph_meta, ep_meta
+    )
 
 
 def encode_transfer_batch_ack(sub_batch_id: int, ok: bool, error: str) -> bytes:

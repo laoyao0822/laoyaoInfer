@@ -280,12 +280,27 @@ void multi_dp_parallel_output_aggregation_ep_dummy_and_transfers() {
     const auto r2 = engine.poll_result();
     CHECK(r2 && r2->step_id == 2 && r2->items.size() == 1 && r2->items[0] == (ItemResult{"B", 5, {203}, false}));
 
-    // EP 锁步模式（ep_size=2）：仅 DP0 有请求，DP1 下发 Dummy，仅 rank 0 回包即完成。
+    // EP 锁步模式（ep_size=4）：校验 ep_group_of 与非法 EP 拓扑拒绝；仅 DP0 有请求时 DP1 下发 Dummy 且 ep_padded_tokens 对齐。
+    {
+        const ParallelTopology t4({.tp_size = 2, .dp_size = 2, .ep_size = 4});
+        CHECK(t4.ep_group_of(0) == (std::vector<std::size_t>{0, 1, 2, 3}));
+        CHECK(t4.ep_group_of(3) == (std::vector<std::size_t>{0, 1, 2, 3}));
+        const ParallelTopology t2({.tp_size = 2, .dp_size = 2, .ep_size = 2});
+        CHECK(t2.ep_group_of(1) == (std::vector<std::size_t>{0, 1}));
+        CHECK(t2.ep_group_of(2) == (std::vector<std::size_t>{2, 3}));
+        bool bad_ep = false;
+        try {
+            (void)ParallelTopology({.tp_size = 4, .dp_size = 1, .ep_size = 2});
+        } catch (const std::invalid_argument&) {
+            bad_ep = true;
+        }
+        CHECK(bad_ep);
+    }
     std::vector<ExecutionPlan> ep_dispatched;
     auto ep_ch_uptr = std::make_unique<InProcessWorkerChannel>(
         specs, [&](std::span<const ExecutionPlan> plans) { ep_dispatched.assign(plans.begin(), plans.end()); });
     auto* ep_ch = ep_ch_uptr.get();
-    Engine ep_engine(ParallelTopology({.tp_size = 2, .dp_size = 2, .ep_size = 2}), std::move(ep_ch_uptr), "ep-eng");
+    Engine ep_engine(ParallelTopology({.tp_size = 2, .dp_size = 2, .ep_size = 4}), std::move(ep_ch_uptr), "ep-eng");
     KVManager kv_ep(ep_engine.start());
     (void)kv_ep.exchange(std::array{KVManager::Request{"A", pa}});
     CHECK(kv_ep.prepare("A", 4, std::array<PoolId, 1>{0}));
@@ -296,6 +311,7 @@ void multi_dp_parallel_output_aggregation_ep_dummy_and_transfers() {
                      kv_ep);
     CHECK(ep_dispatched.size() == 4 && ep_dispatched[2].kind == ExecutionKind::Dummy &&
           ep_dispatched[3].kind == ExecutionKind::Dummy);
+    for (const auto& p : ep_dispatched) CHECK(p.ep_meta == (EpStepMeta{2}));
     ep_ch->push_output({.step_id = 1, .rank = 0, .items = {{"A", 4, {77}, false}}});
     const auto rep = ep_engine.poll_result();
     CHECK(rep && rep->step_id == 1 && rep->items.size() == 1 && rep->items[0] == (ItemResult{"A", 4, {77}, false}));
