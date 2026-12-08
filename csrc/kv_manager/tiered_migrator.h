@@ -27,7 +27,7 @@ public:
     };
 
     TieredMigrator(KVAllocator& allocator, PrefixManager& prefixes, PoolReserver& reserver,
-                   KVObserver* observer = nullptr);
+                   std::shared_ptr<detail::PageRollbackBridge> rollback, KVObserver* observer = nullptr);
     TieredMigrator(const TieredMigrator&) = delete;
     TieredMigrator& operator=(const TieredMigrator&) = delete;
 
@@ -51,7 +51,7 @@ private:
     PoolReserver& reserver_;
     KVObserver* observer_ = nullptr;
     std::uint64_t next_migration_id_ = 1;
-    std::shared_ptr<MigrationLease::RollbackBridge> rollback_;
+    std::shared_ptr<detail::PageRollbackBridge> rollback_;
 };
 
 }  // namespace laoyao::infer

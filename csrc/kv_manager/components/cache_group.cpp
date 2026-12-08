@@ -53,6 +53,12 @@ SlotPages GroupKV::replace_slot(std::size_t logical_idx, SlotPages new_pages) {
     }, state_);
 }
 
+SlotPages GroupKV::install_slot(std::size_t logical_idx, SlotPages new_pages) {
+    return std::visit([logical_idx, &new_pages](auto& state) {
+        return state.install_slot(logical_idx, std::move(new_pages));
+    }, state_);
+}
+
 SlotPages GroupKV::replace_restore_from(SlotPages new_pages) {
     return std::visit([&new_pages](auto& state) { return state.replace_restore_from(std::move(new_pages)); }, state_);
 }

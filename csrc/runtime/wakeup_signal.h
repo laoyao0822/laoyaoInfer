@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 
@@ -34,6 +35,12 @@ public:
     void wait() {
         std::unique_lock lock(mutex_);
         cv_.wait(lock, [this] { return notified_ || stopped_; });
+    }
+
+    // 限时等待唤醒或到期（供 TransferManager TTL 回收定时唤醒）。
+    void wait_until(std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock lock(mutex_);
+        cv_.wait_until(lock, deadline, [this] { return notified_ || stopped_; });
     }
 
     [[nodiscard]] bool stopped() const {

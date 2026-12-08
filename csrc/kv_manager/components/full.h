@@ -91,6 +91,12 @@ public:
         }
         return std::exchange(pages_[logical_idx], std::move(new_pages));
     }
+    // 安装远端交接槽位（允许扩展逻辑页表），返回被替换的旧物理页列表。
+    SlotPages install_slot(std::size_t logical_idx, SlotPages new_pages) {
+        if (new_pages.empty()) throw std::invalid_argument("FullRequestKV install_slot requires non-empty pages");
+        if (logical_idx >= pages_.size()) pages_.resize(logical_idx + 1);
+        return std::exchange(pages_[logical_idx], std::move(new_pages));
+    }
     SlotPages replace_restore_from(SlotPages) { throw std::logic_error("FullRequestKV has no restore_from slot"); }
 
 private:

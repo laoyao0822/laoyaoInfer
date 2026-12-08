@@ -19,6 +19,7 @@
 
 ## 回报、失败与归还
 
-- **完成回报**：异步任务从发起起持有原 `PendingKV` 租约，完成后按依赖顺序提交 `Completion{lease, segment, pages}`。`KVManager` 校验原生产租约后调用 `publish_and_pin` 发布，共享读方立即可见 `Ready`；回报被拒绝时物理页引用仍归提交方。
+- **目标页托管与独占尾槽**：申请开启 `allocate_targets` 时，`exchange()` 一次性为所有 `produces == true` 段原子预留目标物理页挂在 `PendingKV::dst_pages()` 上由租约 RAII 托管（与 `MigrationLease` 共用回滚桥接，失败/析构自动退页）；`publish == false` 的目标（如 P→D 未满尾页与 KDA 活槽）不入全局索引，结算时原地装入 `RequestKV`。跨实例源端按外部 `BlockHash[]` 锁前缀亦复用同一 `exchange(page_hashes)` 入口，无状态返回 `Grant{matched_tokens, PrefixPin}`。
+- **完成回报**：异步任务从发起起持有原 `PendingKV` 租约，完成后按依赖顺序提交 `Completion`（可手工传 `pages` 或 `Completion::succeed()` 直接结算托管页）。`KVManager` 校验原生产租约后发布或原地装入 `RequestKV`，共享读方立即可见 `Ready`；回报被拒绝时物理页引用仍归提交方或由租约析构回收。
 - **失败与级联撤销**：任务失败时提交空物理页列表，或最后一份生产租约归还析构时，未交接的段自动转为 `Failed` 并级联撤销所有下游在途依赖，避免新请求挂接到失效任务。所有租约读写均在实例控制线程进行。
 - **本地 L1↔L2 迁址的独立租约（`MigrationLease`）**：实例内部已发布槽位的水位降级（HBM→DRAM）无用户 `Request` 与依赖 DAG，由独立的 **`MigrationLease`** 承接（复用同一“成功走 `exchange()` 结算、失败/析构 RAII 自动回滚”范式，不侵入 `PendingKV` 的请求生产去重语义）。[迁址租约](migration-lease.md) · [KV 总体设计](kv-cache.md)

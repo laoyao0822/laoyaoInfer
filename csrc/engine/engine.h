@@ -55,6 +55,9 @@ public:
     void shutdown();
 
     [[nodiscard]] const ParallelTopology& topology() const { return topology_; }
+    [[nodiscard]] const PoolBindingTable& pool_bindings() const { return bindings_; }
+    [[nodiscard]] std::span<const KVInitPlan> worker_plans() const { return worker_plans_; }
+    [[nodiscard]] std::span<const CacheGroupSpec> group_specs() const { return group_specs_; }
     [[nodiscard]] bool started() const { return started_; }
     [[nodiscard]] bool healthy() const { return !error().has_value(); }
     // 线程安全查询底层 Worker 通道是否无故障（可供异步唤醒回调安全调用）。
@@ -72,6 +75,9 @@ private:
     PlannerFactory planner_factory_;
     EngineObserver* observer_ = nullptr;
     std::optional<StepPlanPipeline> pipeline_;
+    PoolBindingTable bindings_;
+    std::vector<KVInitPlan> worker_plans_;
+    std::vector<CacheGroupSpec> group_specs_;
     StepResultCollector results_;
     std::optional<std::string> fatal_error_;
     bool started_ = false;

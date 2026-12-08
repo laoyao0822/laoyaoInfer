@@ -30,6 +30,14 @@ Engine::PlannerFactory resolve_planner_factory(const ServerArgs& args, Engine::P
     };
 }
 
+std::string resolve_advertise_address(const std::string& listen_address, int bound_port) {
+    if (bound_port <= 0) return listen_address;
+    const auto colon = listen_address.rfind(':');
+    if (colon == std::string::npos) return listen_address;
+    const auto host = listen_address.substr(0, colon);
+    return (host == "0.0.0.0" || host.empty() ? "127.0.0.1" : host) + ":" + std::to_string(bound_port);
+}
+
 }  // namespace
 
 InstanceRuntime::InstanceRuntime(ServerArgs args, KVManager* kv_manager)
@@ -66,8 +74,29 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, std::unique_ptr<WorkerChannel>
 InstanceRuntime::~InstanceRuntime() {
     monitor_.set_healthy(false);
     if (monitor_http_) monitor_http_->stop();
+    if (transfer_manager_) transfer_manager_->begin_shutdown();
     server_.stop();
+    transfer_manager_.reset();
     if (engine_) engine_->shutdown();
+}
+
+void InstanceRuntime::enable_kv_transfer(std::string instance_id, std::shared_ptr<TransportBackend> transport,
+                                         TransferManagerConfig config, std::string transport_endpoint) {
+    if (transfer_manager_) throw std::logic_error("TransferManager is already attached");
+    if (!transport) throw std::invalid_argument("enable_kv_transfer requires non-null TransportBackend");
+    if (transport_endpoint.empty()) transport_endpoint = instance_id;
+    pending_transfer_ = PendingTransferSpec{
+        .instance_id = std::move(instance_id),
+        .transport = std::move(transport),
+        .config = std::move(config),
+        .transport_endpoint = std::move(transport_endpoint),
+    };
+}
+
+void InstanceRuntime::attach_transfer_manager(std::unique_ptr<TransferManager> transfer) {
+    if (!transfer) throw std::invalid_argument("attach_transfer_manager requires non-null TransferManager");
+    transfer_manager_ = std::move(transfer);
+    if (scheduler_) scheduler_->set_transfer_coordinator(transfer_manager_.get());
 }
 
 void InstanceRuntime::start_engine() {
@@ -88,8 +117,19 @@ void InstanceRuntime::start_engine() {
         SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
         owned_kv_manager_ = std::make_unique<KVManager>(std::move(layout), kv_obs);
         kv_manager_ = owned_kv_manager_.get();
+        if (pending_transfer_) {
+            auto spec = std::move(*pending_transfer_);
+            pending_transfer_.reset();
+            auto peer_info = build_peer_transport_info(
+                std::move(spec.instance_id), engine_->topology(), *kv_manager_, engine_->pool_bindings(),
+                engine_->worker_plans(), engine_->group_specs(), std::move(spec.transport_endpoint),
+                spec.config.direction);
+            transfer_manager_ = std::make_unique<TransferManager>(
+                *kv_manager_, std::move(peer_info), std::move(spec.transport), wakeup_callback(),
+                std::move(spec.config));
+        }
         scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size,
-                           args_.kv_manager.enable_watermark);
+                           args_.kv_manager.enable_watermark, transfer_manager_.get());
         sync_monitor();
     }
 }
@@ -97,13 +137,23 @@ void InstanceRuntime::start_engine() {
 bool InstanceRuntime::start(int* bound_port, int* monitor_bound_port) {
     if (monitor_bound_port) *monitor_bound_port = 0;
     start_engine();
-    if (!server_.start(args_.listen_address, bound_port)) {
+    if (transfer_manager_ && !transfer_service_registered_) {
+        server_.add_service(transfer_manager_->grpc_service());
+        transfer_service_registered_ = true;
+    }
+    int actual_port = 0;
+    if (!server_.start(args_.listen_address, &actual_port)) {
         if (engine_) engine_->shutdown();
         return false;
+    }
+    if (bound_port) *bound_port = actual_port;
+    if (transfer_manager_) {
+        transfer_manager_->set_advertise_address_if_empty(resolve_advertise_address(args_.listen_address, actual_port));
     }
     if (!args_.monitor.monitor_address.empty()) {
         auto http = std::make_unique<MonitorHttpServer>(monitor_);
         if (!http->start(args_.monitor.monitor_address, monitor_bound_port)) {
+            if (transfer_manager_) transfer_manager_->begin_shutdown();
             server_.stop();
             if (engine_) engine_->shutdown();
             return false;
@@ -132,8 +182,10 @@ bool InstanceRuntime::stop_if_unhealthy() {
 }
 
 bool InstanceRuntime::drive_once() {
+    // 固定三阶段顺序：1. Engine 收口 -> 2. TransferManager 统一结算/响应远端 RPC -> 3. Scheduler 排班与新意图。
     bool progressed = drain_engine_results();
     if (stop_if_unhealthy()) return true;
+    if (transfer_manager_ && transfer_manager_->drive()) progressed = true;
     if (!scheduler_) return progressed;
     if (!engine_) return scheduler_->step(monitor_.domains()).has_value() || progressed;
 
@@ -165,11 +217,21 @@ void InstanceRuntime::run() {
         wakeup_.clear();
         const bool progressed = drive_once();
         sync_monitor();
-        if (!progressed) wakeup_.wait();
+        if (!progressed) {
+            if (transfer_manager_) {
+                if (const auto deadline = transfer_manager_->next_deadline()) {
+                    wakeup_.wait_until(*deadline);
+                    continue;
+                }
+            }
+            wakeup_.wait();
+        }
     }
     monitor_.set_healthy(false);
     sync_monitor();
+    if (transfer_manager_) transfer_manager_->begin_shutdown();
     server_.stop();
+    transfer_manager_.reset();
     if (engine_) {
         (void)drain_engine_results();
         engine_->shutdown();
@@ -183,6 +245,14 @@ void InstanceRuntime::run() {
 void InstanceRuntime::stop() {
     monitor_.set_healthy(false);
     wakeup_.stop();
+}
+
+std::string resolve_advertise_address(const std::string& listen_address, int bound_port) {
+    if (bound_port <= 0) return listen_address;
+    const auto colon = listen_address.rfind(':');
+    if (colon == std::string::npos) return listen_address;
+    const auto host = listen_address.substr(0, colon);
+    return (host == "0.0.0.0" || host.empty() ? "127.0.0.1" : host) + ":" + std::to_string(bound_port);
 }
 
 }  // namespace laoyao::infer

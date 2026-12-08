@@ -34,6 +34,15 @@ bool decode_submit(const wire::SubmitRequest& src, GatewayRequest& dst) {
     dst.eos_token_ids.assign(src.eos_token_ids().begin(), src.eos_token_ids().end());
     dst.entry_stage = src.entry_stage() == wire::STAGE_DECODE ? GatewayRequest::Stage::Decode
                                                               : GatewayRequest::Stage::Prefill;
+    if (src.has_remote_kv()) {
+        const auto& rk = src.remote_kv();
+        if (rk.source_address().empty() || !wire::RemoteKVHint::Mode_IsValid(rk.mode())) return false;
+        const auto mode = rk.mode() == wire::RemoteKVHint::MODE_REQUEST_HANDOFF
+                              ? RemoteKVHint::Mode::RequestHandoff
+                              : RemoteKVHint::Mode::PrefixPull;
+        if (mode == RemoteKVHint::Mode::RequestHandoff && rk.export_id().empty()) return false;
+        dst.remote_kv = RemoteKVHint{rk.source_address(), rk.export_id(), mode};
+    }
     return true;
 }
 
@@ -54,7 +63,11 @@ wire::RequestEvent encode_output(RequestOutput&& output) {
     if (output.finish_reason) {
         event.set_finish_reason(wire_reason(*output.finish_reason));
     } else if (output.handoff_complete) {
-        event.mutable_handoff_complete();
+        auto* hc = event.mutable_handoff_complete();
+        if (output.handoff_meta) {
+            hc->set_source_address(output.handoff_meta->source_address);
+            hc->set_export_id(output.handoff_meta->export_id);
+        }
     }
     return event;
 }
@@ -99,11 +112,14 @@ public:
         }
     }
 
-    bool start(const std::string& address, int* bound_port) {
+    bool start(const std::string& address, const std::vector<grpc::Service*>& extra_services, int* bound_port) {
         grpc::ServerBuilder builder;
         int port = 0;
         builder.AddListeningPort(address, grpc::InsecureServerCredentials(), &port);
         builder.RegisterService(&service_);
+        for (auto* extra : extra_services) {
+            if (extra) builder.RegisterService(extra);
+        }
         cq_ = builder.AddCompletionQueue();
         server_ = builder.BuildAndStart();
         if (!server_ || !io_.attach_server([this] { wake(); })) return false;
@@ -296,11 +312,15 @@ RequestServer::RequestServer(RequestIO& io) : io_(io) {}
 
 RequestServer::~RequestServer() = default;
 
+void RequestServer::add_service(grpc::Service* service) {
+    if (service) extra_services_.push_back(service);
+}
+
 bool RequestServer::start(const std::string& listen_address, int* bound_port) {
     if (bound_port) *bound_port = 0;
     if (impl_) return false;
     auto impl = std::make_unique<Impl>(io_);
-    if (!impl->start(listen_address, bound_port)) return false;
+    if (!impl->start(listen_address, extra_services_, bound_port)) return false;
     impl_ = std::move(impl);
     return true;
 }

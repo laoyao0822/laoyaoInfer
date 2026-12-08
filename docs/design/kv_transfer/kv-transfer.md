@@ -14,7 +14,7 @@ flowchart LR
         SP["PhysicalKVPool<br/>(HBM / 共享 DRAM)"]
     end
     subgraph DST["目标实例 Puller (D / P)"]
-        IM["TransferManager<br/>Waiting + PendingKV 去重<br/>+ StagingPages / 拓扑映射"]
+        IM["TransferManager<br/>Waiting + PendingKV 去重/托管页<br/>+ 拓扑映射"]
         DP["Worker RdmaTransport<br/>register / read_batch / poll"]
     end
     IM <-->|"KVTransferService (gRPC 3 RPC)"| EX
@@ -25,7 +25,7 @@ flowchart LR
 
 | 导出方式 | 适用场景 | 保页机制 | 释放时机 |
 | --- | --- | --- | --- |
-| **`export_prefix(block_hashes)`** | P→P 前缀复用、D→P 多轮回传 | 按目标端发来的链式 `BlockHash[]` 调 `KVManager::pin_prefix()` 持只读 `PrefixPin`（源端零重算哈希、精确防拉错、支持多读方并发） | 目标端 `ReleaseSource` 或租约 TTL 到期析构 `PrefixPin` |
+| **`export_prefix(block_hashes)`** | P→P 前缀复用、D→P 多轮回传 | 按目标端发来的链式 `BlockHash[]` 经 `KVManager::exchange(page_hashes)` 持无状态只读 `PrefixPin`（源端零重算哈希、精确防拉错、支持多读方并发） | 目标端 `ReleaseSource` 或租约 TTL 到期析构 `PrefixPin` |
 | **`export_request(req_id)`** | P→D 整请求交接（含未满尾页与 KDA 活槽） | 请求在 P 侧停留 `PromptLast` 冻结 `RequestKV`（0 GPU 计算占用、阻止淘汰与 `relocate()`） | 目标端 `ReleaseSource` 或租约 TTL 到期后 `finish_after_handoff()` 释放 |
 
 - **`PromptLast` 两阶段防死锁**：在 D-Pull 模式下，末块 Prefill 确认且在途归零时，P 先冻结导出并**立刻**向 Gateway 发送 `HandoffComplete(p_addr, export_id)`（让 Gateway 释放 P 负载并选 D），自身继续留在 `PromptLast` 保页直到收到 `ReleaseSource` 或 TTL 超时后再退出并归还 `RequestKV`（满页仍保留在 `PrefixManager` 供后续复用）。未启用 `TransferManager` 时保持原立即交接行为，零开销。
@@ -35,11 +35,11 @@ flowchart LR
 
 不新增 `RequestState`，拉取中的请求停留在 `Waiting`（不阻塞其他请求调度）：
 
-1. **先确认源端真实可用区间再登记去重**：目标端先查本地 L1/L2 得 `L_local`；P→P / D→P 先以链式 `BlockHash[]` 调 `AcquireSource(prefix)` 确认源端实际存活并已加 `PrefixPin` 的 `matched_tokens`，再仅对 `[L_local, matched_tokens)` 经 `KVManager::exchange()` 登记 `PendingKV::Target`——并发同前缀请求仅 `produces == true` 发一次 RDMA copy，其余 `produces == false` 自动搭便车等待（并释放多余源端 `PrefixPin`）。[PendingKV](../kv_manager/pending-kv.md)
-2. **页预留与尾段**：`produces == true` 的满页段领取独立 RAII **`StagingPages`**（失败/析构自动退还 `KVAllocator`）；整请求交接（`export_id`）的未满尾页与 KDA 活槽直写该请求经 `KVManager::prepare()` 预留的独占尾槽。
+1. **先确认源端真实可用区间再统一走 `exchange()` 登记去重与预留**：目标端先确认源端实际存活并已加 `PrefixPin` 的区间（P→P / D→P 凭链式 `BlockHash[]` 调 `AcquireSource(prefix)`，P→D 凭 `export_id`），再一次性经 `KVManager::exchange(allocate_targets=true)` 登记 `PendingKV::Target`——并发同前缀请求仅 `produces == true` 分配目标页并发一次 RDMA copy，其余 `produces == false` 自动搭便车等待（并释放多余源端 `PrefixPin`）。[PendingKV](../kv_manager/pending-kv.md)
+2. **统一 `PendingKV` 托管零拷贝目标页**：`produces == true` 的满页段（`publish=true`）与 P→D 独占尾页/KDA 活槽（`publish=false`）在同一次原子预留中领真实物理页并挂在 `PendingKV::dst_pages()` 上由租约 RAII 托管（与 `MigrationLease` 共用回滚桥接，失败/析构自动退页，无二次拷贝）。
 3. **结算与容错**：
-   - 成功：唤醒控制线程凭原 `PendingKV` 经 `exchange(completions)` 一次发布（全部等待方即刻 `Ready`），并异步发 `ReleaseSource` 释放源端；D 侧以 `handoff_tokens` 调 `begin_decode()` 进 `Decode`，P 侧从断点进 `Prompt`。
-   - 失败 / 超时：销毁 `PendingKV` 与 `StagingPages` 自动级联撤销下游等待方并退页；**P→P / D→P 无缝回退本地 Prefill 重算**，**P→D 直接 fail-fast 返回 `Error`**。
+   - 成功：唤醒控制线程凭原 `PendingKV` 经 `exchange(completions)` 一次结算（满页发布进 `PrefixManager` 使全部等待方即刻 `Ready`，独占尾槽原地挂入 `RequestKV` 并推进进度），并异步发 `ReleaseSource` 释放源端；D 侧以 `handoff_tokens` 调 `begin_decode()` 进 `Decode`，P 侧从断点进 `Prompt`。
+   - 失败 / 超时：提交失败 `Completion` 立即级联关闭下游搭便车请求，待在途传输彻底结束后析构 `PendingKV` 自动退页；**P→P / D→P 无缝回退本地 Prefill 重算**，**P→D 直接 fail-fast 返回 `Error`**。
 
 ## 极简 `KVTransferService` 与数据面边界
 
@@ -51,10 +51,10 @@ flowchart LR
   - 每次 `WakeupSignal` 唤醒在单线程按固定顺序统一批处理：`1. 收 Engine 回包 → 2. TransferManager 批量结算已完成 Pull（exchange(completions)）、响应远端 AcquireSource(prefix)/ReleaseSource 并清理 TTL 过期导出 → 3. Scheduler 推进 PromptLast / 排班 GPU 计算并交出本轮新 Pull/Export 逻辑意图给 TransferManager 确认物理页与异步发起 copy`。全程 `KVManager` 零加锁，且 GPU 满载（`in_flight` 满）或空闲时传输与导出均不被计算排班阻塞。
 - **控制面 Pull 触发与物理传输方向解耦**：
   - **物理 `RDMA READ`（目标端读，如 NIXL）**：`AcquireSource` 返回源页描述 → 目标端 Worker 发起 `RDMA READ` → 完成后发 `ReleaseSource` 释放源端；
-  - **物理 `RDMA WRITE`（源端写，如 Mooncake / 避开网卡读原子槽限制）**：目标端发起请求时附带已预留的目标页地址 → 源端 Worker 直接 `RDMA WRITE` 写完后当场释放 `ExportLease`/`PrefixPin` 并回执目标端（省一次 `ReleaseSource` RTT；取消时等待在途写完成再归还 `StagingPages` 防越界覆盖）。
+  - **物理 `RDMA WRITE`（源端写，如 Mooncake / 避开网卡读原子槽限制）**：目标端确认源端可用区间并由 `PendingKV` 预留目标页后附带目标地址触发源端写 → 源端 Worker 直接 `RDMA WRITE` 写完后当场释放 `ExportLease`/`PrefixPin` 并回执目标端（省一次 `ReleaseSource` RTT；取消时立即提交失败 `Completion` 通知下游并持有 `PendingKV` 至在途写结束再析构退页，防越界覆盖）。
 - **数据面薄接口与拓扑映射**：
   - 复用连续 `Layer-First` [PhysicalKVPool](../worker/kv-pool.md)（每个 HBM / 共享 DRAM 池仅注册 1 次，源端已 Demote 在共享 DRAM 的冷页也可直接参与远端传输）；
-  - 拓扑与字节偏移翻译统一收口在 C++ 控制面（首期支持同构 TP 全部架构与 `tp_shared` 任意异构 TP，未支持组合 fail-fast）；Worker 侧仅封装 4 个原语（`register_pool / transfer_batch(READ|WRITE) / poll / unregister`），可插拔对接 Mooncake / NIXL / Mock。
-- **分期落地**：**Phase T1** 落 C++ 控制面、`KVManager` 2 个小原语（`pin_prefix` / `StagingPages`）、`KVTransferService` 与进程内 Mock 闭环；**Phase T2** 接入 Worker 侧真实 RDMA 后端（Mooncake / NIXL）。
+  - 拓扑与字节偏移翻译统一收口在 C++ 控制面（首期支持同构 TP 全部架构与 `tp_shared` 任意异构 TP，未支持组合 fail-fast）；Worker 侧仅封装 4 个原语（`register_pool / submit_batch(READ|WRITE) / poll_completed / unregister`），可插拔对接 Mooncake / NIXL / Mock。
+- **分期落地**：**Phase T1** 落 C++ 控制面、`PendingKV`/`exchange()` 统一托管扩展、`KVTransferService` 与进程内 Mock 闭环；**Phase T2** 接入 Worker 侧真实 RDMA 后端（Mooncake / NIXL）。
 
 [设计总览](../README.md) · [PendingKV](../kv_manager/pending-kv.md) · [PrefixPin](../kv_manager/prefix-pin.md) · [Request 生命周期](../scheduler/request/request.md) · [物理 KV 池](../worker/kv-pool.md)

@@ -146,6 +146,22 @@ public:
         }
         return std::exchange(pages_[logical_idx - base_page_], std::move(new_pages));
     }
+    // 安装远端交接槽位（按需扩展窗口范围），返回被替换的旧物理页列表。
+    SlotPages install_slot(std::size_t logical_idx, SlotPages new_pages) {
+        if (new_pages.empty()) throw std::invalid_argument("SwaRequestKV install_slot requires non-empty pages");
+        if (pages_.empty()) {
+            base_page_ = logical_idx;
+            pages_.push_back(std::move(new_pages));
+            return {};
+        }
+        if (logical_idx < base_page_) {
+            pages_.insert(pages_.begin(), base_page_ - logical_idx, SlotPages{});
+            base_page_ = logical_idx;
+        } else if (logical_idx - base_page_ >= pages_.size()) {
+            pages_.resize(logical_idx - base_page_ + 1);
+        }
+        return std::exchange(pages_[logical_idx - base_page_], std::move(new_pages));
+    }
     SlotPages replace_restore_from(SlotPages) { throw std::logic_error("SwaRequestKV has no restore_from slot"); }
 
 private:

@@ -1,0 +1,139 @@
+syntax = "proto3";
+
+package laoyao.infer.transfer.v1;
+
+// 极简跨实例 KV 传输控制面（3 个 RPC，复用实例现有 gRPC 端口）。
+service KVTransferService {
+  // 首次建连获取并缓存对端静态拓扑、缓存组规格与各 rank 物理 KV 池描述（无锁读快照）。
+  rpc GetPeerInfo(GetPeerInfoRequest) returns (PeerTransportInfoProto);
+  // 获取源端只读页描述（export_id 热路径零控制线程跳转；prefix 按链式 BlockHash[] 经控制线程加 PrefixPin），
+  // 或在物理 RDMA WRITE 模式下触发源端执行批量写入并就地释放租约。
+  rpc AcquireSource(AcquireSourceRequest) returns (AcquireSourceResponse);
+  // 通知源端释放 PrefixPin 或推进 PromptLast 释放 RequestKV（丢包由源端 TTL 兜底）。
+  rpc ReleaseSource(ReleaseSourceRequest) returns (ReleaseSourceResponse);
+}
+
+enum TransferDirectionProto {
+  TRANSFER_DIRECTION_RDMA_READ = 0;
+  TRANSFER_DIRECTION_RDMA_WRITE = 1;
+}
+
+enum CacheGroupKindProto {
+  CACHE_GROUP_FULL = 0;
+  CACHE_GROUP_SWA = 1;
+  CACHE_GROUP_LINEAR_STATE = 2;
+}
+
+enum PoolTierProto {
+  POOL_TIER_DEVICE_HBM = 0;
+  POOL_TIER_HOST_DRAM = 1;
+}
+
+message CacheGroupSpecProto {
+  CacheGroupKindProto kind = 1;
+  uint64 window_tokens = 2;
+  uint64 checkpoint_interval = 3;
+}
+
+message PoolRegionInfoProto {
+  uint64 rank = 1;
+  uint64 dp_rank = 2;
+  uint64 pp_rank = 3;
+  uint64 cp_rank = 4;
+  uint64 tp_rank = 5;
+  uint64 global_pool_id = 6;
+  uint64 local_pool_id = 7;
+  PoolTierProto tier = 8;
+  bool tp_shared = 9;
+  uint64 bytes_per_block = 10;
+  uint64 num_blocks = 11;
+  uint64 base_addr = 12;
+  uint32 rkey = 13;
+  string transport_endpoint = 14;
+}
+
+message GetPeerInfoRequest {}
+
+message PeerTransportInfoProto {
+  string instance_id = 1;
+  string cache_namespace = 2;
+  uint64 page_size = 3;
+  uint64 dp_size = 4;
+  uint64 tp_size = 5;
+  uint64 pp_size = 6;
+  uint64 cp_size = 7;
+  TransferDirectionProto preferred_direction = 8;
+  repeated CacheGroupSpecProto groups = 9;
+  repeated PoolRegionInfoProto pools = 10;
+}
+
+message PhysicalPageProto {
+  uint64 pool_id = 1;
+  uint64 page_id = 2;
+}
+
+message ExportSlotProto {
+  uint64 group_id = 1;
+  uint64 logical_idx = 2;
+  uint64 end_tokens = 3;
+  repeated PhysicalPageProto pages = 4;
+}
+
+message SourceDescriptorProto {
+  string lease_id = 1;
+  uint64 valid_tokens = 2;
+  repeated ExportSlotProto full_slots = 3;
+  repeated ExportSlotProto tail_slots = 4;
+  repeated int32 handoff_tokens = 5;
+}
+
+message PrefixQueryProto {
+  string cache_namespace = 1;
+  uint64 page_size = 2;
+  repeated bytes block_hashes = 3;
+}
+
+message RemoteCopyOpProto {
+  TransferDirectionProto direction = 1;
+  string src_endpoint = 2;
+  uint64 src_rank = 3;
+  uint64 src_local_pool_id = 4;
+  uint64 src_base_addr = 5;
+  uint32 src_rkey = 6;
+  uint64 src_offset = 7;
+  string dst_endpoint = 8;
+  uint64 dst_rank = 9;
+  uint64 dst_local_pool_id = 10;
+  uint64 dst_base_addr = 11;
+  uint32 dst_rkey = 12;
+  uint64 dst_offset = 13;
+  uint64 num_bytes = 14;
+}
+
+message WriteTriggerProto {
+  string lease_id = 1;
+  repeated RemoteCopyOpProto ops = 2;
+}
+
+message AcquireSourceRequest {
+  oneof target {
+    string export_id = 1;
+    PrefixQueryProto prefix = 2;
+    WriteTriggerProto write_trigger = 3;
+  }
+}
+
+message AcquireSourceResponse {
+  bool found = 1;
+  SourceDescriptorProto source = 2;
+  bool write_ok = 3;
+  string error = 4;
+}
+
+message ReleaseSourceRequest {
+  string lease_id = 1;
+}
+
+message ReleaseSourceResponse {
+  bool released = 1;
+}

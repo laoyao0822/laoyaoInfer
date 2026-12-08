@@ -6,6 +6,7 @@
 #include "monitor/observer/scheduler_observer.h"
 #include "scheduler/batching/scheduling_policy.h"
 #include "scheduler/in_flight_steps.h"
+#include "scheduler/kv_transfer_coordinator.h"
 #include "scheduler/plan/step_plan.h"
 #include "scheduler/request/active_request/active_request_table.h"
 #include "scheduler/routing/dp_router.h"
@@ -14,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -26,7 +28,9 @@ class Scheduler {
 public:
     explicit Scheduler(RequestIO& request_io, SchedulerArgs args = {}, InstanceRole role = InstanceRole::Prefill,
                        KVManager* kv_manager = nullptr, SchedulerObserver* observer = nullptr,
-                       std::size_t dp_size = 1, bool enable_watermark = false);
+                       std::size_t dp_size = 1, bool enable_watermark = false,
+                       KVTransferCoordinator* transfer = nullptr);
+    void set_transfer_coordinator(KVTransferCoordinator* transfer) { transfer_ = transfer; }
     // 执行一轮调度：取件、收尾释放、多 DP 路由准入与前缀匹配，并在未满在途上限时分域选批备齐 KV 产出全局 StepPlan。
     // dp_size > 1 时必须传入与 dp_size 等长的实时 DomainLoad 快照（通常来自 InstanceMonitor::domains()）。
     [[nodiscard]] std::optional<StepPlan> step(std::span<const DomainLoad> domain_loads = {});
@@ -61,12 +65,17 @@ private:
     InstanceRole role_;
     KVManager* kv_manager_;
     SchedulerObserver* observer_ = nullptr;
+    KVTransferCoordinator* transfer_ = nullptr;
     SchedulingPolicy policy_;
     DpRouter router_;
     ActiveRequestTable active_requests_;
     InFlightSteps in_flight_;
     bool enable_watermark_ = false;
     std::unordered_set<std::string> dispatched_requests_;
+    std::unordered_set<std::string> exported_handoffs_;
+    std::unordered_set<std::string> pulling_requests_;
+    std::unordered_set<std::string> pull_done_fallback_;
+    std::unordered_map<std::string, std::vector<TokenId>> pending_handoff_tokens_;
     std::vector<std::string> pending_finished_;
     std::uint64_t next_step_id_ = 0;
 };

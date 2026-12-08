@@ -25,14 +25,12 @@ void for_each_request_slot(const RequestKV& req, Fn&& fn) {
 }  // namespace
 
 TieredMigrator::TieredMigrator(KVAllocator& allocator, PrefixManager& prefixes, PoolReserver& reserver,
-                               KVObserver* observer)
+                               std::shared_ptr<detail::PageRollbackBridge> rollback, KVObserver* observer)
     : allocator_(allocator),
       prefixes_(prefixes),
       reserver_(reserver),
       observer_(observer),
-      rollback_(std::make_shared<MigrationLease::RollbackBridge>(MigrationLease::RollbackBridge{
-          [this](std::span<const PhysicalPage> pages) { reserver_.release_pages(pages); },
-      })) {}
+      rollback_(std::move(rollback)) {}
 
 bool TieredMigrator::has_host_dram(std::span<const PhysicalPage> pages) const {
     return std::ranges::any_of(pages, [this](const PhysicalPage& p) {

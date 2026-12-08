@@ -14,12 +14,14 @@
 namespace laoyao::infer {
 
 Scheduler::Scheduler(RequestIO& request_io, SchedulerArgs args, InstanceRole role, KVManager* kv_manager,
-                     SchedulerObserver* observer, std::size_t dp_size, bool enable_watermark)
+                     SchedulerObserver* observer, std::size_t dp_size, bool enable_watermark,
+                     KVTransferCoordinator* transfer)
     : request_io_(request_io),
       args_(args),
       role_(role),
       kv_manager_(kv_manager),
       observer_(observer),
+      transfer_(transfer),
       policy_(role, args.schedule_policy),
       router_(role, args.dp_balance_policy, dp_size,
               kv_manager ? kv_manager->pool_metas() : std::span<const PoolMeta>{}),
@@ -106,11 +108,48 @@ void Scheduler::settle_migrations(std::vector<std::shared_ptr<const MigrationLea
 
 std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(std::span<const DomainLoad> domain_loads,
                                                                                bool allow_watermark) {
+    std::unordered_set<std::string> released_exports;
+    if (transfer_) {
+        for (const auto& rel : transfer_->take_released_exports()) {
+            released_exports.insert(rel.request_id);
+        }
+        for (auto& outcome : transfer_->take_pull_outcomes()) {
+            pulling_requests_.erase(outcome.request_id);
+            auto* req = active_requests_.find(outcome.request_id);
+            if (!req || req->stopping() || req->state() != RequestState::Waiting) continue;
+            if (outcome.is_handoff) {
+                if (!outcome.succeeded) {
+                    if (auto update = req->fail(); update.output) {
+                        if (observer_) observer_->on_request_failed();
+                        request_io_.enqueue_output(std::move(*update.output));
+                    }
+                    continue;
+                }
+                const auto prompt_size = req->input().prompt_token_ids.size();
+                if (!outcome.handoff_tokens.empty()) {
+                    pending_handoff_tokens_[outcome.request_id] = std::move(outcome.handoff_tokens);
+                }
+                if (observer_) observer_->on_request_admitted(prompt_size);
+                if (auto update = req->admit(prompt_size); update.output) {
+                    request_io_.enqueue_output(std::move(*update.output));
+                }
+            } else {
+                // P->P / D->P：无论远端命中还是回退本地 Prefill，均转入常规 Waiting 前缀匹配与准入流程。
+                pull_done_fallback_.insert(outcome.request_id);
+            }
+        }
+    }
+
     std::vector<std::string> released;
     std::vector<const ActiveRequest*> waiting_kv;
+    std::vector<const ActiveRequest*> waiting_pull;
     for (auto& [id, request] : active_requests_) {
         if (request.stopping()) {
             if (in_flight_.has_in_flight(id)) continue;
+            if (transfer_) {
+                if (pulling_requests_.erase(id) > 0) transfer_->cancel_pull(id);
+                if (exported_handoffs_.erase(id) > 0) transfer_->cancel_export(id);
+            }
             if (!request.finish_reason()) {
                 if (auto update = request.confirm_cancellation(); update.output) {
                     request_io_.enqueue_output(std::move(*update.output));
@@ -130,10 +169,27 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
         }
         if (role_ == InstanceRole::Prefill && request.state() == RequestState::PromptLast) {
             if (in_flight_.has_in_flight(id)) continue;
-            request_io_.enqueue_output(RequestOutput{id, {}, std::nullopt, true});
-            if (request.finish_after_handoff()) {
-                if (observer_) observer_->on_request_finished();
-                released.push_back(id);
+            if (!transfer_) {
+                request_io_.enqueue_output(RequestOutput{id, {}, std::nullopt, true});
+                if (request.finish_after_handoff()) {
+                    if (observer_) observer_->on_request_finished();
+                    released.push_back(id);
+                }
+                continue;
+            }
+            // D-Pull 两阶段防死锁：首轮冻结 RequestKV 并立刻回传 HandoffComplete(meta)，留守保页直至 ReleaseSource 或 TTL 到期。
+            if (!exported_handoffs_.contains(id)) {
+                auto meta = transfer_->export_request(id, request.generated_tokens());
+                exported_handoffs_.insert(id);
+                request_io_.enqueue_output(RequestOutput{id, {}, std::nullopt, true, std::move(meta)});
+                continue;
+            }
+            if (released_exports.contains(id)) {
+                exported_handoffs_.erase(id);
+                if (request.finish_after_handoff()) {
+                    if (observer_) observer_->on_request_finished();
+                    released.push_back(id);
+                }
             }
             continue;
         }
@@ -148,13 +204,30 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
                     released.push_back(id);
                 }
             } else if (kv_manager_) {
-                waiting_kv.push_back(&request);
+                if (transfer_ && request.input().remote_kv && !pull_done_fallback_.contains(id)) {
+                    if (!pulling_requests_.contains(id)) waiting_pull.push_back(&request);
+                } else {
+                    waiting_kv.push_back(&request);
+                }
             }
+        }
+    }
+
+    if (transfer_ && kv_manager_ && !waiting_pull.empty()) {
+        const auto pull_kv_reqs = router_.route_waiting(std::move(waiting_pull), domain_loads, *kv_manager_);
+        for (const auto& kvr : pull_kv_reqs) {
+            const auto* req = active_requests_.find(kvr.request_id);
+            const auto dp = router_.domain_of(kvr.request_id).value_or(0);
+            transfer_->submit_pull(kvr.request_id, *req->input().remote_kv, req->input().prompt_token_ids,
+                                   kvr.allowed_pools, router_.target_pools(dp));
+            pulling_requests_.insert(kvr.request_id);
         }
     }
 
     for (const auto& id : released) {
         router_.unbind(id);
+        pull_done_fallback_.erase(id);
+        pending_handoff_tokens_.erase(id);
         if (dispatched_requests_.erase(id) > 0) pending_finished_.push_back(id);
     }
 
@@ -173,6 +246,7 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
             const auto prompt_size = request->input().prompt_token_ids.size();
             const auto matched = batch.grants[i].matched_tokens;
             if (role_ == InstanceRole::Prefill) {
+                pull_done_fallback_.erase(kv_requests[i].request_id);
                 // 全量命中时保留最后 1 个 token，确保 Prefill 末块能采样出首 token。
                 const auto ready = prompt_size == 0 ? 0 : std::min(matched, prompt_size - 1);
                 if (observer_) observer_->on_request_admitted(prompt_size);
@@ -180,6 +254,7 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
                     request_io_.enqueue_output(std::move(*update.output));
                 }
             } else if (matched == prompt_size) {
+                pull_done_fallback_.erase(kv_requests[i].request_id);
                 if (observer_) observer_->on_request_admitted(prompt_size);
                 if (auto update = request->admit(prompt_size); update.output) {
                     request_io_.enqueue_output(std::move(*update.output));
@@ -250,7 +325,12 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id,
             if (role_ == InstanceRole::Prefill) {
                 (void)request->begin_prefill();
             } else {
-                (void)request->begin_decode();
+                std::vector<TokenId> handoff;
+                if (auto it = pending_handoff_tokens_.find(input.request_id); it != pending_handoff_tokens_.end()) {
+                    handoff = std::move(it->second);
+                    pending_handoff_tokens_.erase(it);
+                }
+                (void)request->begin_decode(handoff);
             }
         }
     }
@@ -280,7 +360,7 @@ SchedulerLoad Scheduler::load() const {
     for (const auto& [id, req] : active_requests_) {
         if (req.state() == RequestState::Waiting) {
             ++out.waiting_requests;
-        } else {
+        } else if (req.state() != RequestState::PromptLast) {
             const auto dp = router_.domain_of(id).value_or(0);
             ++out.domain_activity[dp].first;
             out.domain_activity[dp].second += req.input().prompt_token_ids.size() + req.generated_tokens().size();

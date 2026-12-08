@@ -93,6 +93,19 @@ public:
     SlotPages replace_slot(std::size_t, SlotPages) {
         throw std::logic_error("LinearStateRequestKV prefix promotion uses replace_restore_from");
     }
+    // 安装远端交接的活工作槽（同时清空不再需要的只读初态 restore_from），返回待归还的旧物理页。
+    SlotPages install_slot(std::size_t logical_idx, SlotPages new_pages) {
+        if (logical_idx != 0 || new_pages.empty()) {
+            throw std::invalid_argument("LinearStateRequestKV install_slot requires logical_idx == 0 and non-empty pages");
+        }
+        SlotPages replaced = std::exchange(slot_, std::move(new_pages));
+        if (!restore_from_.empty()) {
+            replaced.insert(replaced.end(), restore_from_.begin(), restore_from_.end());
+            restore_from_.clear();
+            restore_end_ = 0;
+        }
+        return replaced;
+    }
     SlotPages replace_restore_from(SlotPages new_pages) {
         if (restore_from_.empty() || new_pages.empty()) {
             throw std::logic_error("LinearStateRequestKV replace_restore_from requires existing restore_from");

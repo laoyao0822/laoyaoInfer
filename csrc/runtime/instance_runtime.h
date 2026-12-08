@@ -3,6 +3,7 @@
 #include "config/server_args.h"
 #include "engine/engine.h"
 #include "kv_manager/kv_manager.h"
+#include "kv_transfer/transfer_manager.h"
 #include "monitor/instance_monitor.h"
 #include "monitor/monitor_http_server.h"
 #include "runtime/wakeup_signal.h"
@@ -29,6 +30,13 @@ public:
     InstanceRuntime(const InstanceRuntime&) = delete;
     InstanceRuntime& operator=(const InstanceRuntime&) = delete;
 
+    // 启用跨实例 KV 传输（需在 start() 前调用）：start_engine() 建池后自动装配 TransferManager 并复用 gRPC 端口。
+    void enable_kv_transfer(std::string instance_id, std::shared_ptr<TransportBackend> transport,
+                            TransferManagerConfig config = {}, std::string transport_endpoint = {});
+    // 手动挂载已构造的 TransferManager（用于无 Engine 的轻量测试实例）。
+    void attach_transfer_manager(std::unique_ptr<TransferManager> transfer);
+    [[nodiscard]] std::function<void()> wakeup_callback() { return [this] { wakeup_.notify(); }; }
+
     // 仅完成 Engine 启动握手与 KVManager/Scheduler 装配（幂等；不启动 gRPC 与监控监听）。
     void start_engine();
     // 启动实例（若有 Engine 先握手建池，再启动 gRPC 收发服务与可选旁路监控 HTTP 服务）。
@@ -42,6 +50,8 @@ public:
     const Scheduler& scheduler() const { return *scheduler_; }
     const Engine* engine() const { return engine_.get(); }
     const KVManager* kv_manager() const { return kv_manager_; }
+    TransferManager* transfer_manager() { return transfer_manager_.get(); }
+    const TransferManager* transfer_manager() const { return transfer_manager_.get(); }
     const InstanceMonitor& monitor() const { return monitor_; }
     [[nodiscard]] int monitor_port() const { return monitor_http_ ? monitor_http_->bound_port() : 0; }
 
@@ -50,6 +60,13 @@ private:
     bool stop_if_unhealthy();
     bool drive_once();
     void sync_monitor();
+
+    struct PendingTransferSpec {
+        std::string instance_id;
+        std::shared_ptr<TransportBackend> transport;
+        TransferManagerConfig config;
+        std::string transport_endpoint;
+    };
 
     ServerArgs args_;
     WakeupSignal wakeup_;
@@ -60,6 +77,9 @@ private:
     std::unique_ptr<Engine> engine_;
     std::unique_ptr<KVManager> owned_kv_manager_;
     KVManager* kv_manager_ = nullptr;
+    std::optional<PendingTransferSpec> pending_transfer_;
+    std::unique_ptr<TransferManager> transfer_manager_;
+    bool transfer_service_registered_ = false;
     std::optional<Scheduler> scheduler_;
     std::uint64_t next_cleanup_step_id_ = 1;
 };

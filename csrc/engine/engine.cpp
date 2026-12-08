@@ -29,6 +29,9 @@ KVLayout Engine::start() {
 
     const auto specs = channel_->handshake_probe();
     auto built = KVPoolBuilder::build(topology_, cache_namespace_, specs);
+    bindings_ = built.bindings;
+    worker_plans_ = built.worker_plans;
+    group_specs_ = std::move(built.group_specs);
 
     std::vector<std::unique_ptr<StepPlanner>> planners;
     if (planner_factory_) {

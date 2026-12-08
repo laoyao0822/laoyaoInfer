@@ -2,6 +2,7 @@
 
 #include "kv_manager/kv_allocator/kv_allocator.h"
 #include "kv_manager/kv_layout.h"
+#include "kv_manager/kv_lease/page_rollback.h"
 #include "kv_manager/kv_lease/pending_kv.h"
 #include "kv_manager/pool_reserver.h"
 #include "kv_manager/prefix_manager/prefix_manager.h"
@@ -32,6 +33,10 @@ public:
     // 按实例 KV 布局初始化前缀索引、多级物理池及内部协作者；observer 留空时零监控开销。
     explicit KVManager(KVLayout layout, KVObserver* observer = nullptr);
     [[nodiscard]] std::size_t page_size() const { return empty_chain_.page_size(); }
+    [[nodiscard]] const std::string& cache_namespace() const { return cache_namespace_; }
+    [[nodiscard]] std::span<const CacheGroup> groups() const { return prefixes_.groups(); }
+    // 计算给定 token 序列的链式逻辑页哈希（纯只读，不修改请求表）。
+    [[nodiscard]] std::vector<BlockHash> block_hashes(std::span<const std::int32_t> token_ids) const;
     // 控制线程读取容量快照，数组下标即 PoolId。
     [[nodiscard]] std::vector<PoolCapacity> capacities() const { return allocator_.capacities(); }
     // 读取各物理池静态元信息（PoolTier、所属域、配对降级池与 TP 共享标记）。
@@ -70,6 +75,7 @@ private:
     void trim_request(RequestKV& req, std::size_t confirmed_tokens);
     void release_request(const std::string& request_id);
 
+    std::string cache_namespace_;
     const BlockHashChain empty_chain_;
     KVAllocator allocator_;
     PrefixManager prefixes_;
@@ -79,8 +85,9 @@ private:
     std::shared_ptr<PendingKV::Producers> producers_ = std::make_shared<PendingKV::Producers>();
     std::uint64_t next_production_id_ = 1;
     KVObserver* observer_ = nullptr;
-    // 置于最后声明以便 ~KVManager() 优先销毁 migrator_ 失效 RollbackBridge 弱引用，确保外层租约晚于实例销毁时绝不悬空；
-    // 未配置 HostDRAM 池时保持 nullopt，对纯 HBM 实例零开销。
+    // 置于最后声明以便 ~KVManager() 优先销毁弱引用桥接，确保外层 PendingKV/MigrationLease 晚于实例销毁时绝不悬空；
+    // 未配置 HostDRAM 池时 migrator_ 保持 nullopt，对纯 HBM 实例零开销。
+    std::shared_ptr<detail::PageRollbackBridge> page_rollback_;
     std::optional<TieredMigrator> migrator_;
 };
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kv_manager/kv_lease/page_rollback.h"
 #include "kv_manager/kv_lease/prefix_pin.h"
 
 #include <cstddef>
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace laoyao::infer {
@@ -28,6 +30,8 @@ public:
         std::size_t group_id;
         std::size_t end;
         std::span<const std::size_t> after{};  // 本次申请中用作输入的前置目标下标。
+        // true = 发布进 PrefixManager（全局去重）；false = 请求独占槽（如 P->D 未满尾页 / KDA 活槽，不入全局索引）。
+        bool publish = true;
     };
 
     struct Segment {
@@ -50,12 +54,18 @@ public:
     std::size_t size() const { return parts_.size(); }
     // 只有首次登记该段的租约可以交回它的生产结果。
     bool produces(std::size_t i) const { return parts_[i].produces; }
+    // 是否在结算时发布进 PrefixManager（false 表示安装到请求独占槽）。
+    bool publishes(std::size_t i) const { return parts_[i].publish; }
+    // 当申请开启 allocate_targets 且 produces(i) == true 时，返回由本租约 RAII 托管的目标物理页。
+    std::span<const PhysicalPage> dst_pages(std::size_t i) const { return parts_[i].allocated_pages; }
 
 private:
     friend class KVManager;
     struct Part {
         std::shared_ptr<Segment> segment;
-        bool produces;
+        bool produces = false;
+        bool publish = true;
+        std::vector<PhysicalPage> allocated_pages{};
     };
     struct Producers {
         std::map<PrefixKey, std::shared_ptr<Segment>> by_key;
@@ -68,7 +78,9 @@ private:
     // 交付就绪 pin 或结束失败的生产，同时归还输入和生产登记。
     static void finish(Segment& segment, Producers* producers, PrefixPin pin = {});
 
+    std::string request_id_;
     std::weak_ptr<Producers> producers_;  // 租约可比实例活得更久。
+    std::weak_ptr<detail::PageRollbackBridge> rollback_;
     std::shared_ptr<const PrefixPin> prefix_;  // 在途任务持有租约期间，匹配到的输入仍可读。
     std::vector<Part> parts_;
 };

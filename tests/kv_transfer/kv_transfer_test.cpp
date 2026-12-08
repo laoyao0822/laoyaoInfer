@@ -1,0 +1,630 @@
+#include "../scheduler/check.h"
+#include "engine/worker_channel/in_process_worker_channel.h"
+#include "kv_transfer/mock_transport.h"
+#include "kv_transfer/transfer_planner.h"
+#include "request_service.grpc.pb.h"
+#include "runtime/instance_runtime.h"
+
+#include <grpcpp/client_context.h>
+#include <grpcpp/create_channel.h>
+#include <grpcpp/security/credentials.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+using namespace laoyao::infer;
+using namespace std::chrono_literals;
+
+namespace {
+
+namespace wire = v1;
+
+template <class Pred>
+bool wait_until(Pred&& pred, std::chrono::milliseconds timeout = 4000ms) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(2ms);
+    }
+    return pred();
+}
+
+// 确定性字节填充（用于端到端逐字节验证跨实例 KV 数据完整性）。
+std::vector<std::byte> make_pattern(std::uint8_t tag, std::size_t bytes) {
+    std::vector<std::byte> buf(bytes);
+    for (std::size_t i = 0; i < bytes; ++i) {
+        buf[i] = static_cast<std::byte>((tag * 37u + i * 13u) & 0xFFu);
+    }
+    return buf;
+}
+
+// 单个带真实内存页池与 InProcessWorkerChannel 的测试节点容器。
+struct MockNode {
+    std::size_t page_size = 4;
+    std::size_t block_bytes = 64;
+    std::shared_ptr<InProcessMockTransport> transport;
+    std::unique_ptr<InstanceRuntime> runtime;
+    std::thread loop;
+    int port = 0;
+    std::string address;
+
+    // 模拟各本地池物理字节缓冲区：local_pool_id -> contiguous slab
+    std::unordered_map<PoolId, std::vector<std::byte>> slabs;
+    // 追踪各请求已同步到 Worker 侧的本地块表（用于读写字节级校验）。
+    std::mutex worker_mutex;
+    std::unordered_map<std::string, std::vector<PageId>> full_pages;
+    std::unordered_map<std::string, PageId> kda_slot;
+    std::unordered_map<std::string, std::vector<std::size_t>> compute_begins;
+    std::atomic<bool> data_mismatch{false};
+
+    ~MockNode() { stop(); }
+
+    void stop() {
+        if (runtime) runtime->stop();
+        if (loop.joinable()) loop.join();
+    }
+
+    std::byte* block_ptr(PoolId local_pool, PageId page_id) {
+        return slabs.at(local_pool).data() + page_id * block_bytes;
+    }
+};
+
+std::unique_ptr<MockNode> start_node(std::string id, InstanceRole role,
+                                     std::shared_ptr<MockTransportFabric> fabric, TransferDirection direction,
+                                     bool with_kda, std::chrono::milliseconds ttl = 30000ms) {
+    auto node = std::make_unique<MockNode>();
+    node->page_size = 4;
+    node->block_bytes = 64;
+
+    std::vector<CacheGroupSpec> groups{{.kind = CacheGroupKind::Full}};
+    std::vector<LocalPoolSpec> pools{{0, 32, {0}, PoolTier::DeviceHBM, false, node->block_bytes}};
+    if (with_kda) {
+        groups.push_back({.kind = CacheGroupKind::LinearState, .checkpoint_interval = 8});
+        pools.push_back({1, 16, {1}, PoolTier::DeviceHBM, false, node->block_bytes});
+    }
+    std::vector<WorkerSpec> specs{{0, node->page_size, groups, pools}};
+
+    auto channel = std::make_unique<InProcessWorkerChannel>(specs);
+    auto* raw_channel = channel.get();
+    auto* raw_node = node.get();
+
+    raw_channel->set_dispatch_handler([raw_channel, raw_node, role](std::span<const ExecutionPlan> plans) {
+        for (const auto& plan : plans) {
+            if (plan.kind == ExecutionKind::Cleanup) {
+                std::lock_guard lock(raw_node->worker_mutex);
+                for (const auto& rid : plan.finished_request_ids) {
+                    raw_node->full_pages.erase(rid);
+                    raw_node->kda_slot.erase(rid);
+                }
+                continue;
+            }
+            if (plan.new_requests.empty() && plan.cached_requests.empty()) continue;
+
+            auto handle_item = [&](const std::string& req_id, std::size_t begin, std::size_t end, bool sample,
+                                   bool is_new, std::span<const GroupSlotDelta> slots, WorkerOutput& out) {
+                std::lock_guard lock(raw_node->worker_mutex);
+                raw_node->compute_begins[req_id].push_back(begin);
+                // 应用增量块表。
+                for (const auto& delta : slots) {
+                    if (const auto* full = std::get_if<FullSlotDelta>(&delta.payload)) {
+                        auto& pages = raw_node->full_pages[req_id];
+                        pages.insert(pages.end(), full->appended_pages.begin(), full->appended_pages.end());
+                    } else if (const auto* lin = std::get_if<LinearStateDelta>(&delta.payload)) {
+                        if (lin->working_slot) raw_node->kda_slot[req_id] = *lin->working_slot;
+                    }
+                }
+
+                // Prefill：若有前缀命中（begin > 0），先逐字节校验前序已拉取/复用页的数据完整性；再写入本步新算页图案。
+                if (role == InstanceRole::Prefill) {
+                    const auto& pages = raw_node->full_pages[req_id];
+                    const auto first_page = begin / raw_node->page_size;
+                    for (std::size_t p = 0; p < first_page && p < pages.size(); ++p) {
+                        const auto expected = make_pattern(static_cast<std::uint8_t>(10 + p), raw_node->block_bytes);
+                        if (std::memcmp(raw_node->block_ptr(0, pages[p]), expected.data(), raw_node->block_bytes) !=
+                            0) {
+                            raw_node->data_mismatch.store(true);
+                        }
+                    }
+                    const auto last_page = (end - 1) / raw_node->page_size;
+                    for (std::size_t p = first_page; p <= last_page && p < pages.size(); ++p) {
+                        const auto pat = make_pattern(static_cast<std::uint8_t>(10 + p), raw_node->block_bytes);
+                        std::memcpy(raw_node->block_ptr(0, pages[p]), pat.data(), raw_node->block_bytes);
+                    }
+                    if (auto kit = raw_node->kda_slot.find(req_id); kit != raw_node->kda_slot.end()) {
+                        const auto pat = make_pattern(99, raw_node->block_bytes);
+                        std::memcpy(raw_node->block_ptr(1, kit->second), pat.data(), raw_node->block_bytes);
+                    }
+                } else {
+                    // Decode：首步校验从 P 拉来的全部 prompt 页（覆盖 [0, begin)，含未满尾页）与 KDA 活槽字节完全一致；
+                    // 每步解码将当前写入页写入确定性图案（供 D->P 多轮回传校验）。
+                    const auto& pages = raw_node->full_pages[req_id];
+                    if (is_new) {
+                        const auto prompt_pages = (begin + raw_node->page_size - 1) / raw_node->page_size;
+                        for (std::size_t p = 0; p < prompt_pages && p < pages.size(); ++p) {
+                            const auto expected = make_pattern(static_cast<std::uint8_t>(10 + p), raw_node->block_bytes);
+                            if (std::memcmp(raw_node->block_ptr(0, pages[p]), expected.data(), raw_node->block_bytes) !=
+                                0) {
+                                raw_node->data_mismatch.store(true);
+                            }
+                        }
+                        if (auto kit = raw_node->kda_slot.find(req_id); kit != raw_node->kda_slot.end()) {
+                            const auto expected = make_pattern(99, raw_node->block_bytes);
+                            if (std::memcmp(raw_node->block_ptr(1, kit->second), expected.data(),
+                                            raw_node->block_bytes) != 0) {
+                                raw_node->data_mismatch.store(true);
+                            }
+                        }
+                    }
+                    const auto cur_page = (end - 1) / raw_node->page_size;
+                    if (cur_page < pages.size()) {
+                        const auto pat = make_pattern(static_cast<std::uint8_t>(10 + cur_page), raw_node->block_bytes);
+                        std::memcpy(raw_node->block_ptr(0, pages[cur_page]), pat.data(), raw_node->block_bytes);
+                    }
+                }
+
+                std::vector<TokenId> tokens;
+                if (sample) tokens.push_back(static_cast<TokenId>(1000 + end));
+                out.items.push_back(WorkerItemOutput{req_id, end, std::move(tokens), false});
+            };
+
+            WorkerOutput out;
+            out.step_id = plan.step_id;
+            out.rank = plan.rank;
+            for (const auto& req : plan.new_requests) {
+                handle_item(req.request_id, req.begin, req.end, req.sample, true, req.slots, out);
+            }
+            for (const auto& req : plan.cached_requests) {
+                handle_item(req.request_id, req.begin, req.end, req.sample, false, req.slot_deltas, out);
+            }
+            raw_channel->push_output(std::move(out));
+        }
+    });
+
+    ServerArgs args;
+    args.listen_address = "127.0.0.1:0";
+    args.role = role;
+    args.scheduler.max_batch_size = 8;
+    args.scheduler.max_batch_tokens = 64;
+    args.scheduler.chunked_prefill_size = 64;
+
+    node->transport = std::make_shared<InProcessMockTransport>(std::move(fabric), id);
+    node->runtime = std::make_unique<InstanceRuntime>(args, std::move(channel), "test-ns");
+    TransferManagerConfig cfg;
+    cfg.direction = direction;
+    cfg.export_ttl = ttl;
+    node->runtime->enable_kv_transfer(id, node->transport, cfg, id);
+
+    CHECK(node->runtime->start(&node->port));
+    node->address = "127.0.0.1:" + std::to_string(node->port);
+
+    // 为本实例全部本地物理池分配内存并向 TransportBackend 注册。
+    for (const auto& region : node->runtime->transfer_manager()->local_info().pools) {
+        auto& slab = node->slabs[region.local_pool_id];
+        slab.assign(region.num_blocks * region.bytes_per_block, std::byte{0});
+        node->transport->register_pool(region, slab.data(), slab.size());
+    }
+
+    node->loop = std::thread([r = node->runtime.get()] { r->run(); });
+    return node;
+}
+
+struct RpcOutcome {
+    std::vector<TokenId> tokens;
+    bool handoff_complete = false;
+    std::string handoff_source;
+    std::string handoff_export_id;
+    std::optional<wire::FinishReason> finish_reason;
+    bool grpc_ok = false;
+};
+
+RpcOutcome run_grpc_request(const std::string& addr, const std::string& req_id, std::span<const TokenId> prompt,
+                            std::size_t max_new_tokens, wire::Stage stage,
+                            std::optional<RemoteKVHint> hint = std::nullopt) {
+    auto ch = grpc::CreateChannel(addr, grpc::InsecureChannelCredentials());
+    auto stub = wire::RequestService::NewStub(ch);
+    grpc::ClientContext ctx;
+    ctx.set_deadline(std::chrono::system_clock::now() + 5s);
+    auto stream = stub->Run(&ctx);
+
+    wire::RequestCommand cmd;
+    auto* sub = cmd.mutable_submit();
+    sub->set_request_id(req_id);
+    for (const auto t : prompt) sub->add_prompt_token_ids(t);
+    sub->set_max_new_tokens(max_new_tokens);
+    sub->set_entry_stage(stage);
+    if (hint) {
+        auto* rk = sub->mutable_remote_kv();
+        rk->set_source_address(hint->source_address);
+        rk->set_export_id(hint->export_id);
+        rk->set_mode(hint->mode == RemoteKVHint::Mode::RequestHandoff ? wire::RemoteKVHint::MODE_REQUEST_HANDOFF
+                                                                      : wire::RemoteKVHint::MODE_PREFIX_PULL);
+    }
+    CHECK(stream->Write(cmd));
+    CHECK(stream->WritesDone());
+
+    RpcOutcome out;
+    wire::RequestEvent ev;
+    while (stream->Read(&ev)) {
+        for (const auto t : ev.new_token_ids()) out.tokens.push_back(t);
+        if (ev.has_handoff_complete()) {
+            out.handoff_complete = true;
+            out.handoff_source = ev.handoff_complete().source_address();
+            out.handoff_export_id = ev.handoff_complete().export_id();
+        } else if (ev.has_finish_reason()) {
+            out.finish_reason = ev.finish_reason();
+        }
+    }
+    out.grpc_ok = stream->Finish().ok();
+    return out;
+}
+
+// 1. 验证 KVManager::exchange() 统一托管 PendingKV 目标页（含 publish=false 尾槽、OOM 原子性、RAII 退页）及无状态 page_hashes 锁前缀。
+void test_kv_manager_unified_exchange_pending_kv() {
+    KVLayout layout{
+        .page_size = 4,
+        .cache_namespace = "unit-ns",
+        .groups = {CacheGroup::full()},
+        .pool_sizes = {6},
+        .group_pools = {{0}},
+        .pool_metas = {{.tier = PoolTier::DeviceHBM, .domain_id = 0}},
+    };
+    KVManager kv(std::move(layout));
+    CHECK(kv.capacities()[0].free == 6);
+
+    const std::vector<TokenId> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    const std::vector<PendingKV::Target> targets{{0, 4}, {0, 8}, {0, 10, {}, /*publish=*/false}};
+
+    // 1) 开启 allocate_targets 申请 3 页，不结算直接释放请求与租约 -> RAII 全量退还。
+    {
+        const kv::Request req{.request_id = "r-abort", .token_ids = prompt, .targets = targets, .allocate_targets = true};
+        auto grant = kv.exchange({&req, 1}).grants[0];
+        CHECK(grant.pending && grant.pending->size() == 3);
+        CHECK(grant.pending->dst_pages(0).size() == 1 && grant.pending->dst_pages(2).size() == 1);
+        CHECK(grant.pending->publishes(0) && !grant.pending->publishes(2));
+        CHECK(kv.capacities()[0].free == 3);
+        grant = {};
+        const std::string rel = "r-abort";
+        (void)kv.exchange({}, {}, {&rel, 1});
+    }
+    CHECK(kv.capacities()[0].free == 6);
+
+    // 2) 正常结算 2 满页 + 1 尾页：满页发布进 PrefixManager，尾页挂入 RequestKV；释放租约后引用精确无泄漏。
+    {
+        const kv::Request req{.request_id = "r-ok", .token_ids = prompt, .targets = targets, .allocate_targets = true};
+        auto lease = kv.exchange({&req, 1}).grants[0].pending;
+        CHECK(lease && kv.capacities()[0].free == 3);
+        const std::vector<KVManager::Completion> comps{
+            KVManager::Completion::succeed(lease, 0),
+            KVManager::Completion::succeed(lease, 1),
+            KVManager::Completion::succeed(lease, 2),
+        };
+        const auto res = kv.exchange({}, comps);
+        CHECK(res.accepted[0] && res.accepted[1] && res.accepted[2]);
+        // 清理 RequestKV 侧旧 pending 与局部 lease 后：2 满页在 PrefixManager + RequestKV，1 尾页在 RequestKV，共占 3 页。
+        const kv::Request sync_req{.request_id = "r-ok", .token_ids = prompt};
+        (void)kv.exchange({&sync_req, 1});
+        lease.reset();
+        CHECK(kv.capacities()[0].free == 3);
+        CHECK(kv.find_request("r-ok")->confirmed_tokens == 10);
+        CHECK(kv.find_request("r-ok")->groups[0].slot_count() == 3);
+    }
+    // 退出请求 r-ok：未发布尾页立即归还（free = 4），2 满页仍留在 PrefixManager。
+    const std::string rel = "r-ok";
+    (void)kv.exchange({}, {}, {&rel, 1});
+    CHECK(kv.capacities()[0].free == 4);
+
+    // 3) 通过 exchange(page_hashes) 做无状态只读锁前缀（零重算哈希、不污染 requests_），并阻止淘汰。
+    const auto hashes = kv.block_hashes(prompt);
+    CHECK(hashes.size() == 2);
+    {
+        const kv::Request pin_req{.page_hashes = hashes};
+        auto grant = kv.exchange({&pin_req, 1}).grants[0];
+        CHECK(grant.matched_tokens == 8 && grant.pin && grant.pin->size() == 2);
+        CHECK(kv.find_request("") == nullptr);
+        // 已被 pin，尝试申请 5 页（需淘汰这 2 页）应 OOM 返回空 pending 且零副作用。
+        const std::vector<TokenId> other(20, 42);
+        const std::vector<PendingKV::Target> need5{{0, 4}, {0, 8}, {0, 12}, {0, 16}, {0, 20}};
+        const kv::Request oom_req{.request_id = "oom", .token_ids = other, .targets = need5, .allocate_targets = true};
+        CHECK(kv.exchange({&oom_req, 1}).grants[0].pending == nullptr);
+        CHECK(kv.capacities()[0].free == 4);
+    }
+    // PrefixPin 析构后恢复可淘汰：申请 6 页通过淘汰全部成功，退出后完整归还全部 6 页。
+    {
+        const std::vector<TokenId> other(24, 99);
+        const std::vector<PendingKV::Target> need6{{0, 4}, {0, 8}, {0, 12}, {0, 16}, {0, 20}, {0, 24}};
+        const kv::Request all_req{.request_id = "all6", .token_ids = other, .targets = need6, .allocate_targets = true};
+        auto lease = kv.exchange({&all_req, 1}).grants[0].pending;
+        CHECK(lease && kv.capacities()[0].free == 0);
+        lease.reset();
+        const std::string rel_all = "all6";
+        (void)kv.exchange({}, {}, {&rel_all, 1});
+    }
+    CHECK(kv.capacities()[0].free == 6);
+
+    // 4) 混传 request_id 与 page_hashes 必须 fail-fast。
+    bool threw = false;
+    try {
+        const kv::Request bad{.request_id = "mix", .page_hashes = hashes};
+        (void)kv.exchange({&bad, 1});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+// 2. 验证 TransferPlanner：同构 TP、tp_shared 异构 TP 与非法组合 fail-fast。
+void test_transfer_planner_topologies_and_fail_fast() {
+    auto make_info = [](std::size_t tp_size, bool tp_shared, std::size_t page_size = 16,
+                        std::string ns = "ns", std::size_t block_bytes = 1024) {
+        PeerTransportInfo info;
+        info.instance_id = "inst-tp" + std::to_string(tp_size);
+        info.cache_namespace = std::move(ns);
+        info.page_size = page_size;
+        info.tp_size = tp_size;
+        info.groups = {{.kind = CacheGroupKind::Full}};
+        for (std::size_t tp = 0; tp < tp_size; ++tp) {
+            info.pools.push_back(PoolRegionInfo{
+                .rank = tp,
+                .tp_rank = tp,
+                .global_pool_id = 0,
+                .local_pool_id = 0,
+                .tier = PoolTier::DeviceHBM,
+                .tp_shared = tp_shared,
+                .bytes_per_block = block_bytes,
+                .num_blocks = 16,
+                .transport_endpoint = info.instance_id,
+            });
+        }
+        return info;
+    };
+
+    const PageCopyPair pairs[1] = {{0, 3, 0, 7}};
+
+    // 同构 TP=2（非共享 GQA/KDA）：rank 0->0、1->1。
+    {
+        const auto ops = TransferPlanner::plan(make_info(2, false), make_info(2, false), pairs,
+                                               TransferDirection::RdmaRead);
+        CHECK(ops.size() == 2);
+        CHECK(ops[0].src_rank == 0 && ops[0].dst_rank == 0 && ops[0].src_offset == 3 * 1024 &&
+              ops[0].dst_offset == 7 * 1024 && ops[0].num_bytes == 1024);
+        CHECK(ops[1].src_rank == 1 && ops[1].dst_rank == 1);
+    }
+
+    // 异构 TP=4 -> TP=2（tp_shared == true，如 MLA）：按 dst_tp % src_tp 均衡映射到源 rank 0, 1。
+    {
+        const auto ops = TransferPlanner::plan(make_info(4, true), make_info(2, true), pairs,
+                                               TransferDirection::RdmaWrite);
+        CHECK(ops.size() == 2);
+        CHECK(ops[0].direction == TransferDirection::RdmaWrite && ops[0].src_rank == 0 && ops[0].dst_rank == 0);
+        CHECK(ops[1].direction == TransferDirection::RdmaWrite && ops[1].src_rank == 1 && ops[1].dst_rank == 1);
+    }
+
+    // 异构 TP=4 -> TP=2 但 tp_shared == false：必须 fail-fast 抛异常。
+    {
+        bool threw = false;
+        try {
+            (void)TransferPlanner::plan(make_info(4, false), make_info(2, false), pairs, TransferDirection::RdmaRead);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // 命名空间 / page_size 不匹配：必须 fail-fast 抛异常。
+    {
+        bool threw_ns = false;
+        try {
+            (void)TransferPlanner::plan(make_info(1, false, 16, "ns-a"), make_info(1, false, 16, "ns-b"), pairs,
+                                        TransferDirection::RdmaRead);
+        } catch (const std::invalid_argument&) {
+            threw_ns = true;
+        }
+        CHECK(threw_ns);
+
+        bool threw_ps = false;
+        try {
+            (void)TransferPlanner::plan(make_info(1, false, 16), make_info(1, false, 32), pairs,
+                                        TransferDirection::RdmaRead);
+        } catch (const std::invalid_argument&) {
+            threw_ps = true;
+        }
+        CHECK(threw_ps);
+    }
+}
+
+// 3. 端到端 P->D（含未满尾页 + KDA 活槽 + handoff_tokens + PromptLast 保页/释放），分别验证 RDMA READ 与 RDMA WRITE。
+void test_e2e_pd_handoff(TransferDirection direction) {
+    auto fabric = std::make_shared<MockTransportFabric>();
+    auto p = start_node("prefill-0", InstanceRole::Prefill, fabric, direction, /*with_kda=*/true);
+    auto d = start_node("decode-0", InstanceRole::Decode, fabric, direction, /*with_kda=*/true);
+
+    // 10 tokens / page_size=4 => 2 满页 + 2-token 尾页 + 1 个 KDA 活工作槽。
+    const std::vector<TokenId> prompt{11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+    const auto p_res = run_grpc_request(p->address, "req-pd", prompt, /*max_new_tokens=*/4, wire::STAGE_PREFILL);
+    CHECK(p_res.grpc_ok);
+    CHECK(p_res.handoff_complete);
+    CHECK(p_res.tokens.size() == 1 && p_res.tokens[0] == 1010);  // P 末块采样首 token
+    CHECK(p_res.handoff_source == p->address && !p_res.handoff_export_id.empty());
+
+    // PromptLast 两阶段验证：已发 HandoffComplete，但 P 仍保页且计算负载为 0。
+    CHECK(p->runtime->transfer_manager()->active_export_count() == 1);
+    CHECK(p->runtime->scheduler().active_request_count() == 1);
+    CHECK(p->runtime->scheduler().load().domain_activity[0].first == 0);
+
+    // Gateway 将请求路由到 D（携带 RemoteKVHint::RequestHandoff）。
+    const RemoteKVHint hint{p_res.handoff_source, p_res.handoff_export_id, RemoteKVHint::Mode::RequestHandoff};
+    const auto d_res =
+        run_grpc_request(d->address, "req-pd", prompt, /*max_new_tokens=*/4, wire::STAGE_DECODE, hint);
+    CHECK(d_res.grpc_ok);
+    CHECK(d_res.finish_reason == wire::FINISH_LENGTH);
+    // P 已采样 1 个 token，D 经 begin_decode(handoff_tokens) 恢复历史，仅继续生成剩余 3 个 token（不重复发首 token）。
+    CHECK(d_res.tokens.size() == 3);
+    CHECK(d_res.tokens[0] == 1011 && d_res.tokens[1] == 1012 && d_res.tokens[2] == 1013);
+    // 逐字节数据完整性校验（2 满页 + 1 尾页 + KDA 活槽全部匹配）。
+    CHECK(!d->data_mismatch.load());
+
+    // 验证物理传输方向确实按配置在目标端（READ）或源端（WRITE）执行。
+    if (direction == TransferDirection::RdmaRead) {
+        CHECK(d->transport->read_batches_executed() == 1);
+        CHECK(p->transport->write_batches_executed() == 0);
+    } else {
+        CHECK(p->transport->write_batches_executed() == 1);
+        CHECK(d->transport->read_batches_executed() == 0);
+    }
+
+    // 验证 P 已收到 ReleaseSource（或 WRITE 写完自动释放）并退出 PromptLast、归还独占尾页与 KDA 活槽。
+    CHECK(wait_until([&] {
+        return p->runtime->transfer_manager()->active_export_count() == 0 &&
+               p->runtime->scheduler().active_request_count() == 0;
+    }));
+    // Full 满页 2 页仍保留在 P 的 PrefixManager 中，尾页与 KDA 槽已全部释放回自由池。
+    CHECK(p->runtime->kv_manager()->capacities()[0].free == 32 - 2);
+    CHECK(p->runtime->kv_manager()->capacities()[1].free == 16);
+}
+
+// 4. 验证 PromptLast TTL 自动回收 + P->D 拉取失败 fail-fast（零页泄漏）。
+void test_e2e_pd_ttl_reclaim_and_fail_fast() {
+    auto fabric = std::make_shared<MockTransportFabric>();
+    auto p = start_node("prefill-ttl", InstanceRole::Prefill, fabric, TransferDirection::RdmaRead, /*with_kda=*/true,
+                        /*ttl=*/80ms);
+    auto d = start_node("decode-fail", InstanceRole::Decode, fabric, TransferDirection::RdmaRead, /*with_kda=*/true);
+
+    const std::vector<TokenId> prompt{1, 2, 3, 4, 5, 6};
+    const auto p_res = run_grpc_request(p->address, "req-ttl", prompt, 4, wire::STAGE_PREFILL);
+    CHECK(p_res.grpc_ok && p_res.handoff_complete);
+    CHECK(p->runtime->transfer_manager()->active_export_count() == 1);
+
+    // D 不来拉取：P 的控制循环应通过 wait_until 定时醒来自动清理过期导出并退出 PromptLast。
+    CHECK(wait_until([&] {
+        return p->runtime->transfer_manager()->active_export_count() == 0 &&
+               p->runtime->scheduler().active_request_count() == 0;
+    }, 1500ms));
+    CHECK(p->runtime->kv_manager()->capacities()[1].free == 16);
+
+    // D 使用已过期的 export_id 拉取：P->D 必须直接 fail-fast 返回 FINISH_ERROR，且不泄漏 D 侧任何物理页。
+    const auto d_free0_before = d->runtime->kv_manager()->capacities()[0].free;
+    const auto d_free1_before = d->runtime->kv_manager()->capacities()[1].free;
+    const RemoteKVHint bad_hint{p->address, p_res.handoff_export_id, RemoteKVHint::Mode::RequestHandoff};
+    const auto d_res = run_grpc_request(d->address, "req-bad", prompt, 4, wire::STAGE_DECODE, bad_hint);
+    CHECK(d_res.grpc_ok && d_res.finish_reason == wire::FINISH_ERROR);
+    CHECK(wait_until([&] { return d->runtime->scheduler().active_request_count() == 0; }));
+    CHECK(d->runtime->kv_manager()->capacities()[0].free == d_free0_before);
+    CHECK(d->runtime->kv_manager()->capacities()[1].free == d_free1_before);
+}
+
+// 5. 验证 P1->P2 并发 PendingKV 去重 + 源未命中/故障回退本地 Prefill + D->P 多轮回传。
+void test_e2e_p2p_dedup_fallback_and_d2p_return() {
+    auto fabric = std::make_shared<MockTransportFabric>();
+    auto p1 = start_node("p1", InstanceRole::Prefill, fabric, TransferDirection::RdmaRead, /*with_kda=*/false);
+    auto p2 = start_node("p2", InstanceRole::Prefill, fabric, TransferDirection::RdmaRead, /*with_kda=*/false);
+    auto d1 = start_node("d1", InstanceRole::Decode, fabric, TransferDirection::RdmaRead, /*with_kda=*/false);
+
+    // 预热 P1：Prefill 12 tokens（3 满页发布进 P1 PrefixManager，并放行让 P1 立即收尾）。
+    const std::vector<TokenId> shared_prefix{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const auto warm = run_grpc_request(p1->address, "warm-1", shared_prefix, /*max_new_tokens=*/1, wire::STAGE_PREFILL);
+    CHECK(warm.grpc_ok && warm.finish_reason == wire::FINISH_LENGTH);
+    CHECK(wait_until([&] { return p1->runtime->scheduler().active_request_count() == 0; }));
+    CHECK(p1->runtime->kv_manager()->capacities()[0].free == 32 - 3);
+
+    // 并发提交两条同前缀请求到 P2（注入轻微传输延迟确保两条请求在途重叠，验证 PendingKV 去重仅发 1 次 RDMA READ）。
+    p2->transport->set_copy_delay(25ms);
+    const std::vector<TokenId> q_a{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 50, 51};
+    const std::vector<TokenId> q_b{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 60, 61};
+    const RemoteKVHint p1_hint{p1->address, "", RemoteKVHint::Mode::PrefixPull};
+
+    RpcOutcome out_a, out_b;
+    std::thread ta([&] { out_a = run_grpc_request(p2->address, "p2-a", q_a, 1, wire::STAGE_PREFILL, p1_hint); });
+    std::thread tb([&] { out_b = run_grpc_request(p2->address, "p2-b", q_b, 1, wire::STAGE_PREFILL, p1_hint); });
+    ta.join();
+    tb.join();
+    p2->transport->set_copy_delay(0ms);
+
+    CHECK(out_a.grpc_ok && out_a.finish_reason == wire::FINISH_LENGTH);
+    CHECK(out_b.grpc_ok && out_b.finish_reason == wire::FINISH_LENGTH);
+    // 两条同前缀请求经 PendingKV 去重：P2 仅发起 1 次 RDMA READ 批次！
+    CHECK(p2->transport->read_batches_executed() == 1);
+    // 两条请求在 P2 上均直接从 token 12 续算尾段，跳过前 12 tokens Prefill。
+    {
+        std::lock_guard lock(p2->worker_mutex);
+        CHECK(p2->compute_begins["p2-a"].size() == 1 && p2->compute_begins["p2-a"][0] == 12);
+        CHECK(p2->compute_begins["p2-b"].size() == 1 && p2->compute_begins["p2-b"][0] == 12);
+    }
+    // P1 侧源 PrefixPin 已全部释放。
+    CHECK(wait_until([&] { return p1->runtime->transfer_manager()->active_export_count() == 0; }));
+
+    // 校验 P2 拉取的 3 个满页真实字节与 P1 写入的图案完全一致。
+    CHECK(!p2->data_mismatch.load());
+
+    // 验证 P1 未命中前缀（如已淘汰）以及传输故障时，P2 均无缝回退本地从 token 0 重算 Prefill。
+    const std::vector<TokenId> cold_prompt{70, 71, 72, 73, 74, 75, 76, 77};
+    const auto cold_out = run_grpc_request(p2->address, "p2-cold", cold_prompt, 1, wire::STAGE_PREFILL, p1_hint);
+    CHECK(cold_out.grpc_ok && cold_out.finish_reason == wire::FINISH_LENGTH);
+    {
+        std::lock_guard lock(p2->worker_mutex);
+        CHECK(p2->compute_begins["p2-cold"].size() == 1 && p2->compute_begins["p2-cold"][0] == 0);
+    }
+
+    // 注入 P2 传输失败：拉取 P1 新预热前缀失败时应回退本地重算且不泄漏暂存页。
+    const std::vector<TokenId> fail_prefix{81, 82, 83, 84, 85, 86, 87, 88};
+    CHECK(run_grpc_request(p1->address, "warm-fail", fail_prefix, 1, wire::STAGE_PREFILL).finish_reason ==
+          wire::FINISH_LENGTH);
+    p2->transport->inject_failures(1);
+    const auto fb_out = run_grpc_request(p2->address, "p2-fb", fail_prefix, 1, wire::STAGE_PREFILL, p1_hint);
+    CHECK(fb_out.grpc_ok && fb_out.finish_reason == wire::FINISH_LENGTH);
+    {
+        std::lock_guard lock(p2->worker_mutex);
+        CHECK(p2->compute_begins["p2-fb"].size() == 1 && p2->compute_begins["p2-fb"][0] == 0);
+    }
+    CHECK(wait_until([&] { return p1->runtime->transfer_manager()->active_export_count() == 0; }));
+
+    // 验证 D->P 多轮回传：先从 P1 交接给 D1 解码跨出新满页（12 -> 16 tokens），再由 P2 按 BlockHash[] 从 D1 拉回 16 tokens 前缀！
+    const auto h1 = run_grpc_request(p1->address, "turn-1", shared_prefix, /*max_new_tokens=*/5, wire::STAGE_PREFILL);
+    CHECK(h1.grpc_ok && h1.handoff_complete && h1.tokens.size() == 1);
+    const RemoteKVHint pd_hint{h1.handoff_source, h1.handoff_export_id, RemoteKVHint::Mode::RequestHandoff};
+    const auto d1_out = run_grpc_request(d1->address, "turn-1", shared_prefix, /*max_new_tokens=*/5, wire::STAGE_DECODE,
+                                         pd_hint);
+    CHECK(d1_out.grpc_ok && d1_out.finish_reason == wire::FINISH_LENGTH && d1_out.tokens.size() == 4);
+    CHECK(!d1->data_mismatch.load());
+
+    // 构造多轮续问 prompt = shared_prefix (12) + P1 首 token (1) + D1 前 3 个解码 token (3) + 新用户输入 (2) = 18 tokens。
+    std::vector<TokenId> turn2_prompt = shared_prefix;
+    turn2_prompt.push_back(h1.tokens[0]);
+    turn2_prompt.push_back(d1_out.tokens[0]);
+    turn2_prompt.push_back(d1_out.tokens[1]);
+    turn2_prompt.push_back(d1_out.tokens[2]);
+    turn2_prompt.push_back(801);
+    turn2_prompt.push_back(802);
+
+    // P2 从 D1 拉取前 16 tokens（含 D1 解码新发布的第 4 页！），直接从 token 16 开始 Prefill 新输入并逐字节校验。
+    const RemoteKVHint d1_hint{d1->address, "", RemoteKVHint::Mode::PrefixPull};
+    const auto t2_out = run_grpc_request(p2->address, "turn-2", turn2_prompt, 1, wire::STAGE_PREFILL, d1_hint);
+    CHECK(t2_out.grpc_ok && t2_out.finish_reason == wire::FINISH_LENGTH);
+    CHECK(!p2->data_mismatch.load());
+    {
+        std::lock_guard lock(p2->worker_mutex);
+        CHECK(p2->compute_begins["turn-2"].size() == 1 && p2->compute_begins["turn-2"][0] == 16);
+    }
+    CHECK(wait_until([&] { return d1->runtime->transfer_manager()->active_export_count() == 0; }));
+}
+
+}  // namespace
+
+int main() {
+    test_kv_manager_unified_exchange_pending_kv();
+    test_transfer_planner_topologies_and_fail_fast();
+    test_e2e_pd_handoff(TransferDirection::RdmaRead);
+    test_e2e_pd_handoff(TransferDirection::RdmaWrite);
+    test_e2e_pd_ttl_reclaim_and_fail_fast();
+    test_e2e_p2p_dedup_fallback_and_d2p_return();
+    return 0;
+}

@@ -13,13 +13,18 @@
 
 namespace laoyao::infer::kv {
 
-// search() 只读取 token_ids。exchange() 按请求 ID 登记前缀和目标，各 span 在调用期间有效。
+// search() 只读取 token_ids。exchange() 按请求 ID 登记前缀和目标，或按 page_hashes 做无状态只读前缀 pin。
 struct Request {
     std::string request_id;
-    std::span<const std::int32_t> token_ids;
+    std::span<const std::int32_t> token_ids{};
     std::span<const PendingKV::Target> targets{};  // 留空时只匹配可恢复前缀。
     // 可选：限制前缀复用仅接受全部物理页均落在该存储池集合内的槽位；留空表示不限制。
     std::span<const PoolId> allowed_pools{};
+    // 可选：跨实例源端按外部链式 BlockHash[] 做无状态只读 PrefixPin（要求 request_id/token_ids/targets 均为空）。
+    std::span<const BlockHash> page_hashes{};
+    // 可选：为所有 produces == true 的目标段一次性原子预留目标物理页并挂在 PendingKV::dst_pages() 上托管（OOM 时 grant.pending 为空）。
+    bool allocate_targets = false;
+    std::span<const PoolId> target_pools{};
 };
 
 // 一条查询可恢复的前缀长度，单位为 token。
@@ -35,11 +40,19 @@ struct Grant {
     std::shared_ptr<const PendingKV> pending;  // 有显式目标时，按申请顺序给出每一段。
 };
 
-// 生产方用原租约和目标下标交回一段 KV 的结果，pages 为空表示生产已停止或撤销。
+// 生产方用原租约和目标下标交回一段 KV 的结果，pages 为空且 use_allocated_pages 为 false 表示生产失败或撤销。
 struct Completion {
     std::shared_ptr<const PendingKV> lease;
-    std::size_t segment;  // 目标在这份租约中的下标，从 0 开始。
-    std::vector<PhysicalPage> pages{};  // 已写完的物理页列表，空表示生产失败或撤销。
+    std::size_t segment = 0;            // 目标在这份租约中的下标，从 0 开始。
+    std::vector<PhysicalPage> pages{};  // 手动传入已写完的物理页列表，空表示生产失败或撤销。
+    bool use_allocated_pages = false;   // true 时直接采用 lease->dst_pages(segment) 完成结算。
+
+    [[nodiscard]] static Completion succeed(std::shared_ptr<const PendingKV> lease, std::size_t segment) {
+        return {std::move(lease), segment, {}, true};
+    }
+    [[nodiscard]] static Completion fail(std::shared_ptr<const PendingKV> lease, std::size_t segment) {
+        return {std::move(lease), segment, {}, false};
+    }
 };
 
 // 本地 L1 <-> L2 原地迁址的完成回执；success 为 false 表示搬运失败或取消（亦可直接丢弃租约触发 RAII 回滚）。

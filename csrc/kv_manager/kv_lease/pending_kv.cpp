@@ -5,12 +5,19 @@
 
 namespace laoyao::infer {
 
-// 在途任务持有原租约。最后一份归还时，未完成的段已无生产者，等候方能看到失败。
+// 在途任务持有原租约。最后一份归还时，未完成的段已无生产者，等候方能看到失败，并自动退还托管目标页。
 PendingKV::~PendingKV() {
     auto producers = producers_.lock();
     for (auto& part : parts_) {
         auto& segment = *part.segment;
-        if (part.produces && segment.state == State::Pending) finish(segment, producers.get());
+        if (part.produces && segment.state == State::Pending) {
+            finish(segment, part.publish ? producers.get() : nullptr);
+        }
+    }
+    if (auto bridge = rollback_.lock(); bridge && bridge->release_pages) {
+        for (const auto& part : parts_) {
+            if (!part.allocated_pages.empty()) bridge->release_pages(part.allocated_pages);
+        }
     }
 }
 

@@ -8,16 +8,26 @@ namespace laoyao::infer {
 
 // 空链只计算一次根哈希，每个新请求从同一命名空间和页大小开始；仅在配置了 HostDRAM 池时实例化 TieredMigrator。
 KVManager::KVManager(KVLayout layout, KVObserver* observer)
-    : empty_chain_(layout.page_size, layout.cache_namespace),
+    : cache_namespace_(std::move(layout.cache_namespace)),
+      empty_chain_(layout.page_size, cache_namespace_),
       allocator_(layout.pool_sizes, layout.pool_metas),
       prefixes_(layout.page_size, std::move(layout.groups), std::move(layout.policy_factory)),
       pool_map_(detail::KVPoolMap::build(prefixes_.group_count(), layout.pool_sizes.size(),
                                          std::move(layout.group_pools), allocator_.metas())),
       reserver_(allocator_, prefixes_, pool_map_),
-      observer_(observer) {
+      observer_(observer),
+      page_rollback_(std::make_shared<detail::PageRollbackBridge>(
+          detail::PageRollbackBridge{[this](std::span<const PhysicalPage> pages) { reserver_.release_pages(pages); }})) {
     if (std::ranges::any_of(allocator_.metas(), [](const PoolMeta& m) { return m.tier == PoolTier::HostDRAM; })) {
-        migrator_.emplace(allocator_, prefixes_, reserver_, observer_);
+        migrator_.emplace(allocator_, prefixes_, reserver_, page_rollback_, observer_);
     }
+}
+
+std::vector<BlockHash> KVManager::block_hashes(std::span<const std::int32_t> token_ids) const {
+    auto chain = empty_chain_;
+    chain.extend(token_ids);
+    const auto pages = chain.pages();
+    return {pages.begin(), pages.end()};
 }
 
 void KVManager::apply_prefix_resource(RequestKV& req, const PrefixResource& resource) {
@@ -31,7 +41,7 @@ void KVManager::sync_pending_ready(RequestKV& req) {
     const auto& pending = req.grant.pending;
     if (!pending) return;
     for (std::size_t i = 0; i < pending->size(); ++i) {
-        if (pending->produces(i)) continue;
+        if (!pending->publishes(i)) continue;
         const auto& segment = (*pending)[i];
         if (segment.state == PendingKV::State::Ready && segment.pin.size() > 0) {
             apply_prefix_resource(req, segment.pin[0]);
@@ -95,6 +105,19 @@ void KVManager::validate_requests(std::span<const Request> requests, std::span<c
         for (const PoolId p : request.allowed_pools) {
             if (p >= allocator_.pool_count()) throw std::out_of_range("allowed_pool out of range");
         }
+        if (!request.page_hashes.empty()) {
+            if (!request.request_id.empty() || !request.token_ids.empty() || !request.targets.empty() ||
+                request.allocate_targets || !request.target_pools.empty()) {
+                throw std::invalid_argument("stateless page_hashes pin request must not set request_id/tokens/targets");
+            }
+            continue;
+        }
+        if (request.request_id.empty()) {
+            throw std::invalid_argument("KVManager::Request requires non-empty request_id or page_hashes");
+        }
+        for (const PoolId p : request.target_pools) {
+            if (p >= allocator_.pool_count()) throw std::out_of_range("target_pool out of range");
+        }
         if (std::ranges::find(released, request.request_id) == released.end()) {
             if (auto local = requests_.find(request.request_id); local != requests_.end()) {
                 if (request.token_ids.size() / empty_chain_.page_size() < local->second.chain.pages().size()) {
@@ -104,10 +127,19 @@ void KVManager::validate_requests(std::span<const Request> requests, std::span<c
         }
         for (std::size_t i = 0; i < request.targets.size(); ++i) {
             const auto& target = request.targets[i];
-            if (target.end > request.token_ids.size() || !prefixes_.can_publish(target.end, target.group_id))
-                throw std::invalid_argument("invalid KV target boundary");
-            if (std::ranges::any_of(target.after, [i](auto index) { return index >= i; }))
+            if (target.publish) {
+                if (target.end > request.token_ids.size() || !prefixes_.can_publish(target.end, target.group_id)) {
+                    throw std::invalid_argument("invalid KV target boundary");
+                }
+            } else {
+                if (target.end == 0 || target.end > request.token_ids.size() ||
+                    target.group_id >= prefixes_.group_count()) {
+                    throw std::invalid_argument("invalid exclusive KV target boundary");
+                }
+            }
+            if (std::ranges::any_of(target.after, [i](auto index) { return index >= i; })) {
                 throw std::invalid_argument("KV inputs must precede their target");
+            }
         }
     }
 }
@@ -135,6 +167,13 @@ KVManager::BatchResult KVManager::exchange(std::span<const Request> requests,
 
 // 命中长度由 PrefixManager 计算，命中页自动写入 RequestKV 并独立增加请求侧物理引用。
 KVManager::Grant KVManager::acquire(const Request& request) {
+    if (!request.page_hashes.empty()) {
+        auto match = prefixes_.match_and_pin(request.page_hashes, 0, request.allowed_pools);
+        if (match.matched_tokens == 0) return {};
+        return Grant{.matched_tokens = match.matched_tokens,
+                     .pin = std::make_shared<PrefixPin>(std::move(match.pin))};
+    }
+
     auto& local = requests_.try_emplace(request.request_id, empty_chain_, prefixes_.groups()).first->second;
     sync_pending_ready(local);
     local.chain.extend(request.token_ids);
@@ -162,27 +201,95 @@ KVManager::Grant KVManager::acquire(const Request& request) {
     return grant;
 }
 
-// 同一槽位的申请者共享同一个段，前置关系只在首次登记生产时确定。
+// 同一槽位的申请者共享同一个段，前置关系只在首次登记生产时确定；开启 allocate_targets 时先完成原子预留再登记，OOM 零副作用。
 std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const RequestKV& local) {
-    auto lease = std::make_shared<PendingKV>();
-    lease->producers_ = producers_;
-    lease->prefix_ = local.grant.pin;
-    lease->parts_.reserve(request.targets.size());
-    for (const auto& target : request.targets) {
-        const auto page_index = target.end / local.chain.page_size() - 1;
-        const PrefixKey key{local.chain.pages()[page_index], target.group_id};
-        auto ready = prefixes_.pin_ready(key);
-        const bool produces = ready.size() == 0;
-        if (produces) {
-            if (auto it = producers_->by_key.find(key); it != producers_->by_key.end()) {
-                lease->parts_.push_back({it->second, false});
-                continue;
+    struct PlannedTarget {
+        PrefixKey key{};
+        std::size_t page_index = 0;
+        bool publish = true;
+        bool produces = false;
+        PrefixPin ready;
+        std::shared_ptr<PendingKV::Segment> existing;
+    };
+
+    const auto group_count = prefixes_.group_count();
+    std::vector<PlannedTarget> planned;
+    planned.reserve(request.targets.size());
+    std::vector<std::size_t> slot_counts(group_count, 0);
+    std::map<PrefixKey, std::size_t> new_by_key;
+
+    for (std::size_t i = 0; i < request.targets.size(); ++i) {
+        const auto& target = request.targets[i];
+        PlannedTarget item;
+        item.publish = target.publish;
+        if (!target.publish) {
+            item.key = {BlockHash{}, target.group_id};
+            item.produces = true;
+            ++slot_counts[target.group_id];
+            planned.push_back(std::move(item));
+            continue;
+        }
+        item.page_index = target.end / local.chain.page_size() - 1;
+        item.key = PrefixKey{local.chain.pages()[item.page_index], target.group_id};
+        item.ready = prefixes_.pin_ready(item.key);
+        if (item.ready.size() == 0) {
+            if (auto it = producers_->by_key.find(item.key); it != producers_->by_key.end()) {
+                item.existing = it->second;
+            } else if (!new_by_key.contains(item.key)) {
+                item.produces = true;
+                new_by_key.emplace(item.key, i);
+                ++slot_counts[target.group_id];
             }
         }
+        planned.push_back(std::move(item));
+    }
 
-        auto segment = std::make_shared<PendingKV::Segment>(key, target.end, 0);
-        if (page_index > 0) segment->parent = local.chain.pages()[page_index - 1];
-        if (produces) {
+    std::vector<std::vector<PoolId>> per_group_pools;
+    std::optional<ReservationId> reservation;
+    if (request.allocate_targets) {
+        const bool any_needed = std::ranges::any_of(slot_counts, [](std::size_t n) { return n > 0; });
+        if (any_needed) {
+            if (!reserver_.has_pools()) throw std::logic_error("KVManager has no physical pools configured");
+            per_group_pools = reserver_.resolve_target_pools(request.target_pools, slot_counts);
+            std::vector<std::size_t> counts(allocator_.pool_count(), 0);
+            for (std::size_t g = 0; g < group_count; ++g) {
+                if (slot_counts[g] == 0) continue;
+                for (const PoolId pool : per_group_pools[g]) counts[pool] += slot_counts[g];
+            }
+            reservation = reserver_.try_reserve(counts);
+            if (!reservation) return nullptr;
+        }
+    }
+
+    auto lease = std::make_shared<PendingKV>();
+    lease->request_id_ = request.request_id;
+    lease->producers_ = producers_;
+    lease->rollback_ = page_rollback_;
+    lease->prefix_ = local.grant.pin;
+    lease->parts_.reserve(request.targets.size());
+
+    for (std::size_t i = 0; i < request.targets.size(); ++i) {
+        const auto& target = request.targets[i];
+        auto& item = planned[i];
+
+        if (item.existing) {
+            lease->parts_.push_back({std::move(item.existing), false, true, {}});
+            continue;
+        }
+        if (item.publish && !item.produces && item.ready.size() == 0) {
+            // 同批次重复 key 共享首次登记的新段。
+            const auto first_idx = new_by_key.at(item.key);
+            lease->parts_.push_back({lease->parts_[first_idx].segment, false, true, {}});
+            continue;
+        }
+
+        auto segment = std::make_shared<PendingKV::Segment>(item.key, target.end, 0);
+        if (item.publish && item.page_index > 0) segment->parent = local.chain.pages()[item.page_index - 1];
+        std::vector<PhysicalPage> allocated;
+        if (item.produces) {
+            if (reservation) {
+                allocated = reserver_.acquire_slot(per_group_pools[target.group_id], *reservation);
+            }
             segment->production_id = next_production_id_++;
             std::lock_guard lock(producers_->mutex);
             for (auto index : target.after) {
@@ -190,12 +297,12 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
                 segment->inputs.push_back(input);
                 if (input->state == PendingKV::State::Pending) input->dependents.push_back(segment);
             }
-            producers_->by_key.emplace(key, segment);
+            if (item.publish) producers_->by_key.emplace(item.key, segment);
         } else {
             segment->state = PendingKV::State::Ready;
-            segment->pin = std::move(ready);
+            segment->pin = std::move(item.ready);
         }
-        lease->parts_.push_back({std::move(segment), produces});
+        lease->parts_.push_back({std::move(segment), item.produces, item.publish, std::move(allocated)});
     }
     return lease;
 }
@@ -205,16 +312,43 @@ bool KVManager::settle(const Completion& completion) {
     const auto& lease = completion.lease;
     const auto index = completion.segment;
     if (!lease || index >= lease->size() || !lease->produces(index)) return false;
-    auto& segment = *lease->parts_[index].segment;
+    const auto& part = lease->parts_[index];
+    auto& segment = *part.segment;
     if (segment.state != PendingKV::State::Pending || lease->producers_.lock() != producers_) return false;
-    if (completion.pages.empty()) {
-        PendingKV::finish(segment, producers_.get());
+
+    const std::span<const PhysicalPage> pages =
+        completion.use_allocated_pages ? std::span<const PhysicalPage>(part.allocated_pages)
+                                       : std::span<const PhysicalPage>(completion.pages);
+    if (pages.empty()) {
+        PendingKV::finish(segment, part.publish ? producers_.get() : nullptr);
         return true;
     }
     if (!segment.inputs_ready()) return false;
-    auto published =
-        prefixes_.publish_and_pin(segment.key, {segment.key.group_id, segment.end, completion.pages}, segment.parent);
-    if (published.accepted) reserver_.acquire_pages(completion.pages);
+
+    if (!part.publish) {
+        const auto req_it = requests_.find(lease->request_id_);
+        if (req_it == requests_.end()) {
+            PendingKV::finish(segment, nullptr);
+            return false;
+        }
+        auto& req = req_it->second;
+        const auto g = segment.key.group_id;
+        const auto logical_idx =
+            prefixes_.groups()[g].publishes_working_slot() ? (segment.end - 1) / req.page_size() : std::size_t{0};
+        auto replaced = req.groups[g].install_slot(logical_idx, SlotPages(pages.begin(), pages.end()));
+        reserver_.acquire_pages(pages);
+        if (!replaced.empty()) reserver_.release_pages(replaced);
+        segment.state = PendingKV::State::Ready;
+        segment.inputs.clear();
+        segment.dependents.clear();
+        sync_pending_ready(req);
+        trim_request(req, segment.end);
+        return true;
+    }
+
+    auto published = prefixes_.publish_and_pin(
+        segment.key, {segment.key.group_id, segment.end, SlotPages(pages.begin(), pages.end())}, segment.parent);
+    if (published.accepted) reserver_.acquire_pages(pages);
     PendingKV::finish(segment, producers_.get(), std::move(published.pin));
     return published.accepted;
 }

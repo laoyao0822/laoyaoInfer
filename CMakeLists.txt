@@ -49,6 +49,8 @@ endif()
 target_link_libraries(laoyao_engine PUBLIC laoyao_scheduler laoyao_kv_manager Threads::Threads)
 set_target_properties(laoyao_engine PROPERTIES CXX_EXTENSIONS OFF)
 
+add_subdirectory(csrc/kv_transfer)
+
 add_library(laoyao_monitor STATIC
     csrc/monitor/instance_monitor.cpp
 )
@@ -63,7 +65,7 @@ set_target_properties(laoyao_monitor PROPERTIES CXX_EXTENSIONS OFF)
 add_library(laoyao_runtime STATIC
     csrc/runtime/instance_runtime.cpp
 )
-target_link_libraries(laoyao_runtime PUBLIC laoyao_scheduler laoyao_engine laoyao_request_server laoyao_monitor Threads::Threads)
+target_link_libraries(laoyao_runtime PUBLIC laoyao_scheduler laoyao_engine laoyao_kv_transfer laoyao_request_server laoyao_monitor Threads::Threads)
 set_target_properties(laoyao_runtime PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(laoyao-infer csrc/main.cpp)
@@ -83,6 +85,11 @@ if(BUILD_TESTING)
     target_link_libraries(runtime_test PRIVATE laoyao_runtime laoyao_request_proto)
     add_test(NAME runtime.instance COMMAND runtime_test)
     set_tests_properties(runtime.instance PROPERTIES TIMEOUT 30)
+
+    add_executable(kv_transfer_test tests/kv_transfer/kv_transfer_test.cpp)
+    target_link_libraries(kv_transfer_test PRIVATE laoyao_runtime laoyao_request_proto)
+    add_test(NAME kv_transfer.e2e COMMAND kv_transfer_test)
+    set_tests_properties(kv_transfer.e2e PROPERTIES TIMEOUT 35)
 
     add_executable(kv_pool_builder_test tests/engine/kv_pool_builder_test.cpp)
     target_link_libraries(kv_pool_builder_test PRIVATE laoyao_engine)

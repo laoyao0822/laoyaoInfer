@@ -8,7 +8,7 @@ namespace laoyao::infer {
 
 MigrationLease::MigrationLease(std::uint64_t migration_id, Kind kind, PrefixKey key, PrefixPin src_pin,
                                std::vector<PhysicalPage> src_pages, std::vector<PhysicalPage> dst_pages,
-                               std::weak_ptr<RollbackBridge> rollback)
+                               std::weak_ptr<detail::PageRollbackBridge> rollback)
     : migration_id_(migration_id),
       kind_(kind),
       key_(std::move(key)),

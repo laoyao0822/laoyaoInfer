@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kv_manager/kv_lease/page_rollback.h"
 #include "kv_manager/kv_lease/prefix_pin.h"
 #include "kv_manager/prefix_manager/prefix_resource.h"
 
@@ -36,14 +37,9 @@ public:
 private:
     friend class TieredMigrator;
 
-    // 归还预领物理页的弱引用桥接，保证租约比 KVManager 活得更久时析构绝不悬空。
-    struct RollbackBridge {
-        std::function<void(std::span<const PhysicalPage>)> release_pages;
-    };
-
     MigrationLease(std::uint64_t migration_id, Kind kind, PrefixKey key, PrefixPin src_pin,
                    std::vector<PhysicalPage> src_pages, std::vector<PhysicalPage> dst_pages,
-                   std::weak_ptr<RollbackBridge> rollback);
+                   std::weak_ptr<detail::PageRollbackBridge> rollback);
 
     // 放弃在途迁址并立即归还持有资源与源 pin（幂等）。
     void abort() const noexcept;
@@ -55,7 +51,7 @@ private:
     mutable PrefixPin src_pin_;
     std::vector<PhysicalPage> src_pages_;
     std::vector<PhysicalPage> dst_pages_;
-    mutable std::weak_ptr<RollbackBridge> rollback_;
+    mutable std::weak_ptr<detail::PageRollbackBridge> rollback_;
 };
 
 }  // namespace laoyao::infer

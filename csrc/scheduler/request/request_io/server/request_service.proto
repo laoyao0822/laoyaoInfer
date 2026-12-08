@@ -12,12 +12,23 @@ enum Stage {
   STAGE_DECODE = 1;
 }
 
+message RemoteKVHint {
+  enum Mode {
+    MODE_PREFIX_PULL = 0;
+    MODE_REQUEST_HANDOFF = 1;
+  }
+  string source_address = 1;
+  string export_id = 2;
+  Mode mode = 3;
+}
+
 message SubmitRequest {
   string request_id = 1;
   repeated int32 prompt_token_ids = 2;
   uint64 max_new_tokens = 3;
   repeated int32 eos_token_ids = 4;
   Stage entry_stage = 5;
+  RemoteKVHint remote_kv = 6;
 }
 
 message CancelRequest {
@@ -39,7 +50,10 @@ enum FinishReason {
   FINISH_ERROR = 4;
 }
 
-message HandoffComplete {}
+message HandoffComplete {
+  string source_address = 1;
+  string export_id = 2;
+}
 
 message RequestEvent {
   string request_id = 1;

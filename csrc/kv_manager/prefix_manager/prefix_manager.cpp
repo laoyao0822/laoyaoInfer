@@ -210,9 +210,14 @@ bool PrefixManager::publish(const BlockHashChain& chain, PrefixResource resource
 // 在同一把索引锁内匹配最长可恢复前缀，仅在严格超过 min_tokens 时取得所需槽位引用。
 PrefixMatch PrefixManager::match_and_pin(const BlockHashChain& chain, std::size_t min_tokens,
                                          std::span<const PoolId> allowed_pools) {
+    return match_and_pin(chain.pages(), min_tokens, allowed_pools);
+}
+
+PrefixMatch PrefixManager::match_and_pin(std::span<const BlockHash> page_hashes, std::size_t min_tokens,
+                                         std::span<const PoolId> allowed_pools) {
     auto& index = *index_;
     std::lock_guard lock(index.mutex);
-    const auto path = index.match_path(chain.pages(), allowed_pools);
+    const auto path = index.match_path(page_hashes, allowed_pools);
     const auto matched_tokens = path.size() * index.page_size;
     if (matched_tokens <= min_tokens) return {};
 

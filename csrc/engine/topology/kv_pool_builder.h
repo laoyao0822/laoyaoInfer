@@ -44,6 +44,7 @@ struct BuiltKVPools {
     std::vector<KVInitPlan> worker_plans;
     PoolBindingTable bindings;
     std::vector<SharedRegionSpec> shared_regions;
+    std::vector<CacheGroupSpec> group_specs;
 };
 
 // 启动期一次性显存池构建器：汇总全卡显存与组规格，按并行拓扑对齐并构建静态物理显存池与绑定表。

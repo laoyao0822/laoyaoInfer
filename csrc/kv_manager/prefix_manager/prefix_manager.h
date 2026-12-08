@@ -51,6 +51,9 @@ public:
     // 可选 allowed_pools 限制仅接受全部物理页均落在该存储池集合内的槽位。
     [[nodiscard]] PrefixMatch match_and_pin(const BlockHashChain& chain, std::size_t min_tokens = 0,
                                             std::span<const PoolId> allowed_pools = {});
+    // 按外部传入的链式 BlockHash[] 匹配并保护最长可恢复前缀（用于跨实例 AcquireSource(prefix)，源端零重算哈希）。
+    [[nodiscard]] PrefixMatch match_and_pin(std::span<const BlockHash> page_hashes, std::size_t min_tokens = 0,
+                                            std::span<const PoolId> allowed_pools = {});
     // 单次持锁按多个候选存储池集合并行统计各自已发布且可恢复的连续前缀长度（不加 pin、不刷新 LRU）。
     [[nodiscard]] std::vector<std::size_t> match_tokens_by_pools(
         const BlockHashChain& chain, std::span<const std::span<const PoolId>> pool_sets) const;

@@ -278,13 +278,18 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
     // 预先校验构造出的映射与池元数据合法，确保交回 KVManager 时无结构错误。
     (void)detail::KVPoolMap::build(global_groups.size(), global_pool_sizes.size(), group_pools, global_pool_metas);
 
+    std::vector<CacheGroupSpec> group_specs;
+    group_specs.reserve(global_keys.size());
+    for (const auto& key : global_keys) group_specs.push_back(key.spec);
+
     KVLayout kv_layout{.page_size = page_size,
                        .cache_namespace = std::move(cache_namespace),
                        .groups = std::move(global_groups),
                        .pool_sizes = std::move(global_pool_sizes),
                        .group_pools = std::move(group_pools),
                        .pool_metas = std::move(global_pool_metas)};
-    return {std::move(kv_layout), std::move(worker_plans), std::move(bindings), std::move(shared_regions)};
+    return {std::move(kv_layout), std::move(worker_plans), std::move(bindings), std::move(shared_regions),
+            std::move(group_specs)};
 }
 
 }  // namespace laoyao::infer
