@@ -66,8 +66,8 @@ class DenseMLP(nn.Module):
             intermediate_size, hidden_size, dtype, device, bias=False, reduce_results=reduce_results
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(self.act(self.gate_up_proj(x)))
+    def forward(self, x: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return self.down_proj(self.act(self.gate_up_proj(x)), residual=residual)
 
 
 class LatentMoE(nn.Module):
@@ -299,7 +299,10 @@ class LatentMoE(nn.Module):
                 routed_scaling_factor=1.0,
             )
 
-        out = self.routed_expert_up_proj(routed_latent)
+        routed_up = self.routed_expert_up_proj(routed_latent)
         if self.shared_experts is not None:
-            out = out + self.shared_experts(x)
+            # 融合 shared_experts.down_proj + routed_up 为单次 skinny_bf16_gemm，随后执行单次 tp_all_reduce。
+            out = self.shared_experts(x, residual=routed_up)
+        else:
+            out = routed_up
         return get_parallel_state().tp_all_reduce(out)

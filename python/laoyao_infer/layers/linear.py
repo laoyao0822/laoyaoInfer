@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Optional, Sequence
 
+import laoyao_ops
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from laoyao_infer.distributed.parallel_state import get_parallel_state
 from laoyao_infer.weights.weight_loader import copy_sharded_weight
+
+
+def _dense_bf16_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    residual: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    out = laoyao_ops.skinny_bf16_gemm(x, weight, residual=residual)
+    if bias is not None:
+        out = out + bias
+    return out
 
 
 class VocabParallelEmbedding(nn.Module):
@@ -71,7 +84,7 @@ class ColumnParallelLinear(nn.Module):
         copy_sharded_weight(self.bias, loaded, shard_dim=0, tp_rank=self.tp_rank, tp_size=self.tp_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = F.linear(x, self.weight, self.bias)
+        out = _dense_bf16_linear(x, self.weight, self.bias)
         if self.gather_output and self.tp_size > 1:
             out = get_parallel_state().tp_all_gather(out, dim=-1)
         return out
@@ -107,7 +120,7 @@ class MergedColumnParallelLinear(nn.Module):
         copy_sharded_weight(dst, loaded, shard_dim=0, tp_rank=self.tp_rank, tp_size=self.tp_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(x, self.weight)
+        return _dense_bf16_linear(x, self.weight)
 
 
 class QKVParallelLinear(nn.Module):
@@ -175,7 +188,7 @@ class QKVParallelLinear(nn.Module):
         self._load_tensor(self._slice_for_part(self.bias, part), loaded, part)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        qkv = F.linear(x, self.weight, self.bias)
+        qkv = _dense_bf16_linear(x, self.weight, self.bias)
         return qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
 
 
@@ -209,8 +222,8 @@ class ReplicatedLinear(nn.Module):
         assert self.bias is not None
         copy_sharded_weight(self.bias, loaded, shard_dim=None, tp_rank=0, tp_size=1)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(x, self.weight, self.bias)
+    def forward(self, x: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return _dense_bf16_linear(x, self.weight, self.bias, residual=residual)
 
 
 class RowParallelLinear(nn.Module):
@@ -245,8 +258,8 @@ class RowParallelLinear(nn.Module):
         assert self.bias is not None
         copy_sharded_weight(self.bias, loaded, shard_dim=None, tp_rank=self.tp_rank, tp_size=self.tp_size)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = F.linear(x, self.weight)
+    def forward(self, x: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
+        out = _dense_bf16_linear(x, self.weight, residual=residual)
         if self.reduce_results:
             out = get_parallel_state().tp_all_reduce(out)
         if self.bias is not None:

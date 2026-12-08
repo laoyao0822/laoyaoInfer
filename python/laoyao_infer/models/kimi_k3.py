@@ -301,7 +301,7 @@ class KimiLinearForCausalLM(nn.Module):
         elif suffix == "kv_a_layernorm.weight":
             attn.kv_a_layernorm.load_weight(tensor)
         elif suffix == "kv_b_proj.weight":
-            attn.kv_b_proj.load_weight(tensor)
+            attn.load_kv_b_weight(tensor)
         elif suffix == "g_proj.weight":
             assert attn.g_proj is not None
             attn.g_proj.load_weight(tensor)

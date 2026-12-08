@@ -1,4 +1,4 @@
-"""Kimi-K3.1 NoPE MLA + DeepSeek Sparse Attention (DSA) layer and paged KV pool backend."""
+"""Kimi-K3.1 NoPE MLA + DeepSeek Sparse Attention (DSA) layer and SM103 AOT backend."""
 
 from __future__ import annotations
 
@@ -7,8 +7,9 @@ import math
 from typing import Any, Optional, Sequence
 
 import laoyao_ops
+from laoyao_ops import KVCacheFormat
 import torch
-import torch.nn.functional as F
+import torch.nn as nn
 
 from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase, PagedBlockTableMixin
 from laoyao_infer.distributed.parallel_state import get_parallel_state
@@ -18,18 +19,54 @@ from laoyao_infer.layers.linear import ColumnParallelLinear, ReplicatedLinear, R
 from laoyao_infer.layers.norm import LayerNormFP32, RMSNorm
 from laoyao_infer.worker.forward_context import StepBatch, get_forward_context
 
+_MLA_KV_LORA_RANK = 512
+_MLA_ROPE_DIM = 64
+_MLA_LATENT_DIM = _MLA_KV_LORA_RANK + _MLA_ROPE_DIM  # 576
+_DSA_INDEX_HEAD_DIM = 128
+_DSA_FUSED_PREFILL_HEADS = 32
+
+
+def _align16(n: int) -> int:
+    return (n + 15) & ~15
+
+
+def _mla_row_bytes(fmt: KVCacheFormat) -> int:
+    if fmt == KVCacheFormat.BF16:
+        return _MLA_LATENT_DIM * 2  # 1152B
+    if fmt == KVCacheFormat.FP8_E4M3:
+        return _MLA_LATENT_DIM  # 576B
+    if fmt == KVCacheFormat.FP8_DS_MLA:
+        return 656
+    raise ValueError(f"unsupported MLA kv_format: {fmt!r}")
+
+
+def _idx_row_bytes(fmt: KVCacheFormat) -> int:
+    if fmt == KVCacheFormat.FP8_E4M3:
+        return _DSA_INDEX_HEAD_DIM + 4  # 132B
+    if fmt == KVCacheFormat.MXFP4:
+        return _DSA_INDEX_HEAD_DIM // 2 + _DSA_INDEX_HEAD_DIM // 32  # 68B
+    raise ValueError(f"unsupported DSA index_kv_format: {fmt!r}")
+
 
 @dataclass
 class MlaDsaMetadata:
-    phys_blocks: torch.Tensor    # int64 [T] physical page index into [num_blocks + 1]
-    block_offsets: torch.Tensor  # int64 [T] intra-page offset [0, page_size)
-    q_lens_cpu: list[int]
-    seq_lens_cpu: list[int]
-    req_slots_cpu: list[int]
+    slot_mapping: torch.Tensor                  # int32 [T] = phys_block * page_size + offset
+    seq_lens: torch.Tensor                      # int32 [B]
+    positions: torch.Tensor                     # int32 [T]
+    block_table_active: torch.Tensor            # int32 [B, max_active_blocks]
+    is_decode: bool
+    uniform_q_len: bool
+    max_seq_len_cpu: int
+    # Prefill / ragged metadata (populated when not is_decode)
+    q_token_to_seq: Optional[torch.Tensor] = None   # int32 [T]
+    cu_kv_lens: Optional[torch.Tensor] = None       # int32 [B + 1]
+    kv_token_to_seq: Optional[torch.Tensor] = None  # int32 [sum(seq_lens)]
+    cu_seqlen_ks: Optional[torch.Tensor] = None     # int32 [T]
+    cu_seqlen_ke: Optional[torch.Tensor] = None     # int32 [T]
 
 
 class MlaDsaAttention(AttentionLayerBase):
-    """Kimi-K3.1 NoPE Multi-head Latent Attention with optional DSA indexer and output gate."""
+    """Kimi-K3.1 NoPE weight-absorbed MLA with optional DSA Indexer and fused value+output gate."""
 
     def __init__(
         self,
@@ -48,15 +85,26 @@ class MlaDsaAttention(AttentionLayerBase):
         mla_use_output_gate: bool = True,
         rms_norm_eps: float = 1e-5,
         dsa_config: Optional[dict[str, Any]] = None,
+        mla_kv_format: KVCacheFormat = KVCacheFormat.BF16,
+        index_kv_format: KVCacheFormat = KVCacheFormat.FP8_E4M3,
     ) -> None:
         super().__init__(layer_id)
         if not mla_use_nope:
             raise ValueError("MlaDsaAttention currently supports mla_use_nope=True (Kimi K3.1 Pro)")
+        if dtype != torch.bfloat16:
+            raise ValueError(f"MlaDsaAttention requires torch.bfloat16 for SM103 AOT kernels, got {dtype}")
+        if kv_lora_rank != _MLA_KV_LORA_RANK or qk_rope_head_dim != _MLA_ROPE_DIM:
+            raise ValueError(
+                f"MlaDsaAttention SM103 AOT requires kv_lora_rank={_MLA_KV_LORA_RANK} and "
+                f"qk_rope_head_dim={_MLA_ROPE_DIM}, got ({kv_lora_rank}, {qk_rope_head_dim})"
+            )
 
         ps = get_parallel_state()
         if num_heads % ps.tp_size != 0:
             raise ValueError(f"MLA num_heads ({num_heads}) must be divisible by tp_size ({ps.tp_size})")
 
+        self.tp_rank = ps.tp_rank
+        self.tp_size = ps.tp_size
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.local_num_heads = num_heads // ps.tp_size
@@ -68,7 +116,9 @@ class MlaDsaAttention(AttentionLayerBase):
         self.v_head_dim = v_head_dim
         self.kv_latent_dim = kv_lora_rank + qk_rope_head_dim
         self.scale = 1.0 / math.sqrt(self.qk_head_dim)
-        self.use_output_gate = mla_use_output_gate
+        self.rms_norm_eps = float(rms_norm_eps)
+        self.mla_kv_format = mla_kv_format
+        self.index_kv_format = index_kv_format
 
         self.q_a_proj = ReplicatedLinear(hidden_size, q_lora_rank, dtype, device, bias=False)
         self.q_a_layernorm = RMSNorm(q_lora_rank, rms_norm_eps, dtype, device)
@@ -76,9 +126,17 @@ class MlaDsaAttention(AttentionLayerBase):
 
         self.kv_a_proj_with_mqa = ReplicatedLinear(hidden_size, self.kv_latent_dim, dtype, device, bias=False)
         self.kv_a_layernorm = RMSNorm(kv_lora_rank, rms_norm_eps, dtype, device)
-        self.kv_b_proj = ColumnParallelLinear(
-            kv_lora_rank, num_heads * (qk_nope_head_dim + v_head_dim), dtype, device, bias=False
+
+        # 直接按权重吸收布局存储 kv_b_proj 拆分后的连续 [H_local, d_nope, 512] 与 [H_local, d_v, 512]（零额外显存）。
+        self.w_uk = nn.Parameter(
+            torch.empty((self.local_num_heads, qk_nope_head_dim, kv_lora_rank), dtype=dtype, device=device),
+            requires_grad=False,
         )
+        self.w_uv_t = nn.Parameter(
+            torch.empty((self.local_num_heads, v_head_dim, kv_lora_rank), dtype=dtype, device=device),
+            requires_grad=False,
+        )
+
         self.g_proj = (
             ColumnParallelLinear(hidden_size, num_heads * v_head_dim, dtype, device, bias=False)
             if mla_use_output_gate
@@ -94,106 +152,162 @@ class MlaDsaAttention(AttentionLayerBase):
         self.indexer_wq_b: Optional[ReplicatedLinear] = None
         self.indexer_wk: Optional[ReplicatedLinear] = None
         self.indexer_weights_proj: Optional[ReplicatedLinear] = None
-        self.indexer_k_norm: Optional[LayerNormFP32 | RMSNorm] = None
+        self.indexer_k_norm: Optional[LayerNormFP32] = None
 
         if dsa_config is not None:
             index_rope_dim = int(dsa_config.get("index_rope_dim", 0))
             if index_rope_dim != 0:
-                raise ValueError(f"MlaDsaAttention with mla_use_nope=True requires index_rope_dim=0, got {index_rope_dim}")
+                raise ValueError(
+                    f"MlaDsaAttention with mla_use_nope=True requires index_rope_dim=0, got {index_rope_dim}"
+                )
             self.index_num_heads = int(dsa_config["index_num_heads"])
             self.index_head_dim = int(dsa_config["index_head_dim"])
+            if self.index_head_dim != _DSA_INDEX_HEAD_DIM:
+                raise ValueError(
+                    f"MlaDsaAttention SM103 AOT requires index_head_dim={_DSA_INDEX_HEAD_DIM}, got {self.index_head_dim}"
+                )
             self.index_topk = int(dsa_config["index_topk"])
-            self.index_weight_scale = (self.index_head_dim ** -0.5) * (self.index_num_heads ** -0.5)
+            self.index_weight_scale = (self.index_head_dim**-0.5) * (self.index_num_heads**-0.5)
             k_norm_type = str(dsa_config.get("index_k_norm_type", "layernorm"))
+            if k_norm_type != "layernorm":
+                raise ValueError(f"MlaDsaAttention SM103 AOT requires index_k_norm_type='layernorm', got {k_norm_type!r}")
 
             self.indexer_wq_b = ReplicatedLinear(
                 q_lora_rank, self.index_num_heads * self.index_head_dim, dtype, device, bias=False
             )
             self.indexer_wk = ReplicatedLinear(hidden_size, self.index_head_dim, dtype, device, bias=False)
             self.indexer_weights_proj = ReplicatedLinear(hidden_size, self.index_num_heads, dtype, device, bias=False)
-            if k_norm_type == "layernorm":
-                self.indexer_k_norm = LayerNormFP32(self.index_head_dim, rms_norm_eps, device, bias=True)
-            elif k_norm_type == "rmsnorm":
-                self.indexer_k_norm = RMSNorm(self.index_head_dim, rms_norm_eps, dtype, device)
-            else:
-                raise ValueError(f"unsupported DSA index_k_norm_type: {k_norm_type!r}")
+            self.indexer_k_norm = LayerNormFP32(self.index_head_dim, rms_norm_eps, device, bias=True)
+
+    def load_kv_b_weight(self, loaded: torch.Tensor) -> None:
+        expected_shape = (self.num_heads * (self.qk_nope_head_dim + self.v_head_dim), self.kv_lora_rank)
+        if tuple(loaded.shape) != expected_shape:
+            raise ValueError(f"kv_b_proj weight shape mismatch: expected {expected_shape}, got {tuple(loaded.shape)}")
+        lo = self.tp_rank * self.local_num_heads
+        hi = lo + self.local_num_heads
+        local = loaded.view(self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank)[lo:hi]
+        self.w_uk.data.copy_(local[:, : self.qk_nope_head_dim, :].to(dtype=self.w_uk.dtype, device=self.w_uk.device))
+        self.w_uv_t.data.copy_(
+            local[:, self.qk_nope_head_dim :, :].to(dtype=self.w_uv_t.dtype, device=self.w_uv_t.device)
+        )
 
     def cache_group_spec(self) -> CacheGroupSpec:
         return CacheGroupSpec(CacheGroupKind.FULL)
 
     def backend_key(self) -> tuple[Any, ...]:
-        return (MlaDsaBackend, self.kv_latent_dim, self.index_head_dim)
+        return (MlaDsaBackend, self.mla_kv_format, self.index_kv_format if self.has_dsa else None)
 
     def create_backend(
         self, layers: Sequence[AttentionLayerBase], dtype: torch.dtype, device: torch.device
     ) -> MlaDsaBackend:
+        del dtype
         return MlaDsaBackend(
             num_layers=len(layers),
-            kv_latent_dim=self.kv_latent_dim,
-            index_head_dim=self.index_head_dim,
-            dtype=dtype,
+            mla_kv_format=self.mla_kv_format,
+            index_kv_format=self.index_kv_format if self.has_dsa else None,
             device=device,
         )
 
     def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         del positions
         num_tokens = hidden_states.shape[0]
-        q_latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
-        q = self.q_b_proj(q_latent).view(num_tokens, self.local_num_heads, self.qk_head_dim)
-
+        q_a_raw = self.q_a_proj(hidden_states)
         kv_a = self.kv_a_proj_with_mqa(hidden_states)
         c_kv_raw, k_pe = kv_a.split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
-        c_kv = self.kv_a_layernorm(c_kv_raw.contiguous())
-        kv_latent = torch.cat((c_kv, k_pe), dim=-1)
-
-        index_q: Optional[torch.Tensor] = None
-        index_k: Optional[torch.Tensor] = None
-        index_weights: Optional[torch.Tensor] = None
-        if self.has_dsa:
-            assert self.indexer_wq_b is not None
-            assert self.indexer_wk is not None
-            assert self.indexer_k_norm is not None
-            assert self.indexer_weights_proj is not None
-            index_q = self.indexer_wq_b(q_latent).view(num_tokens, self.index_num_heads, self.index_head_dim)
-            index_k = self.indexer_k_norm(self.indexer_wk(hidden_states))
-            index_weights = self.indexer_weights_proj(hidden_states).float() * self.index_weight_scale
-
         gate = self.g_proj(hidden_states) if self.g_proj is not None else None
 
         ctx = get_forward_context()
         if ctx.is_profile:
-            out = torch.empty((num_tokens, self.local_num_heads * self.v_head_dim), dtype=q.dtype, device=q.device)
+            _ = self.q_a_layernorm(q_a_raw)
+            out = torch.empty((num_tokens, self.local_num_heads * self.v_head_dim), dtype=q_a_raw.dtype, device=q_a_raw.device)
             if gate is not None:
                 out = laoyao_ops.mla_output_gate(out, gate)
             return self.o_proj(out)
 
-        backend = ctx.attn_backends[self.local_group_id]
+        backend: MlaDsaBackend = ctx.attn_backends[self.local_group_id]  # type: ignore[assignment]
         meta = ctx.attn_metadata[self.local_group_id]
-        attn_out = backend.forward(q, kv_latent, index_q, index_k, index_weights, self, meta)
-        attn_flat = attn_out.reshape(num_tokens, self.local_num_heads * self.v_head_dim).contiguous()
-        if gate is not None:
-            attn_flat = laoyao_ops.mla_output_gate(attn_flat, gate)
-        return self.o_proj(attn_flat)
+        mla_cache = backend.mla_caches[self.local_layer_idx]
+
+        idx_q: Optional[torch.Tensor] = None
+        idx_weights: Optional[torch.Tensor] = None
+        if self.has_dsa:
+            idx_k_raw = self.indexer_wk(hidden_states)  # type: ignore[misc]
+            idx_cache = backend.idx_caches[self.local_layer_idx]
+            q_latent, _ = laoyao_ops.dsa_fused_prologue(
+                q_a_raw,
+                c_kv_raw,
+                k_pe,
+                idx_k_raw,
+                self.q_a_layernorm.weight,
+                self.kv_a_layernorm.weight,
+                self.indexer_k_norm.weight,  # type: ignore[union-attr]
+                self.indexer_k_norm.bias,  # type: ignore[union-attr]
+                self.rms_norm_eps,
+                None,
+                mla_cache,
+                meta.slot_mapping,
+                idx_cache,
+                meta.slot_mapping,
+                mla_kv_format=backend.mla_kv_format,
+                index_kv_format=backend.index_kv_format,
+                mla_k_scale=backend.mla_k_scale,
+            )
+            idx_q = self.indexer_wq_b(q_latent).view(num_tokens, self.index_num_heads, self.index_head_dim)  # type: ignore[misc]
+            idx_weights = self.indexer_weights_proj(hidden_states)  # type: ignore[misc]
+        else:
+            q_latent = self.q_a_layernorm(q_a_raw)
+            c_kv = self.kv_a_layernorm(c_kv_raw.contiguous())
+            laoyao_ops.mla_kv_cache_insert(
+                c_kv,
+                k_pe,
+                mla_cache,
+                meta.slot_mapping,
+                kv_format=backend.mla_kv_format,
+                k_scale=backend.mla_k_scale,
+            )
+
+        q_full = self.q_b_proj(q_latent).view(num_tokens, self.local_num_heads, self.qk_head_dim)
+        q_nope, q_pe = q_full.split((self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1)
+        # 权重吸收：q_nope_abs[t, h, 512] = q_nope[t, h, 128] @ W_UK[h, 128, 512]；mla_q_concat_quant 原生吃转置步幅零拷贝。
+        q_nope_abs = torch.bmm(q_nope.transpose(0, 1), self.w_uk).transpose(0, 1)
+        q_mla = laoyao_ops.mla_q_concat_quant(q_nope_abs, q_pe, q_scale=backend.mla_q_scale)
+
+        latent_out = backend.forward_mla(q_mla, idx_q, idx_weights, self, meta)
+        # 单核融合 latent @ W_UV^T * sigmoid(gate)。
+        attn_out = laoyao_ops.mla_value_gate(latent_out, self.w_uv_t, gate, w_uv_transposed=True)
+        return self.o_proj(attn_out.reshape(num_tokens, self.local_num_heads * self.v_head_dim))
 
 
 class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
-    """Packs `[kv_latent (576) | index_k (128)]` per token in TP-shared Layer-First PhysicalKVPool."""
+    """Packs `[mla_page | idx_page]` zero-copy strided views inside one TP-shared Layer-First PhysicalKVPool."""
 
     def __init__(
         self,
         num_layers: int,
-        kv_latent_dim: int,
-        index_head_dim: int,
-        dtype: torch.dtype,
+        mla_kv_format: KVCacheFormat,
+        index_kv_format: Optional[KVCacheFormat],
         device: torch.device,
     ) -> None:
         self._num_layers = num_layers
-        self.kv_latent_dim = kv_latent_dim
-        self.index_head_dim = index_head_dim
-        self.token_dim = kv_latent_dim + index_head_dim
-        self.dtype = dtype
+        self.mla_kv_format = mla_kv_format
+        self.index_kv_format = index_kv_format
         self.device = device
-        self.kv_cache: Optional[torch.Tensor] = None
+
+        self._mla_row_bytes = _mla_row_bytes(mla_kv_format)
+        self._idx_row_bytes = _idx_row_bytes(index_kv_format) if index_kv_format is not None else 0
+        self.mla_q_scale: Optional[torch.Tensor] = (
+            torch.ones((1,), dtype=torch.float32, device=device)
+            if mla_kv_format == KVCacheFormat.FP8_E4M3
+            else None
+        )
+        self.mla_k_scale: Optional[torch.Tensor] = (
+            torch.ones((1,), dtype=torch.float32, device=device)
+            if mla_kv_format == KVCacheFormat.FP8_E4M3
+            else None
+        )
+
+        self.mla_caches: list[torch.Tensor] = []
+        self.idx_caches: list[torch.Tensor] = []
 
     def cache_group_spec(self) -> CacheGroupSpec:
         return CacheGroupSpec(CacheGroupKind.FULL)
@@ -205,17 +319,54 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
     def tp_shared_kv(self) -> bool:
         return True
 
+    def _page_layout(self, page_size: int) -> tuple[int, int]:
+        mla_page_bytes = _align16(page_size * self._mla_row_bytes)
+        idx_page_bytes = _align16(page_size * self._idx_row_bytes) if self._idx_row_bytes > 0 else 0
+        return mla_page_bytes, idx_page_bytes
+
     def page_bytes_per_layer(self, page_size: int) -> int:
-        elem_bytes = torch.empty((), dtype=self.dtype).element_size()
-        return page_size * self.token_dim * elem_bytes
+        mla_b, idx_b = self._page_layout(page_size)
+        return mla_b + idx_b
 
     def init_pool(self, hbm_pool: PhysicalKVPool, page_size: int, max_reqs: int, max_model_len: int) -> None:
         self._init_block_table(max_reqs, max_model_len, page_size, self.device)
-        # 零拷贝绑定统一 Layer-First HBM 物理池：[L, num_blocks+1, page_size, kv_latent_dim + index_head_dim]。
-        self.kv_cache = hbm_pool.view_as(self.dtype, (page_size, self.token_dim))
+        mla_page_bytes, _ = self._page_layout(page_size)
+        stride_bytes = hbm_pool.page_bytes_per_layer
+        num_slots = hbm_pool.total_slots
+
+        self.mla_caches = []
+        self.idx_caches = []
+        for l_idx in range(self._num_layers):
+            raw = hbm_pool.layer_tensor(l_idx)  # [num_slots, stride_bytes] uint8
+            if self.mla_kv_format == KVCacheFormat.BF16:
+                raw_bf16 = raw.view(torch.bfloat16)
+                mla_view = torch.as_strided(
+                    raw_bf16,
+                    (num_slots, page_size, _MLA_LATENT_DIM),
+                    (stride_bytes // 2, _MLA_LATENT_DIM, 1),
+                    storage_offset=raw_bf16.storage_offset(),
+                )
+            else:
+                mla_view = torch.as_strided(
+                    raw,
+                    (num_slots, page_size, self._mla_row_bytes),
+                    (stride_bytes, self._mla_row_bytes, 1),
+                    storage_offset=raw.storage_offset(),
+                )
+            self.mla_caches.append(mla_view)
+
+            if self._idx_row_bytes > 0:
+                idx_view = torch.as_strided(
+                    raw,
+                    (num_slots, page_size, self._idx_row_bytes),
+                    (stride_bytes, self._idx_row_bytes, 1),
+                    storage_offset=raw.storage_offset() + mla_page_bytes,
+                )
+                self.idx_caches.append(idx_view)
 
     def release_pool(self) -> None:
-        self.kv_cache = None
+        self.mla_caches = []
+        self.idx_caches = []
 
     def free_slots(self, freed_slots: list[int]) -> None:
         self._free_block_table_slots(freed_slots)
@@ -225,89 +376,177 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
 
     def prepare_metadata(self, batch: StepBatch) -> MlaDsaMetadata:
         phys_blocks, block_offsets = self._compute_block_offsets(batch)
+        slot_mapping = (phys_blocks * self.page_size + block_offsets).to(torch.int32).contiguous()
+        max_seq_len = max(batch.seq_lens_cpu) if batch.seq_lens_cpu else 0
+        max_active_blocks = max(1, (max_seq_len + self.page_size - 1) // self.page_size)
+        bt_active = self.block_table.index_select(0, batch.req_slots.long())[:, :max_active_blocks].contiguous()
+        uniform_q_len = len(set(batch.q_lens_cpu)) <= 1
+
+        if batch.is_decode:
+            return MlaDsaMetadata(
+                slot_mapping=slot_mapping,
+                seq_lens=batch.seq_lens,
+                positions=batch.positions,
+                block_table_active=bt_active,
+                is_decode=True,
+                uniform_q_len=True,
+                max_seq_len_cpu=max_seq_len,
+            )
+
+        q_tok_to_seq: list[int] = []
+        kv_tok_to_seq: list[int] = []
+        cu_kv: list[int] = [0]
+        ks_list: list[int] = []
+        ke_list: list[int] = []
+        for i, (ql, sl) in enumerate(zip(batch.q_lens_cpu, batch.seq_lens_cpu)):
+            kv_base = cu_kv[-1]
+            cu_kv.append(kv_base + sl)
+            kv_tok_to_seq.extend([i] * sl)
+            start_pos = sl - ql
+            for p in range(start_pos, sl):
+                q_tok_to_seq.append(i)
+                ks_list.append(kv_base)
+                ke_list.append(kv_base + p + 1)
+
+        dev = self.device
         return MlaDsaMetadata(
-            phys_blocks=phys_blocks,
-            block_offsets=block_offsets,
-            q_lens_cpu=batch.q_lens_cpu,
-            seq_lens_cpu=batch.seq_lens_cpu,
-            req_slots_cpu=batch.req_slots_cpu,
+            slot_mapping=slot_mapping,
+            seq_lens=batch.seq_lens,
+            positions=batch.positions,
+            block_table_active=bt_active,
+            is_decode=False,
+            uniform_q_len=uniform_q_len,
+            max_seq_len_cpu=max_seq_len,
+            q_token_to_seq=torch.tensor(q_tok_to_seq, dtype=torch.int32, device=dev),
+            cu_kv_lens=torch.tensor(cu_kv, dtype=torch.int32, device=dev),
+            kv_token_to_seq=torch.tensor(kv_tok_to_seq, dtype=torch.int32, device=dev),
+            cu_seqlen_ks=torch.tensor(ks_list, dtype=torch.int32, device=dev),
+            cu_seqlen_ke=torch.tensor(ke_list, dtype=torch.int32, device=dev),
         )
 
-    def forward(  # type: ignore[override]
+    def _quant_indexer_q(
+        self, idx_q: torch.Tensor, idx_weights: torch.Tensor, weight_scale: float
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+        res = laoyao_ops.dsa_indexer_q_quant_fold(
+            idx_q, idx_weights, weight_scale, quant_format=self.index_kv_format  # type: ignore[arg-type]
+        )
+        if self.index_kv_format == KVCacheFormat.MXFP4:
+            q_idx, q_sc, w_fold = res  # type: ignore[misc]
+            return q_idx, q_sc, w_fold
+        q_idx, w_fold = res  # type: ignore[misc]
+        return q_idx, None, w_fold
+
+    def _run_sparse_mla(
         self,
-        q: torch.Tensor,
-        kv_latent: torch.Tensor,
-        index_q: Optional[torch.Tensor],
-        index_k: Optional[torch.Tensor],
-        index_weights: Optional[torch.Tensor],
+        q_mla: torch.Tensor,
+        mla_cache: torch.Tensor,
+        req_ids: torch.Tensor,
+        bt: torch.Tensor,
+        topk_logical: torch.Tensor,
+        sm_scale: float,
+    ) -> torch.Tensor:
+        phys_topk, valid_counts = laoyao_ops.sparse_mla_index_remap(
+            req_ids, bt, topk_logical, block_size=self.page_size, compact_to_front=True
+        )
+        return laoyao_ops.sparse_mla_fwd(
+            q_mla,
+            mla_cache,
+            phys_topk,
+            kv_format=self.mla_kv_format,
+            valid_counts=valid_counts,
+            q_scale=self.mla_q_scale,
+            k_scale=self.mla_k_scale,
+            sm_scale=sm_scale,
+            block_size=self.page_size,
+        )
+
+    def forward_mla(
+        self,
+        q_mla: torch.Tensor,
+        idx_q: Optional[torch.Tensor],
+        idx_weights: Optional[torch.Tensor],
         layer: MlaDsaAttention,
         meta: MlaDsaMetadata,
     ) -> torch.Tensor:
-        assert self.kv_cache is not None
-        layer_cache = self.kv_cache[layer.local_layer_idx]  # [B+1, P, token_dim]
+        mla_cache = self.mla_caches[layer.local_layer_idx]
+        bt = meta.block_table_active
+        use_dsa_sparse = layer.has_dsa and meta.max_seq_len_cpu > layer.index_topk
 
-        # 1. 向量化写入本步新算的 [kv_latent | index_k] 至统一物理页视图。
-        if self.index_head_dim > 0:
-            assert index_k is not None
-            packed = torch.cat((kv_latent, index_k), dim=-1)
-        else:
-            packed = kv_latent
-        layer_cache[meta.phys_blocks, meta.block_offsets] = packed
-
-        # 2. 按请求从 paged 池聚合压缩 KV 并执行 NoPE Sparse-MLA + DSA（Stage 3a 精确数学实现）。
-        out = torch.empty((q.shape[0], layer.local_num_heads, layer.v_head_dim), dtype=q.dtype, device=q.device)
-        offset = 0
-        for req_slot, q_len, kv_len in zip(meta.req_slots_cpu, meta.q_lens_cpu, meta.seq_lens_cpu):
-            num_pages = (kv_len + self.page_size - 1) // self.page_size
-            page_ids = self.block_table[req_slot, :num_pages].long()
-            seq_packed = layer_cache.index_select(0, page_ids).reshape(-1, self.token_dim)[:kv_len]
-
-            kv_seq = seq_packed[:, : self.kv_latent_dim]
-            c_kv_seq = kv_seq[:, : layer.kv_lora_rank]
-            k_pe_seq = kv_seq[:, layer.kv_lora_rank :]  # [kv_len, qk_rope_head_dim]
-
-            kv_b = layer.kv_b_proj(c_kv_seq).view(
-                kv_len, layer.local_num_heads, layer.qk_nope_head_dim + layer.v_head_dim
+        # 1. 短上下文（<= index_topk 且非 FP8_DS_MLA）统一 batch 或纯 Decode：直走单核 dense_mla_fwd（跳过 Indexer）。
+        if not use_dsa_sparse and meta.uniform_q_len and self.mla_kv_format != KVCacheFormat.FP8_DS_MLA:
+            return laoyao_ops.dense_mla_fwd(
+                q_mla,
+                mla_cache,
+                bt,
+                meta.seq_lens,
+                kv_format=self.mla_kv_format,
+                sm_scale=layer.scale,
+                q_scale=self.mla_q_scale,
+                k_scale=self.mla_k_scale,
+                causal=True,
             )
-            k_nope, v_seq = kv_b.split((layer.qk_nope_head_dim, layer.v_head_dim), dim=-1)
-            k_pe_exp = k_pe_seq.unsqueeze(1).expand(kv_len, layer.local_num_heads, layer.qk_rope_head_dim)
-            k_seq = torch.cat((k_nope, k_pe_exp), dim=-1)  # [kv_len, H_local, qk_head_dim]
 
-            q_i = q[offset : offset + q_len].transpose(0, 1).unsqueeze(0)  # [1, H_local, q_len, qk_head_dim]
-            k_i = k_seq.transpose(0, 1).unsqueeze(0)
-            v_i = v_seq.transpose(0, 1).unsqueeze(0)
+        # 2. 长上下文纯 Decode（> index_topk）：DSA Paged Indexer -> TopK -> Remap -> Sparse MLA。
+        if meta.is_decode:
+            idx_cache = self.idx_caches[layer.local_layer_idx]
+            q_idx, q_sc, w_fold = self._quant_indexer_q(idx_q, idx_weights, layer.index_weight_scale)  # type: ignore[arg-type]
+            logits = laoyao_ops.dsa_indexer_mqa_logits_paged(
+                q_idx,
+                idx_cache,
+                w_fold,
+                meta.seq_lens,
+                bt,
+                q_scales=q_sc,
+                kv_format=self.index_kv_format,
+                next_n=1,
+                causal_verify=True,
+                skip_short_threshold=layer.index_topk,
+            )
+            topk = laoyao_ops.dsa_topk_select(logits, seq_lens=meta.seq_lens, top_k=layer.index_topk)
+            req_ids = torch.arange(bt.shape[0], dtype=torch.int32, device=self.device)
+            return self._run_sparse_mla(q_mla, mla_cache, req_ids, bt, topk, layer.scale)
 
-            q_pos = torch.arange(kv_len - q_len, kv_len, device=q.device)
-            k_pos = torch.arange(kv_len, device=q.device)
-            causal_mask = k_pos.unsqueeze(0) <= q_pos.unsqueeze(1)  # [q_len, kv_len]
+        # 3. 变长短上下文（如 Chunked/Mixed 批内各请求 q_len 不等，或 FP8_DS_MLA）：直接构造因果逻辑索引走 sparse_mla_fwd。
+        if not use_dsa_sparse:
+            cols = torch.arange(meta.max_seq_len_cpu, dtype=torch.int32, device=self.device).unsqueeze(0)
+            topk_dense = torch.where(cols <= meta.positions.unsqueeze(1), cols, -1)
+            return self._run_sparse_mla(q_mla, mla_cache, meta.q_token_to_seq, bt, topk_dense, layer.scale)  # type: ignore[arg-type]
 
-            if layer.has_dsa and kv_len > layer.index_topk:
-                assert index_q is not None and index_weights is not None
-                idx_k_seq = seq_packed[:, self.kv_latent_dim :]  # [kv_len, index_head_dim]
-                idx_q_i = index_q[offset : offset + q_len].float()
-                idx_w_i = index_weights[offset : offset + q_len]  # [q_len, index_num_heads]
-                raw_dot = torch.einsum("qhd,kd->qhk", idx_q_i, idx_k_seq.float())
-                scores = (F.relu(raw_dot) * idx_w_i.unsqueeze(-1)).sum(dim=1)  # [q_len, kv_len]
-                scores = scores.masked_fill(~causal_mask, float("-inf"))
+        # 4. 长上下文 Prefill / Chunked Prefill / Mixed（> index_topk）：完整 DSA Prefill 链 -> Sparse MLA。
+        idx_cache = self.idx_caches[layer.local_layer_idx]
+        q_idx, q_sc, w_fold = self._quant_indexer_q(idx_q, idx_weights, layer.index_weight_scale)  # type: ignore[arg-type]
+        k_gath, k_sc = laoyao_ops.dsa_indexer_k_gather(
+            idx_cache, bt, meta.cu_kv_lens, meta.kv_token_to_seq, meta.seq_lens, kv_format=self.index_kv_format  # type: ignore[arg-type]
+        )
+        if layer.index_num_heads == _DSA_FUSED_PREFILL_HEADS:
+            topk = laoyao_ops.dsa_fused_mqa_topk_prefill(
+                q_idx,
+                k_gath,
+                k_sc,
+                w_fold,
+                meta.cu_seqlen_ks,  # type: ignore[arg-type]
+                meta.cu_seqlen_ke,  # type: ignore[arg-type]
+                q_scales=q_sc,
+                kv_format=self.index_kv_format,  # type: ignore[arg-type]
+                top_k=layer.index_topk,
+            )
+        else:
+            logits = laoyao_ops.dsa_indexer_mqa_logits_prefill(
+                q_idx,
+                k_gath,
+                k_sc,
+                w_fold,
+                meta.cu_seqlen_ks,  # type: ignore[arg-type]
+                meta.cu_seqlen_ke,  # type: ignore[arg-type]
+                q_scales=q_sc,
+                kv_format=self.index_kv_format,  # type: ignore[arg-type]
+                max_seqlen_k=meta.max_seq_len_cpu,
+            )
+            row_starts = torch.zeros_like(meta.cu_seqlen_ks)  # type: ignore[arg-type]
+            row_ends = meta.cu_seqlen_ke - meta.cu_seqlen_ks  # type: ignore[operator]
+            topk = laoyao_ops.dsa_topk_select(logits, row_starts, row_ends, top_k=layer.index_topk)
 
-                topk_idx = scores.topk(layer.index_topk, dim=-1, sorted=False).indices
-                sparse_mask = torch.zeros_like(causal_mask)
-                sparse_mask.scatter_(1, topk_idx, True)
-                # 对历史长度 <= index_topk 的 query 行保留全部因果键。
-                short_rows = (q_pos + 1) <= layer.index_topk
-                attn_mask = torch.where(short_rows.unsqueeze(1), causal_mask, sparse_mask & causal_mask)
-                attn_out = F.scaled_dot_product_attention(
-                    q_i, k_i, v_i, attn_mask=attn_mask.unsqueeze(0).unsqueeze(0), scale=layer.scale, is_causal=False
-                )
-            elif q_len == 1:
-                attn_out = F.scaled_dot_product_attention(q_i, k_i, v_i, scale=layer.scale, is_causal=False)
-            elif q_len == kv_len:
-                attn_out = F.scaled_dot_product_attention(q_i, k_i, v_i, scale=layer.scale, is_causal=True)
-            else:
-                attn_out = F.scaled_dot_product_attention(
-                    q_i, k_i, v_i, attn_mask=causal_mask.unsqueeze(0).unsqueeze(0), scale=layer.scale, is_causal=False
-                )
+        return self._run_sparse_mla(q_mla, mla_cache, meta.q_token_to_seq, bt, topk, layer.scale)  # type: ignore[arg-type]
 
-            out[offset : offset + q_len] = attn_out.squeeze(0).transpose(0, 1)
-            offset += q_len
-        return out
+    def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:  # type: ignore[override]
+        raise NotImplementedError("MlaDsaAttention calls MlaDsaBackend.forward_mla directly")
