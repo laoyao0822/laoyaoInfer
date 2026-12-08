@@ -331,6 +331,54 @@ void runtime_with_engine_serves_real_grpc_stream() {
     CHECK(ch->is_shutdown());
 }
 
+void runtime_auto_mounts_cuda_graph_planner_from_server_args() {
+    auto ch_ptr = std::make_unique<InProcessWorkerChannel>(make_tp2_specs());
+    auto* ch = ch_ptr.get();
+    std::mutex mu;
+    std::vector<std::optional<GraphStepMeta>> seen_metas;
+    ch->set_dispatch_handler([&](std::span<const ExecutionPlan> plans) {
+        for (const auto& p : plans) {
+            if (p.rank != 0 || p.kind == ExecutionKind::Cleanup) continue;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                seen_metas.push_back(p.graph_meta);
+            }
+            WorkerOutput out{.step_id = p.step_id, .rank = p.rank};
+            for (const auto& r : p.new_requests) out.items.push_back({r.request_id, r.end, {99}, false});
+            for (const auto& r : p.cached_requests) out.items.push_back({r.request_id, r.end, {99}, false});
+            ch->push_output(std::move(out));
+        }
+    });
+
+    ServerArgs args;
+    args.listen_address = "127.0.0.1:0";
+    args.role = InstanceRole::Decode;
+    args.parallel.tp_size = 2;
+    args.scheduler.max_batch_size = 16;
+    args.engine.enable_cuda_graph = true;
+    args.engine.cuda_graph_max_bs = 6;  // 自动解析为 {1, 2, 4, 6}
+
+    InstanceRuntime runtime(args, std::move(ch_ptr), "rt-cg-auto");
+    runtime.start_engine();
+    CHECK(runtime.io().try_submit(make_request("d1", {}, 1, {99})));
+    CHECK(runtime.io().try_submit(make_request("d2", {}, 1, {99})));
+    CHECK(runtime.io().try_submit(make_request("d3", {}, 1, {99})));
+    std::thread loop([&] { runtime.run(); });
+
+    std::size_t finished = 0;
+    CHECK(wait_until([&] {
+        for (const auto& out : runtime.io().take_outputs()) {
+            if (out.finish_reason.has_value()) ++finished;
+        }
+        return finished == 3;
+    }));
+
+    runtime.stop();
+    loop.join();
+    CHECK(seen_metas.size() == 1);
+    CHECK(seen_metas[0] == (GraphStepMeta{GraphMode::Full, 4, 4}));
+}
+
 }  // namespace
 
 int main() {
@@ -341,5 +389,6 @@ int main() {
     runtime_with_engine_streams_decode_until_eos();
     runtime_exits_cleanly_and_fails_requests_on_worker_crash();
     runtime_with_engine_serves_real_grpc_stream();
+    runtime_auto_mounts_cuda_graph_planner_from_server_args();
     return 0;
 }

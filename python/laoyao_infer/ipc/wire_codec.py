@@ -41,6 +41,11 @@ class ExecutionKind(IntEnum):
     DUMMY = 3
 
 
+class GraphMode(IntEnum):
+    EAGER = 0
+    FULL = 1
+
+
 @dataclass
 class CacheGroupSpec:
     kind: CacheGroupKind = CacheGroupKind.FULL
@@ -148,6 +153,13 @@ class KVTransferOp:
 
 
 @dataclass
+class GraphStepMeta:
+    mode: GraphMode = GraphMode.EAGER
+    padded_tokens: int = 0
+    padded_bs: int = 0
+
+
+@dataclass
 class ExecutionPlan:
     step_id: int = 0
     rank: int = 0
@@ -156,6 +168,7 @@ class ExecutionPlan:
     cached_requests: list[CachedRequestExec] = field(default_factory=list)
     finished_request_ids: list[str] = field(default_factory=list)
     transfers: list[KVTransferOp] = field(default_factory=list)
+    graph_meta: Optional[GraphStepMeta] = None
 
 
 @dataclass
@@ -412,8 +425,15 @@ def decode_execution_plan(payload: bytes | memoryview) -> ExecutionPlan:
         )
         for _ in range(n_xfers)
     ]
+    graph_meta: Optional[GraphStepMeta] = None
+    if r.flag():
+        graph_meta = GraphStepMeta(
+            mode=GraphMode(r.u8()),
+            padded_tokens=r.u64(),
+            padded_bs=r.u64(),
+        )
     r.expect_eof()
-    return ExecutionPlan(step_id, rank, kind, new_requests, cached_requests, finished_ids, transfers)
+    return ExecutionPlan(step_id, rank, kind, new_requests, cached_requests, finished_ids, transfers, graph_meta)
 
 
 class IpcSocket:

@@ -11,12 +11,12 @@
 | --- | --- | --- | --- |
 | **启动握手** | Worker → Engine | `WorkerSpec` | `rank`、本 rank 缓存组规格（Full / SWA / KDA 及页长）、各 `LocalPoolSpec`（`local_pool_id`、`available_blocks`、`group_indices`、`PoolTier`、`tp_shared`、`bytes_per_block`） |
 | | Engine → Worker | `KVInitPlan` | 各 `LocalPoolAllocation`（`local_pool_id`、`num_blocks`、`PoolTier`、`bytes_per_block`、`shm_fd_index`）及实例 `cache_namespace`；存在真实 `HostDRAM` 池时，经 `AF_UNIX` `SCM_RIGHTS` 随帧附带对应 `memfd` 文件描述符（[GPU / 共享 DRAM 物理池](../worker/kv-pool.md)） |
-| **单步执行** | Engine → Worker | `ExecutionPlan` | `step_id`、`rank`、类型（Prefill / Decode / Cleanup / Dummy）、`new_requests`（首次全量）、`cached_requests`（续步增量）、`finished_request_ids`（排序清理列表），以及 `transfers: vector<KVTransferOp>`（`{transfer_id, src_local_pool_id, src_page_id, dst_local_pool_id, dst_page_id}`，承载 L2↔L1 迁址与 per-layer 搬运，无搬运时为空零开销） |
+| **单步执行** | Engine → Worker | `ExecutionPlan` | `step_id`、`rank`、类型（Prefill / Decode / Cleanup / Dummy）、`new_requests`（首次全量）、`cached_requests`（续步增量）、`finished_request_ids`（排序清理列表）、`transfers: vector<KVTransferOp>`（承载 L2↔L1 搬运，无搬运时为空零开销），以及 `graph_meta: optional<GraphStepMeta>`（`{mode, padded_tokens, padded_bs}`，未挂载 `CudaGraphPlanner` 时为 `nullopt`） |
 | | Worker → Engine | `WorkerOutput` | `step_id`、各 DP 域 `output_rank(dp)` 回传的每条请求实际确认终点 `confirmed_end`、采样/MTP 新 token 列表、失败标记，以及 `completed_transfers: vector<TransferResult>`（`{transfer_id, success}`，透传归还 `MigrationLease` 等搬运回执） |
 
 ## 按 rank 块表增量与规划流水线（`KvDeltaPlanner`）
 
-`KVManager` 仅在 `RequestKV` 中维护权威当前块表，不跟踪各 rank 同步进度；`StepPlanPipeline`（`csrc/engine/planner/`）按三阶段顺序调用已挂载的 `StepPlanner`，由 `KvDeltaPlanner` 提取 KV 增量、`KvTransferPlanner` 翻译本地池间搬运，最终冻结为每 rank 的 `ExecutionPlan`：[StepPlanPipeline](step-plan-pipeline.md) · [KvDeltaPlanner](kv-delta-planner.md) · [KvTransferPlanner](kv-transfer-planner.md) · [请求账本](../kv_manager/request-kv.md) · [StepPlan 与在途追踪](../scheduler/step-plan.md)
+`KVManager` 仅在 `RequestKV` 中维护权威当前块表，不跟踪各 rank 同步进度；`StepPlanPipeline`（`csrc/engine/planner/`）按三阶段顺序调用已挂载的 `StepPlanner`，由 `KvDeltaPlanner` 提取 KV 增量、`KvTransferPlanner` 翻译本地池间搬运、可选 `CudaGraphPlanner` 决策执行形态，最终冻结为每 rank 的 `ExecutionPlan`：[StepPlanPipeline](step-plan-pipeline.md) · [KvDeltaPlanner](kv-delta-planner.md) · [KvTransferPlanner](kv-transfer-planner.md) · [CudaGraphPlanner](cuda-graph-planner.md) · [请求账本](../kv_manager/request-kv.md) · [StepPlan 与在途追踪](../scheduler/step-plan.md)
 
 1. **首次入场（`new_requests`）**：该 rank 尚未见过该 `request_id`，下发完整初态（`prompt_token_ids`、生成与采样参数、本 rank 所属池的完整初始本地页号列表及 `[begin, end)` / `sample`）。
 2. **续步增量（`cached_requests`）**：仅对比上次游标提取新增部分：

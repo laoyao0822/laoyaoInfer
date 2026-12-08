@@ -42,7 +42,7 @@ ServerArgs ServerArgs::parse(int argc, const char* const argv[]) {
     }
     validate_scheduler_args(args.scheduler);
     validate_parallel_args(args.parallel);
-    validate_engine_args(args.engine);
+    validate_cuda_graph_args(args.engine, args.scheduler.max_batch_size);
     validate_kv_manager_args(args.kv_manager);
     if (args.parallel.dp_size > 1 && args.parallel.ep_size == 1) {
         throw std::invalid_argument("multi-DP requires ep_size > 1 (EP lockstep)");

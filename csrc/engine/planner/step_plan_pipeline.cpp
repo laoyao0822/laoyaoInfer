@@ -53,14 +53,17 @@ std::vector<ExecutionPlan> StepPlanPipeline::freeze(StepPlanDraft&& draft) {
         const bool has_work = !rank_draft.requests.empty() || !rank_draft.finished_request_ids.empty() ||
                               !rank_draft.transfers.empty();
         if (!rank_draft.emit && !has_work) continue;
+        const auto frozen_kind =
+            (!rank_draft.emit && rank_draft.requests.empty() && rank_draft.kind != ExecutionKind::Dummy)
+                ? ExecutionKind::Cleanup
+                : rank_draft.kind;
         ExecutionPlan exec{
             .step_id = draft.step_id,
             .rank = rank_draft.rank,
-            .kind = (!rank_draft.emit && rank_draft.requests.empty() && rank_draft.kind != ExecutionKind::Dummy)
-                        ? ExecutionKind::Cleanup
-                        : rank_draft.kind,
+            .kind = frozen_kind,
             .finished_request_ids = std::move(rank_draft.finished_request_ids),
             .transfers = std::move(rank_draft.transfers),
+            .graph_meta = frozen_kind == ExecutionKind::Cleanup ? std::nullopt : rank_draft.graph_meta,
         };
         for (auto& req : rank_draft.requests) {
             if (req.is_new) {

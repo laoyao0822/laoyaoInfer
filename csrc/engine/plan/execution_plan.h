@@ -6,12 +6,27 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace laoyao::infer {
 
 enum class ExecutionKind { Prefill, Decode, Cleanup, Dummy };
+
+// CudaGraphPlanner 预计算的单步执行形态；仅用于纯 Decode Full CUDA Graph，未启用时 ExecutionPlan::graph_meta 为空。
+enum class GraphMode : std::uint8_t {
+    Eager = 0,
+    Full = 1,
+};
+
+struct GraphStepMeta {
+    GraphMode mode = GraphMode::Eager;
+    std::size_t padded_tokens = 0;  // 捕获 bucket token 数（Eager 时为 0）。
+    std::size_t padded_bs = 0;      // Decode Full 对齐请求数（含 0 号槽 padding，Eager 时为 0）。
+
+    bool operator==(const GraphStepMeta&) const = default;
+};
 
 // 某个 rank 首次见到该请求时下发的全量初态（非首 PP stage 的 prompt_token_ids 为空）。
 struct NewRequestExec {
@@ -58,6 +73,7 @@ struct ExecutionPlan {
     std::vector<CachedRequestExec> cached_requests = {};
     std::vector<std::string> finished_request_ids = {};  // 排序后的退场清理列表，保证各 TP rank 槽位回收一致。
     std::vector<KVTransferOp> transfers = {};            // 可选本地池间搬运指令，无搬运时为空。
+    std::optional<GraphStepMeta> graph_meta = std::nullopt;  // 可选执行形态元信息，未挂载 CudaGraphPlanner 时为空。
 
     bool operator==(const ExecutionPlan&) const = default;
 };

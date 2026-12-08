@@ -12,6 +12,8 @@ from laoyao_infer.ipc.wire_codec import (
     CacheGroupSpec,
     ExecutionKind,
     FullSlotDelta,
+    GraphMode,
+    GraphStepMeta,
     InitAck,
     IpcSocket,
     LinearStateDelta,
@@ -151,6 +153,18 @@ def main() -> int:
                 return 4
 
             plan = decode_execution_plan(payload)
+            if mode == "check_graph_meta":
+                expected_meta = {
+                    1: GraphStepMeta(GraphMode.EAGER, 0, 0),
+                    2: GraphStepMeta(GraphMode.FULL, 2, 2),
+                    3: None,
+                    4: GraphStepMeta(GraphMode.FULL, 1, 1),
+                    5: GraphStepMeta(GraphMode.EAGER, 0, 0),
+                }.get(plan.step_id)
+                if plan.graph_meta != expected_meta:
+                    raise RuntimeError(
+                        f"rank {rank} step {plan.step_id} graph_meta mismatch: got {plan.graph_meta}, expected {expected_meta}"
+                    )
             for rid in plan.finished_request_ids:
                 active_reqs.discard(rid)
 

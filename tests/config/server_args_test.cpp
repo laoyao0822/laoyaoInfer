@@ -40,6 +40,8 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(defaults.engine.model_path.empty() && defaults.engine.page_size == 16 &&
           defaults.engine.gpu_memory_utilization == 0.85 && defaults.engine.dram_kv_gb == 0.0 &&
           defaults.engine.dram_kv_blocks == 0 && defaults.engine.dram_kv_hugepage_size == HugePageSize::None &&
+          !defaults.engine.enable_cuda_graph && defaults.engine.cuda_graph_max_bs == 0 &&
+          defaults.engine.cuda_graph_capture_sizes.empty() &&
           defaults.engine.cache_namespace == "default" && defaults.engine.handshake_timeout_ms == 600000 &&
           defaults.engine.shutdown_timeout_ms == 20000);
     CHECK(defaults.kv_manager == KVManagerArgs{});
@@ -61,6 +63,8 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
           configured.engine.gpu_memory_utilization == 0.75 && configured.engine.max_model_len == 4096 &&
           configured.engine.max_blocks == 128 && configured.engine.dram_kv_gb == 32.5 &&
           configured.engine.dram_kv_blocks == 512 && configured.engine.dram_kv_hugepage_size == HugePageSize::Size2MB &&
+          configured.engine.enable_cuda_graph && configured.engine.cuda_graph_max_bs == 32 &&
+          configured.engine.cuda_graph_capture_sizes.empty() &&
           configured.engine.dtype == "bfloat16" && configured.engine.cache_namespace == "llama-prod" &&
           configured.engine.master_port == 29600);
     CHECK(configured.kv_manager == (KVManagerArgs{true, 0.80, 0.60, 0.88, 0.70, 16, 32}));
@@ -86,6 +90,11 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
           overridden.engine.dram_kv_hugepage_size == HugePageSize::Size1GB);
     CHECK(parse({"infer", "--config", config_path, "--dram_kv_hugepage_size=none"}).engine.dram_kv_hugepage_size ==
           HugePageSize::None);
+    const auto cg_explicit = parse({"infer", "--config", config_path, "--cuda_graph_max_bs=0",
+                                    "--cuda_graph_capture_sizes=[1, 2, 4, 16]"});
+    CHECK(cg_explicit.engine.enable_cuda_graph && cg_explicit.engine.cuda_graph_max_bs == 0 &&
+          cg_explicit.engine.cuda_graph_capture_sizes == (std::vector<std::size_t>{1, 2, 4, 16}));
+    CHECK(!parse({"infer", "--config", config_path, "--enable_cuda_graph=false"}).engine.enable_cuda_graph);
     CHECK(!overridden.kv_manager.enable_watermark && overridden.kv_manager.hbm_high_watermark == 0.90 &&
           overridden.kv_manager.hbm_low_watermark == 0.60 && overridden.kv_manager.max_demote_per_step == 8);
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--schedule_policy", "other"}); }));
@@ -104,6 +113,16 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--gpu_memory_utilization=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dram_kv_gb=-1"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dram_kv_hugepage_size=4MB"}); }));
+    CHECK(rejects<std::invalid_argument>(
+        [] { parse({"infer", "--enable_cuda_graph=true", "--cuda_graph_max_bs=16", "--cuda_graph_capture_sizes=[1,2]"}); }));
+    CHECK(rejects<std::invalid_argument>(
+        [] { parse({"infer", "--enable_cuda_graph=true", "--cuda_graph_capture_sizes=[0,1,2]"}); }));
+    CHECK(rejects<std::invalid_argument>(
+        [] { parse({"infer", "--enable_cuda_graph=true", "--cuda_graph_capture_sizes=[1,4,4]"}); }));
+    CHECK(rejects<std::invalid_argument>(
+        [] { parse({"infer", "--max_batch_size=16", "--enable_cuda_graph=true", "--cuda_graph_max_bs=32"}); }));
+    CHECK(rejects<std::invalid_argument>(
+        [] { parse({"infer", "--max_batch_size=8", "--enable_cuda_graph=true", "--cuda_graph_capture_sizes=[1,2,16]"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--master_port=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--handshake_timeout_ms=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--hbm_low_watermark=0.9", "--hbm_high_watermark=0.8"}); }));

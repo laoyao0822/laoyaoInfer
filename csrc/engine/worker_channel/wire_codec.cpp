@@ -297,6 +297,12 @@ std::vector<std::uint8_t> encode_execution_plan(const ExecutionPlan& plan) {
         w.u32(static_cast<std::uint32_t>(xfer.dst_local_pool_id));
         w.u64(xfer.dst_page_id);
     }
+    w.flag(plan.graph_meta.has_value());
+    if (plan.graph_meta) {
+        w.u8(static_cast<std::uint8_t>(plan.graph_meta->mode));
+        w.u64(plan.graph_meta->padded_tokens);
+        w.u64(plan.graph_meta->padded_bs);
+    }
     return w.finish();
 }
 
@@ -443,6 +449,17 @@ ExecutionPlan decode_execution_plan(std::span<const std::uint8_t> payload) {
         xfer.dst_local_pool_id = r.u32();
         xfer.dst_page_id = r.u64();
         plan.transfers.push_back(xfer);
+    }
+    if (r.flag()) {
+        const auto mode_raw = r.u8();
+        if (mode_raw > static_cast<std::uint8_t>(GraphMode::Full)) {
+            throw std::runtime_error("invalid GraphMode in wire frame");
+        }
+        plan.graph_meta = GraphStepMeta{
+            .mode = static_cast<GraphMode>(mode_raw),
+            .padded_tokens = static_cast<std::size_t>(r.u64()),
+            .padded_bs = static_cast<std::size_t>(r.u64()),
+        };
     }
     r.expect_eof();
     return plan;

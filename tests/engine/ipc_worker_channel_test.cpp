@@ -1,5 +1,8 @@
 #include "../scheduler/check.h"
 #include "engine/engine.h"
+#include "engine/planner/cuda_graph_planner.h"
+#include "engine/planner/kv_delta_planner.h"
+#include "engine/planner/kv_transfer_planner.h"
 #include "engine/worker_channel/ipc_worker_channel.h"
 #include "engine/worker_channel/shared_memory_region.h"
 #include "engine/worker_channel/wire_codec.h"
@@ -105,6 +108,27 @@ void wire_codec_round_trips_all_message_types() {
     };
     const auto plan_frame = wire::encode_execution_plan(plan);
     CHECK(wire::decode_execution_plan(std::span(plan_frame).subspan(wire::kFrameHeaderBytes)) == plan);
+
+    ExecutionPlan plan_eager = plan;
+    plan_eager.graph_meta = GraphStepMeta{.mode = GraphMode::Eager, .padded_tokens = 0, .padded_bs = 0};
+    const auto eager_frame = wire::encode_execution_plan(plan_eager);
+    CHECK(wire::decode_execution_plan(std::span(eager_frame).subspan(wire::kFrameHeaderBytes)) == plan_eager);
+
+    ExecutionPlan plan_full = plan;
+    plan_full.kind = ExecutionKind::Decode;
+    plan_full.graph_meta = GraphStepMeta{.mode = GraphMode::Full, .padded_tokens = 8, .padded_bs = 8};
+    const auto full_frame = wire::encode_execution_plan(plan_full);
+    CHECK(wire::decode_execution_plan(std::span(full_frame).subspan(wire::kFrameHeaderBytes)) == plan_full);
+
+    auto bad_graph_frame = full_frame;
+    bad_graph_frame[bad_graph_frame.size() - 17] = 99;  // invalid GraphMode byte
+    bool bad_graph_threw = false;
+    try {
+        (void)wire::decode_execution_plan(std::span(bad_graph_frame).subspan(wire::kFrameHeaderBytes));
+    } catch (const std::runtime_error&) {
+        bad_graph_threw = true;
+    }
+    CHECK(bad_graph_threw);
 
     const WorkerOutput output{42, 0, {{"r1", 3, {7, 8}, false}, {"r2", 0, {}, true}}, {{77, true}, {78, false}}};
     const auto out_frame = wire::encode_worker_output(output);
@@ -662,6 +686,64 @@ void shared_memory_region_prefault_and_hugetlb(const std::string& python_root, c
     }
 }
 
+// 10. C++ CudaGraphPlanner -> IpcWorkerChannel -> Python wire_codec 跨进程 GraphStepMeta 校验。
+void ipc_cuda_graph_planner_wire_interop(const std::string& python_root, const std::string& worker_script) {
+    auto channel = std::make_unique<IpcWorkerChannel>(make_launch_config(python_root, worker_script, "check_graph_meta"));
+    Engine::PlannerFactory factory = [](const ParallelTopology&, PoolBindingTable bindings) {
+        std::vector<std::unique_ptr<StepPlanner>> planners;
+        planners.push_back(std::make_unique<KvDeltaPlanner>(bindings));
+        planners.push_back(std::make_unique<KvTransferPlanner>(std::move(bindings)));
+        planners.push_back(std::make_unique<CudaGraphPlanner>(CudaGraphPlannerConfig{{1, 2, 4}}));
+        return planners;
+    };
+    Engine engine(ParallelTopology({.tp_size = 2}), std::move(channel), "ipc-cg", std::move(factory));
+    const auto layout = engine.start();
+    KVManager kv(layout);
+
+    const std::vector<TokenId> prompt{1, 2, 3, 4};
+    (void)kv.exchange(std::array{KVManager::Request{"A", prompt}, KVManager::Request{"B", prompt}});
+    CHECK(kv.prepare("A", 4) && kv.prepare("B", 4));
+
+    // step 1: Prefill -> Python 校验 Eager(0, 0)。
+    engine.submit({.step_id = 1,
+                   .kind = StepKind::Prefill,
+                   .items = {{"A", 0, 4, true, {0}}, {"B", 0, 4, true, {0}}},
+                   .new_requests = {{"A", prompt, 4, {}}, {"B", prompt, 4, {}}}},
+                  kv);
+    std::optional<StepResult> r1;
+    CHECK(wait_until([&] { return (r1 = engine.poll_result()).has_value(); }));
+    CHECK(r1 && r1->items.size() == 2);
+
+    // step 2: 2 条 Decode -> Python 校验 Full(2, 2)。
+    CHECK(kv.prepare("A", 5) && kv.prepare("B", 5));
+    engine.submit({.step_id = 2,
+                   .kind = StepKind::Decode,
+                   .items = {{"A", 4, 5, true, {0}}, {"B", 4, 5, true, {0}}}},
+                  kv);
+    std::optional<StepResult> r2;
+    CHECK(wait_until([&] { return (r2 = engine.poll_result()).has_value(); }));
+    CHECK(r2 && r2->items.size() == 2);
+
+    // step 3: Cleanup -> Python 校验 graph_meta is None；step 4: Dummy -> Python 校验 Full(1, 1)。
+    engine.submit_cleanup(3, std::array<std::string, 2>{"A", "B"});
+    engine.submit_dummy(4);
+
+    // step 5: 新 Prefill 回包作同步栅栏，确保两卡已完成 step 3/4 的 graph_meta 校验后再停机。
+    const std::vector<TokenId> prompt_c{5, 6, 7, 8};
+    (void)kv.exchange(std::array{KVManager::Request{"C", prompt_c}});
+    CHECK(kv.prepare("C", 4));
+    engine.submit({.step_id = 5,
+                   .kind = StepKind::Prefill,
+                   .items = {{"C", 0, 4, true, {0}}},
+                   .new_requests = {{"C", prompt_c, 4, {}}}},
+                  kv);
+    std::optional<StepResult> r5;
+    CHECK(wait_until([&] { return (r5 = engine.poll_result()).has_value(); }));
+    CHECK(r5 && r5->items.size() == 1 && !r5->items[0].failed);
+    engine.shutdown();
+    CHECK(engine.healthy());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -678,5 +760,6 @@ int main(int argc, char** argv) {
     ipc_dp2_tp2_ep2_watermark_demote_closed_loop(python_root, worker_script);
     ipc_dp2_tp2_memfd_scm_rights_zero_copy_sharing(python_root, worker_script);
     shared_memory_region_prefault_and_hugetlb(python_root, worker_script);
+    ipc_cuda_graph_planner_wire_interop(python_root, worker_script);
     return 0;
 }

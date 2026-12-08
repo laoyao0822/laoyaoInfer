@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace laoyao::infer {
 
@@ -26,7 +27,10 @@ struct EngineArgs {
     double dram_kv_gb = 0.0;         // 0 表示不创建 L2 共享 DRAM 池。
     std::size_t dram_kv_blocks = 0;  // 0 表示不额外限制 L2 块数上限（与 dram_kv_gb 均为 0 时关闭 L2）。
     HugePageSize dram_kv_hugepage_size = HugePageSize::None;  // none / 2MB / 1GB。
-    std::string dtype = {};         // 留空沿用模型默认精度。
+    bool enable_cuda_graph = false;                           // 默认关闭（零开销）；开启后挂载 CudaGraphPlanner。
+    std::size_t cuda_graph_max_bs = 0;                        // 0 表示沿用 scheduler.max_batch_size 自动解析档位。
+    std::vector<std::size_t> cuda_graph_capture_sizes = {};   // 显式指定严格递增正整数采集列表（与 cuda_graph_max_bs 互斥）。
+    std::string dtype = {};                                   // 留空沿用模型默认精度。
     std::string cache_namespace = "default";
     std::string worker_python = "python3";
     std::string worker_module = "laoyao_infer.worker.worker_main";  // 仅通过环境变量 LAOYAO_WORKER_MODULE 覆盖。
@@ -56,6 +60,30 @@ inline void validate_engine_args(const EngineArgs& args) {
     }
     if (args.handshake_timeout_ms <= 0 || args.shutdown_timeout_ms <= 0) {
         throw std::invalid_argument("engine timeouts must be positive");
+    }
+    if (!args.cuda_graph_capture_sizes.empty() && args.cuda_graph_max_bs > 0) {
+        throw std::invalid_argument("engine.cuda_graph_capture_sizes and engine.cuda_graph_max_bs are mutually exclusive");
+    }
+    std::size_t prev_bs = 0;
+    for (const std::size_t bs : args.cuda_graph_capture_sizes) {
+        if (bs == 0 || bs <= prev_bs) {
+            throw std::invalid_argument("engine.cuda_graph_capture_sizes must be strictly increasing positive integers");
+        }
+        prev_bs = bs;
+    }
+}
+
+inline void validate_cuda_graph_args(const EngineArgs& engine, std::size_t max_batch_size) {
+    validate_engine_args(engine);
+    if (!engine.enable_cuda_graph) return;
+    if (max_batch_size == 0) {
+        throw std::invalid_argument("scheduler.max_batch_size must be positive when enable_cuda_graph is true");
+    }
+    if (engine.cuda_graph_max_bs > max_batch_size) {
+        throw std::invalid_argument("engine.cuda_graph_max_bs must not exceed scheduler.max_batch_size");
+    }
+    if (!engine.cuda_graph_capture_sizes.empty() && engine.cuda_graph_capture_sizes.back() > max_batch_size) {
+        throw std::invalid_argument("engine.cuda_graph_capture_sizes max entry must not exceed scheduler.max_batch_size");
     }
 }
 

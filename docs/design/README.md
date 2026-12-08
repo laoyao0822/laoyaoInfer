@@ -34,6 +34,7 @@ flowchart TD
 | | [step-plan-pipeline.md](engine/step-plan-pipeline.md) | `StepPlanPipeline` 编排框架与 `PlannerPhase` 三阶段约束（`Topology`/`Resource`/`ExecutionMeta`） |
 | | [kv-delta-planner.md](engine/kv-delta-planner.md) | `KvDeltaPlanner` 游标差量与 Full/SWA/KDA 三类缓存组增量规则 |
 | | [kv-transfer-planner.md](engine/kv-transfer-planner.md) | `KvTransferPlanner` 本地池间搬运规划、`tp_shared` 单写者去重与回执协同 |
+| | [cuda-graph-planner.md](engine/cuda-graph-planner.md) | `CudaGraphPlanner` 执行形态决策、纯 Decode Full Graph bucket 匹配与多卡锁步对齐 |
 | **worker** | [gpu-worker.md](worker/gpu-worker.md) | Python GPU Worker 总览、模块分层、无环边界与两阶段显存握手 |
 | | [kv-pool.md](worker/kv-pool.md) | GPU/共享 DRAM 物理池、C++ `memfd` + `SCM_RIGHTS` 分发与统一 `Layer-First` 字节池布局 |
 | | [attention-cache.md](worker/attention-cache.md) | 按模型架构拆 `attention/`、零拷贝池视图、块表/状态表与共享前缀 |

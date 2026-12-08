@@ -1,5 +1,9 @@
 #include "runtime/instance_runtime.h"
 
+#include "engine/planner/cuda_graph_planner.h"
+#include "engine/planner/kv_delta_planner.h"
+#include "engine/planner/kv_transfer_planner.h"
+
 #include <stdexcept>
 #include <utility>
 
@@ -11,6 +15,19 @@ void validate_runtime_parallel(const ParallelArgs& parallel) {
     if (parallel.dp_size > 1 && parallel.ep_size == 1) {
         throw std::invalid_argument("multi-DP requires ep_size > 1 (EP lockstep)");
     }
+}
+
+Engine::PlannerFactory resolve_planner_factory(const ServerArgs& args, Engine::PlannerFactory custom) {
+    validate_cuda_graph_args(args.engine, args.scheduler.max_batch_size);
+    if (custom || !args.engine.enable_cuda_graph) return custom;
+    const auto sizes = resolve_decode_capture_sizes(args.engine, args.scheduler.max_batch_size);
+    return [sizes](const ParallelTopology&, PoolBindingTable bindings) {
+        std::vector<std::unique_ptr<StepPlanner>> planners;
+        planners.push_back(std::make_unique<KvDeltaPlanner>(bindings));
+        planners.push_back(std::make_unique<KvTransferPlanner>(std::move(bindings)));
+        planners.push_back(std::make_unique<CudaGraphPlanner>(CudaGraphPlannerConfig{sizes}));
+        return planners;
+    };
 }
 
 }  // namespace
@@ -36,7 +53,8 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, std::unique_ptr<WorkerChannel>
       server_(io_),
       monitor_(args_.parallel.dp_size, args_.monitor.enable_metrics),
       engine_(std::make_unique<Engine>(ParallelTopology(args_.parallel), std::move(worker_channel),
-                                       std::move(cache_namespace), std::move(planner_factory), &monitor_)) {
+                                       std::move(cache_namespace),
+                                       resolve_planner_factory(args_, std::move(planner_factory)), &monitor_)) {
     validate_runtime_parallel(args_.parallel);
     validate_kv_manager_args(args_.kv_manager);
     engine_->set_wakeup([this] {
