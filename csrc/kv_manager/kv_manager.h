@@ -3,8 +3,10 @@
 #include "kv_manager/kv_allocator/kv_allocator.h"
 #include "kv_manager/kv_layout.h"
 #include "kv_manager/kv_lease/pending_kv.h"
+#include "kv_manager/pool_reserver.h"
 #include "kv_manager/prefix_manager/prefix_manager.h"
 #include "kv_manager/request_kv.h"
+#include "kv_manager/tiered_migrator.h"
 #include "kv_manager/types/kv_exchange.h"
 #include "monitor/observer/kv_observer.h"
 
@@ -18,7 +20,7 @@
 
 namespace laoyao::infer {
 
-// 每个共享域实例的控制线程独占一份，统一管辖多级多域物理池、PrefixManager、KVAllocator 与 PendingKV 租约。
+// 每个共享域实例的控制线程独占一份，对外统一编排请求 KV 账本、前缀复用、多池预留与可选 L1<->L2 本地迁址。
 class KVManager {
 public:
     using Request = kv::Request;
@@ -27,7 +29,7 @@ public:
     using MigrationCompletion = kv::MigrationCompletion;
     using BatchResult = kv::BatchResult;
 
-    // 按实例 KV 布局初始化前缀索引、多级物理池及组-池映射；observer 留空时零监控开销。
+    // 按实例 KV 布局初始化前缀索引、多级物理池及内部协作者；observer 留空时零监控开销。
     explicit KVManager(KVLayout layout, KVObserver* observer = nullptr);
     [[nodiscard]] std::size_t page_size() const { return empty_chain_.page_size(); }
     // 控制线程读取容量快照，数组下标即 PoolId。
@@ -48,7 +50,7 @@ public:
                                        std::span<const MigrationCompletion> migrations = {},
                                        bool plan_watermark = false);
     // 为请求备齐到 target_tokens 所需的全部槽位（含未满尾页）；
-    // 若请求账本含 L2 HostDRAM 命中页，将其与新增缺口合并原子预留 HBM、原地替换为 HBM 页并向 promotions 追加 Promote 租约；
+    // 启用 L2 且请求账本含 HostDRAM 命中页时，合并升迁与新增缺口一次原子预留 HBM 并向 promotions 追加 Promote 租约；
     // target_pools 显式指定本步写入的目标存储池，留空时默认仅使用各组的 DeviceHBM 池（不误领共享 DRAM）。
     [[nodiscard]] bool prepare(const std::string& request_id, std::size_t target_tokens,
                                std::span<const PoolId> target_pools = {},
@@ -59,27 +61,10 @@ public:
     [[nodiscard]] const RequestKV* find_request(const std::string& request_id) const;
 
 private:
-    // 在接收任何回报前核对本批输入，包含同一请求的连续追加与释放后重用。
     void validate_requests(std::span<const Request> requests, std::span<const std::string> released) const;
-    // 匹配整段前缀并写入请求账本，为显式申请的各槽位分配或复用生产权。
     Grant acquire(const Request& request);
-    // 已就绪的槽位取得 pin，其他槽位登记唯一生产者。
     std::shared_ptr<const PendingKV> claim(const Request& request, const RequestKV& local);
-    // 只接收原生产租约交回的结果，成功时在一次索引操作中发布并取得 pin。
     bool settle(const Completion& completion);
-    // 结算在途本地原地迁址租约：成功时原子 relocate 并归还旧页；中途变热或失败时回滚目标页与源 pin。
-    bool settle_migration(const MigrationCompletion& completion);
-    // 执行 EvictionPolicy::plan_watermark() 产出的水位决策：先 Drop 腾挪，再为冷 HBM 槽颁发 MigrationLease。
-    void apply_watermark(std::vector<std::shared_ptr<const MigrationLease>>& out);
-
-    bool has_pools() const { return !pool_map_.empty(); }
-    std::vector<std::vector<PoolId>> resolve_target_pools(std::span<const PoolId> target_pools,
-                                                          std::span<const std::size_t> missing) const;
-    bool can_evict_shortfalls(std::span<const std::size_t> counts) const;
-    std::size_t evict(PoolId pool, std::size_t target_pages);
-    std::optional<ReservationId> try_reserve(std::span<const std::size_t> counts);
-    void acquire_physical_pages(std::span<const PhysicalPage> pages);
-    void release_physical_pages(std::span<const PhysicalPage> pages);
     void apply_prefix_resource(RequestKV& req, const PrefixResource& resource);
     void sync_pending_ready(RequestKV& req);
     void trim_request(RequestKV& req, std::size_t confirmed_tokens);
@@ -89,13 +74,14 @@ private:
     KVAllocator allocator_;
     PrefixManager prefixes_;
     detail::KVPoolMap pool_map_;
+    PoolReserver reserver_;
     std::unordered_map<std::string, RequestKV> requests_;
     std::shared_ptr<PendingKV::Producers> producers_ = std::make_shared<PendingKV::Producers>();
     std::uint64_t next_production_id_ = 1;
-    std::uint64_t next_migration_id_ = 1;
     KVObserver* observer_ = nullptr;
-    // 置于最后声明以便 ~KVManager() 优先失效弱引用，保证外层 MigrationLease 晚于实例销毁时绝不悬空。
-    std::shared_ptr<MigrationLease::RollbackBridge> migration_rollback_;
+    // 置于最后声明以便 ~KVManager() 优先销毁 migrator_ 失效 RollbackBridge 弱引用，确保外层租约晚于实例销毁时绝不悬空；
+    // 未配置 HostDRAM 池时保持 nullopt，对纯 HBM 实例零开销。
+    std::optional<TieredMigrator> migrator_;
 };
 
 }  // namespace laoyao::infer

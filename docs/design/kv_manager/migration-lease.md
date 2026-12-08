@@ -17,7 +17,7 @@
 
 ## 接口与内部所有权
 
-`MigrationLease` 不可复制、不可移动，统一以 `std::shared_ptr<const MigrationLease>` 形式颁发（与 `PendingKV` 同构），仅 `KVManager` 经友元权限驱动状态流转：[迁址租约接口](../../../csrc/kv_manager/kv_lease/migration_lease.h) · [KVManager 接口](../../../csrc/kv_manager/kv_manager.h) · [交换类型](../../../csrc/kv_manager/types/kv_exchange.h)
+`MigrationLease` 不可复制、不可移动，统一以 `std::shared_ptr<const MigrationLease>` 形式颁发（与 `PendingKV` 同构），由内部协作者 `TieredMigrator`（仅在实例配置 `HostDRAM` 池时实例化）经友元权限统一创建与结算，对外仍经 `KVManager` 暴露：[迁址租约接口](../../../csrc/kv_manager/kv_lease/migration_lease.h) · [分级迁址协作者](../../../csrc/kv_manager/tiered_migrator.h) · [KVManager 接口](../../../csrc/kv_manager/kv_manager.h) · [交换类型](../../../csrc/kv_manager/types/kv_exchange.h)
 
 | 成员 | 可见性 | 语义 |
 | --- | --- | --- |

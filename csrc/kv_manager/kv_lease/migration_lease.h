@@ -12,7 +12,7 @@
 namespace laoyao::infer {
 
 // 单个已发布槽位的本地多级/多域迁址租约（Demote：HBM -> 共享 DRAM 降级；Promote：共享 DRAM -> HBM 升迁）。
-// 仅 KVManager 可创建与结算；未结算时最后一份引用析构将通过 RAII 自动安全回滚（Demote 退目标页+解锁源 pin，Promote 仅解锁源 pin）。
+// 仅 TieredMigrator 可创建与结算；未结算时最后一份引用析构将通过 RAII 自动安全回滚（Demote 退目标页+解锁源 pin，Promote 仅解锁源 pin）。
 class MigrationLease {
 public:
     enum class Kind { Demote, Promote };
@@ -34,7 +34,7 @@ public:
     [[nodiscard]] std::span<const PhysicalPage> dst_pages() const { return dst_pages_; }
 
 private:
-    friend class KVManager;
+    friend class TieredMigrator;
 
     // 归还预领物理页的弱引用桥接，保证租约比 KVManager 活得更久时析构绝不悬空。
     struct RollbackBridge {

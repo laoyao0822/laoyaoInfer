@@ -3,6 +3,8 @@ add_subdirectory(prefix_manager)
 add_library(laoyao_kv_manager STATIC
     kv_layout.cpp
     kv_manager.cpp
+    pool_reserver.cpp
+    tiered_migrator.cpp
     kv_lease/migration_lease.cpp
     kv_lease/pending_kv.cpp
     kv_allocator/kv_allocator.cpp
