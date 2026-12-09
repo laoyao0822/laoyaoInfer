@@ -14,6 +14,8 @@ def iter_safetensors_weights(
     model_path: str | Path,
     *,
     key_filter: Optional[Callable[[str], bool]] = None,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Stream (tensor_name, cpu_tensor) pairs from single or sharded safetensors checkpoints."""
     root = Path(model_path)
@@ -30,6 +32,10 @@ def iter_safetensors_weights(
         shard_files = sorted(root.glob("*.safetensors"))
     if not shard_files:
         raise FileNotFoundError(f"no .safetensors files found in {root}")
+    if world_size > 1 and len(shard_files) > 1:
+        # 多卡错开 shard 起始偏移，避免所有 rank 锁步竞争同一网络文件系统分片。
+        offset = (rank * len(shard_files)) // world_size
+        shard_files = shard_files[offset:] + shard_files[:offset]
 
     for shard in shard_files:
         with safe_open(str(shard), framework="pt", device="cpu") as f:

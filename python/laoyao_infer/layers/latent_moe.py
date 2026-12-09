@@ -365,8 +365,6 @@ class LatentMoE(nn.Module):
         )
 
         latent_x = self.routed_expert_down_proj(x)
-        if self.routed_expert_norm is not None:
-            latent_x = self.routed_expert_norm(latent_x)
 
         ps = get_parallel_state()
         if self.use_ep:
@@ -375,52 +373,51 @@ class LatentMoE(nn.Module):
             routed_latent = self._forward_ep(
                 latent_x, topk_ids, topk_weights, ctx.ep_meta, ctx.is_dummy, ctx.is_padding
             )
-            routed_up = self.routed_expert_up_proj(routed_latent)
-            if self.shared_experts is None:
-                return routed_up
-            if ps.tp_size == 1:
-                return self.shared_experts(x, residual=routed_up)
-            # EP 已完成路由输出归约且跨 TP 复制：仅 tp_rank == 0 融合 routed_up，随后与 shared_experts 共享单次 AllReduce。
-            out = self.shared_experts(x, residual=routed_up if ps.tp_rank == 0 else None)
-            return ps.tp_all_reduce(out)
-
-        if x.shape[0] <= self.decode_max_tokens:
-            routed_latent = laoyao_ops.mxfp4_moe_decode(
-                latent_x,
-                topk_ids,
-                self.w13_q,
-                self.w13_sf,
-                self.w2_q,
-                self.w2_sf,
-                topk_weights=topk_weights,
-                expert_offset=self.expert_offset,
-                num_global_experts=self.num_experts,
-                activation=self.activation,
-                beta=self.situ_beta,
-                linear_beta=self.situ_linear_beta,
-                combine=True,
-                routed_scaling_factor=1.0,
-            )
         else:
-            routed_latent = laoyao_ops.mxfp4_moe_prefill(
-                latent_x,
-                topk_ids,
-                topk_weights,
-                self.w13_q,
-                self.w13_sf,
-                self.w2_q,
-                self.w2_sf,
-                expert_offset=self.expert_offset,
-                activation=self.activation,
-                beta=self.situ_beta,
-                linear_beta=self.situ_linear_beta,
-                routed_scaling_factor=1.0,
-            )
+            if x.shape[0] <= self.decode_max_tokens:
+                routed_latent = laoyao_ops.mxfp4_moe_decode(
+                    latent_x,
+                    topk_ids,
+                    self.w13_q,
+                    self.w13_sf,
+                    self.w2_q,
+                    self.w2_sf,
+                    topk_weights=topk_weights,
+                    expert_offset=self.expert_offset,
+                    num_global_experts=self.num_experts,
+                    activation=self.activation,
+                    beta=self.situ_beta,
+                    linear_beta=self.situ_linear_beta,
+                    combine=True,
+                    routed_scaling_factor=1.0,
+                )
+            else:
+                routed_latent = laoyao_ops.mxfp4_moe_prefill(
+                    latent_x,
+                    topk_ids,
+                    topk_weights,
+                    self.w13_q,
+                    self.w13_sf,
+                    self.w2_q,
+                    self.w2_sf,
+                    expert_offset=self.expert_offset,
+                    activation=self.activation,
+                    beta=self.situ_beta,
+                    linear_beta=self.situ_linear_beta,
+                    routed_scaling_factor=1.0,
+                )
+            if ps.tp_size > 1:
+                # TP 分片路由输出必须在 latent 空间先归约再施加 routed_expert_norm（sum(norm(x_i)) != norm(sum(x_i))）。
+                routed_latent = ps.tp_all_reduce(routed_latent)
 
+        if self.routed_expert_norm is not None:
+            routed_latent = self.routed_expert_norm(routed_latent)
         routed_up = self.routed_expert_up_proj(routed_latent)
-        if self.shared_experts is not None:
-            # 融合 shared_experts.down_proj + routed_up 为单次 skinny_bf16_gemm，随后执行单次 tp_all_reduce。
-            out = self.shared_experts(x, residual=routed_up)
-        else:
-            out = routed_up
+
+        if self.shared_experts is None:
+            return routed_up
+        if ps.tp_size == 1:
+            return self.shared_experts(x, residual=routed_up)
+        # routed_up 已跨专家归约且跨 TP 一致：仅 tp_rank == 0 融合进 shared_experts，随后单次 AllReduce。
+        out = self.shared_experts(x, residual=routed_up if ps.tp_rank == 0 else None)
         return ps.tp_all_reduce(out)

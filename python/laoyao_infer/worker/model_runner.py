@@ -88,7 +88,9 @@ class ModelRunner:
         self.model = build_model(self.model_config, self.device, config.dtype)
         self.model.eval()
         key_filter = getattr(self.model, "should_load_weight", None)
-        self.model.load_weights(iter_safetensors_weights(config.model_path, key_filter=key_filter))
+        self.model.load_weights(
+            iter_safetensors_weights(config.model_path, key_filter=key_filter, rank=ps.rank, world_size=ps.world_size)
+        )
 
         self.attn_backends: list[AttentionBackend] = []
         self._group_layers_into_backends()
