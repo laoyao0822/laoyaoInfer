@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <stdexcept>
 
 namespace laoyao::infer {
@@ -53,8 +54,14 @@ void InstanceMonitor::update_kv_load(std::span<const PoolCapacity> capacities, s
         }
         if (meta.domain_id >= dp_count) continue;
         auto& dom = working_load_.domains[meta.domain_id];
-        // 同一 DP 域若含多个 HBM 池（如混合组/多 stage），取可用页最紧的瓶颈池反映真实接纳能力。
-        if (dom.hbm_total_pages == 0 || avail < dom.hbm_free_pages) {
+        // 同一 DP 域若含多个 HBM 池（如 KDA 槽池 + MLA 页池），按最高使用率选真实瓶颈池；
+        // 使用率相同时优先容量更大的池，避免空闲期小槽池数量掩盖页池容量。
+        const double cand_used =
+            cap.total == 0 ? 0.0 : 1.0 - static_cast<double>(avail) / static_cast<double>(cap.total);
+        const double cur_used = dom.hbm_used_ratio();
+        constexpr double kEps = 1e-12;
+        if (dom.hbm_total_pages == 0 || cand_used > cur_used + kEps ||
+            (std::abs(cand_used - cur_used) <= kEps && cap.total > dom.hbm_total_pages)) {
             dom.hbm_free_pages = avail;
             dom.hbm_total_pages = cap.total;
         }

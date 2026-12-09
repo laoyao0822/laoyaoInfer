@@ -31,6 +31,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-reqs", type=int, default=256)
     parser.add_argument("--max-model-len", type=int, default=None)
     parser.add_argument("--max-blocks", type=int, default=None)
+    parser.add_argument("--linear-state-slots", type=int, default=0)
+    parser.add_argument("--linear-state-memory-fraction", type=float, default=0.25)
     parser.add_argument("--dram-kv-gb", type=float, default=0.0)
     parser.add_argument("--dram-kv-blocks", type=int, default=0)
     parser.add_argument("--profile-num-tokens", type=int, default=256)
@@ -85,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
             max_reqs=args.max_reqs,
             max_model_len=args.max_model_len,
             max_blocks=args.max_blocks,
+            linear_state_slots=args.linear_state_slots,
+            linear_state_memory_fraction=args.linear_state_memory_fraction,
             dram_kv_gb=args.dram_kv_gb,
             dram_kv_blocks=args.dram_kv_blocks,
             profile_num_tokens=args.profile_num_tokens,

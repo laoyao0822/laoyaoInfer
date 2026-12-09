@@ -580,6 +580,16 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
         cfg.command.push_back("--max-blocks");
         cfg.command.push_back(std::to_string(e.max_blocks));
     }
+    if (e.linear_state_slots > 0) {
+        cfg.command.push_back("--linear-state-slots");
+        cfg.command.push_back(std::to_string(e.linear_state_slots));
+    } else {
+        std::ostringstream lin_frac;
+        const double frac = args.kv_manager.kda_checkpoint_interval == 0 ? 0.0 : e.linear_state_memory_fraction;
+        lin_frac << std::fixed << std::setprecision(4) << frac;
+        cfg.command.push_back("--linear-state-memory-fraction");
+        cfg.command.push_back(lin_frac.str());
+    }
     if (e.dram_kv_gb > 0.0) {
         std::ostringstream dram_gb;
         dram_gb << std::fixed << std::setprecision(4) << e.dram_kv_gb;

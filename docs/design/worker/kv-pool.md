@@ -34,6 +34,10 @@ flowchart TD
 - **按 `tp_shared` 决定的跨 DP/TP 共享粒度**（由 `KVPoolBuilder` 统一规划）：
   - **`tp_shared = true`**（如 MLA / DSA，各 TP 副本 KV 相同）：全局创建 **1 份** `memfd`，全机所有 DP × TP rank 共同映射（写回由 `KvTransferPlanner` 限定仅 `tp_rank == 0` 单写者）；
   - **`tp_shared = false`**（如 MHA / GQA，KV 按头切分给各 TP rank）：按 `tp_rank` 创建 **`tp_size` 份** `memfd`，同一 `tp_rank` 跨全部 DP 域共享（如 DP 0 与 DP 1 的 `tp_rank = 0` 共享第 0 份、两域的 `tp_rank = 1` 共享第 1 份，使分片模型同样具备跨 DP 复用能力）。
+- **混合模型 HBM 池配额（LinearState + Paged KV）**：由 [ServerArgs](../config/server-args.md) 的 `engine.linear_state_slots`（默认 `0` 自动）与 `engine.linear_state_memory_fraction`（默认 `0.25`）控制：
+  - `linear_state_slots > 0`：显式分配精确线性状态槽位数，显存不足直接 fail-fast；
+  - `linear_state_slots == 0` 且关闭快照（`kda_checkpoint_interval == 0`）：仅分配 `max_batch_size` 工作槽，其余显存全归页式 KV 池；
+  - `linear_state_slots == 0` 且开启快照：在可用 KV HBM 内按 `linear_state_memory_fraction` 切分线性状态池，下限保底 `max_batch_size + 1`（满足满并发与轮转余量），其余全归页式 KV 池。
 - **DRAM 容量、HugeTLB 大页与多线程预触页**：
   - 容量由 [ServerArgs](../config/server-args.md) 的 `engine.dram_kv_gb`（**整机共享 DRAM 总预算**，单块整机字节按 `(tp_shared ? 1 : tp_size) * pp_size * cp_size` 折算，多 DP 共享不重复计费）/ `engine.dram_kv_blocks` 控制（默认均为 `0` 不创建 DRAM 池）；大页策略由 `engine.dram_kv_hugepage_size` 控制（枚举 `none` / `2MB` / `1GB`，默认 `none` 走常规 4 KiB 页）；当 `LocalPoolSpec::bytes_per_block == 0` 时（如纯控制面 mock 测试），`IpcWorkerChannel` 跳过 `memfd` 创建，保持零开销兼容；
   - **2MB / 1GB HugeTLB 与对齐**：Linux 下开启大页时，`SharedMemoryRegion::create()` 使用 `MFD_CLOEXEC | MFD_HUGETLB | MFD_HUGE_2MB`（或 `MFD_HUGE_1GB`）并将 `ftruncate` 长度向上对齐到大页整数倍；Python Worker 无需额外 IPC 协议字段，直接通过 `os.fstatvfs(fd).f_bsize` 自动识别底层页大小，按 `mapped_bytes = round_up(num_bytes, backing_page_size)` 做 `mmap` 及分块 `cudaHostRegister`（每段起止及尾段长度均对齐 `lcm(backing_page_size, page_bytes_per_layer)`，满足 CUDA 驱动大页对齐约束），对外暴露精确逻辑切片 `[:num_bytes]`；

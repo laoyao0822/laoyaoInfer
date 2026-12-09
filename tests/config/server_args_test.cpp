@@ -99,6 +99,9 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(cg_explicit.engine.enable_cuda_graph && cg_explicit.engine.cuda_graph_max_bs == 0 &&
           cg_explicit.engine.cuda_graph_capture_sizes == (std::vector<std::size_t>{1, 2, 4, 16}));
     CHECK(!parse({"infer", "--config", config_path, "--enable_cuda_graph=false"}).engine.enable_cuda_graph);
+    const auto lin_cfg = parse({"infer", "--linear_state_slots=257", "--linear_state_memory_fraction=0.4"});
+    CHECK(lin_cfg.engine.linear_state_slots == 257 && lin_cfg.engine.linear_state_memory_fraction == 0.4);
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--linear_state_memory_fraction=1.0"}); }));
     CHECK(!overridden.kv_manager.enable_watermark && overridden.kv_manager.hbm_high_watermark == 0.90 &&
           overridden.kv_manager.hbm_low_watermark == 0.60 && overridden.kv_manager.max_demote_per_step == 8 &&
           overridden.kv_manager.kda_checkpoint_interval == 256 &&

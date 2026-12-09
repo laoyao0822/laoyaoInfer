@@ -480,21 +480,18 @@ def test_hybrid_pool_sizing_kda_plus_mla() -> None:
     mla_spec = GroupPoolSpec(
         CacheGroupSpec(CacheGroupKind.FULL), 24, mla_backend.page_bytes_per_layer(16), tp_shared_dram=True
     )
+    build = lambda **kw: KVPoolStore.build_worker_spec(
+        rank=0, page_size=16, group_specs=[kda_spec, mla_spec], device=dev,
+        gpu_memory_utilization=0.95, activation_peak_bytes=2 * 1024**3, max_reqs=256, max_model_len=131072,
+        tp_size=8, **kw,
+    )
     with patch.object(torch.cuda, "mem_get_info", return_value=(84 * 1024**3, 274 * 1024**3)):
-        ws = KVPoolStore.build_worker_spec(
-            rank=0,
-            page_size=16,
-            group_specs=[kda_spec, mla_spec],
-            device=dev,
-            gpu_memory_utilization=0.95,
-            activation_peak_bytes=2 * 1024**3,
-            max_reqs=256,
-            max_model_len=131072,
-            tp_size=8,
-        )
+        ws, ws_exp, ws_off = build(), build(linear_state_slots=257), build(linear_state_memory_fraction=0.0)
+        assert build(linear_state_memory_fraction=0.05).pools[0].available_blocks == 257
     kda_blocks, mla_blocks = ws.pools[0].available_blocks, ws.pools[1].available_blocks
-    assert kda_blocks == 512 and mla_blocks > 70_000, f"unexpected sizing: KDA={kda_blocks}, MLA={mla_blocks}"
-    print(f"[PASS] test_hybrid_pool_sizing_kda_plus_mla: KDA={kda_blocks} slots, MLA={mla_blocks} pages")
+    assert kda_blocks > 257 and mla_blocks > 70_000
+    assert ws_exp.pools[0].available_blocks == 257 and ws_off.pools[0].available_blocks == 256
+    print(f"[PASS] test_hybrid_pool_sizing_kda_plus_mla: auto KDA={kda_blocks}, explicit=257, off=256, MLA={mla_blocks}")
 
 
 def main() -> None:

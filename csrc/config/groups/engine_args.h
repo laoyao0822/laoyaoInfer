@@ -22,8 +22,10 @@ struct EngineArgs {
     std::string model_path = {};
     std::size_t page_size = 16;
     double gpu_memory_utilization = 0.85;
-    std::size_t max_model_len = 0;   // 0 表示沿用模型 config.json 上限。
-    std::size_t max_blocks = 0;      // 0 表示按显存利用率自动探测。
+    std::size_t max_model_len = 0;                 // 0 表示沿用模型 config.json 上限。
+    std::size_t max_blocks = 0;                    // 0 表示按显存利用率自动探测。
+    std::size_t linear_state_slots = 0;            // 0 表示自动切分；>0 显式指定线性状态池（如 KDA）槽位数。
+    double linear_state_memory_fraction = 0.25;    // 自动切分且开启快照时，线性状态池在可用 KV HBM 中的占比 (0, 1)。
     double dram_kv_gb = 0.0;         // 0 表示不创建 L2 共享 DRAM 池。
     std::size_t dram_kv_blocks = 0;  // 0 表示不额外限制 L2 块数上限（与 dram_kv_gb 均为 0 时关闭 L2）。
     HugePageSize dram_kv_hugepage_size = HugePageSize::None;  // none / 2MB / 1GB。
@@ -47,6 +49,10 @@ inline void validate_engine_args(const EngineArgs& args) {
     if (!std::isfinite(args.gpu_memory_utilization) || args.gpu_memory_utilization <= 0.0 ||
         args.gpu_memory_utilization > 1.0) {
         throw std::invalid_argument("engine.gpu_memory_utilization must be in (0, 1]");
+    }
+    if (!std::isfinite(args.linear_state_memory_fraction) || args.linear_state_memory_fraction <= 0.0 ||
+        args.linear_state_memory_fraction >= 1.0) {
+        throw std::invalid_argument("engine.linear_state_memory_fraction must be in (0, 1)");
     }
     if (!std::isfinite(args.dram_kv_gb) || args.dram_kv_gb < 0.0) {
         throw std::invalid_argument("engine.dram_kv_gb must be finite and non-negative");

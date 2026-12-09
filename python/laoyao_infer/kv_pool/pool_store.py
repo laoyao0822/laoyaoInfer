@@ -142,6 +142,8 @@ class KVPoolStore:
         max_reqs: int,
         max_model_len: int,
         max_blocks: Optional[int] = None,
+        linear_state_slots: int = 0,
+        linear_state_memory_fraction: float = 0.25,
         dram_kv_gb: float = 0.0,
         dram_kv_blocks: int = 0,
         tp_size: int = 1,
@@ -166,16 +168,33 @@ class KVPoolStore:
         paged_gids = [gid for gid, g in enumerate(group_specs) if g.cache_group.kind != CacheGroupKind.LINEAR_STATE]
 
         if linear_gids and paged_gids:
-            # 混合模型（如 KDA + MLA）：LinearState 按并发请求槽预算，避免大状态槽挤占页式 KV 池。
+            # 混合模型（如 KDA + MLA）：按显式槽数或可用显存比例切分 LinearState 与页式 KV 池。
+            if linear_state_slots < 0:
+                raise ValueError(f"linear_state_slots must be non-negative, got {linear_state_slots}")
+            if not math.isfinite(linear_state_memory_fraction) or not (0.0 <= linear_state_memory_fraction < 1.0):
+                raise ValueError(
+                    f"linear_state_memory_fraction must be in [0, 1), got {linear_state_memory_fraction}"
+                )
             linear_bpb = sum(group_specs[gid].bytes_per_block for gid in linear_gids)
             paged_bpb = sum(group_specs[gid].bytes_per_block for gid in paged_gids)
-            # 至少预留 2 倍 max_reqs 槽位（工作槽 + 前缀快照），但不超过可用 KV 显存的一半（若足够放下）。
-            desired_linear = max_reqs * 2
-            if max_blocks is not None:
-                desired_linear = min(desired_linear, max_blocks)
+            # 页式 KV 池至少保留 1 有效页 + 1 个 0 号 padding sink（共 2 * paged_bpb），线性池自身另占 1 个 0 号 sink。
             max_linear_by_mem = (avail_for_kv - 2 * paged_bpb) // linear_bpb - 1
-            half_mem_linear = max(max_reqs, (avail_for_kv // 2) // linear_bpb - 1)
-            linear_blocks = min(desired_linear, half_mem_linear, max_linear_by_mem)
+            if linear_state_slots > 0:
+                if linear_state_slots > max_linear_by_mem:
+                    raise RuntimeError(
+                        f"explicit linear_state_slots={linear_state_slots} exceeds available GPU memory on rank {rank} "
+                        f"(max={max(0, max_linear_by_mem)}, avail_for_kv={avail_for_kv}, linear_bpb={linear_bpb})"
+                    )
+                linear_blocks = linear_state_slots
+            else:
+                if linear_state_memory_fraction == 0.0:
+                    desired_linear = max_reqs
+                else:
+                    frac_slots = int(avail_for_kv * linear_state_memory_fraction) // linear_bpb - 1
+                    desired_linear = max(max_reqs + 1, frac_slots)
+                if max_blocks is not None:
+                    desired_linear = min(desired_linear, max_blocks)
+                linear_blocks = min(desired_linear, max_linear_by_mem)
             if linear_blocks < 1:
                 raise RuntimeError(
                     f"insufficient GPU memory for LinearState cache on rank {rank}: "

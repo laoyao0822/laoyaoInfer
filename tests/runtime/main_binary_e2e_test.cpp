@@ -111,7 +111,8 @@ void build_worker_launch_config_translates_server_args() {
     CHECK(cfg.command == (std::vector<std::string>{
                              "python3", "-m", "laoyao_infer.worker.worker_main", "--model-path", "/models/llama",
                              "--page-size", "8", "--gpu-memory-utilization", "0.7500", "--max-reqs", "32",
-                             "--max-model-len", "2048", "--max-blocks", "64", "--dtype", "bfloat16"}));
+                             "--max-model-len", "2048", "--max-blocks", "64", "--linear-state-memory-fraction",
+                             "0.2500", "--dtype", "bfloat16"}));
     CHECK(cfg.env == (std::vector<std::pair<std::string, std::string>>{
                          {"PYTHONDONTWRITEBYTECODE", "1"},
                          {"MASTER_ADDR", "127.0.0.1"},

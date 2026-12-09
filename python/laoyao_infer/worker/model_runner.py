@@ -46,6 +46,8 @@ class WorkerConfig:
     max_reqs: int = 256
     max_model_len: Optional[int] = None
     max_blocks: Optional[int] = None
+    linear_state_slots: int = 0
+    linear_state_memory_fraction: float = 0.25
     dram_kv_gb: float = 0.0
     dram_kv_blocks: int = 0
     profile_num_tokens: int = 256
@@ -63,6 +65,12 @@ class ModelRunner:
             raise ValueError("page_size must be positive")
         if not (0.0 < config.gpu_memory_utilization <= 1.0):
             raise ValueError("gpu_memory_utilization must be in (0, 1]")
+        if config.linear_state_slots < 0:
+            raise ValueError("linear_state_slots must be non-negative")
+        if not math.isfinite(config.linear_state_memory_fraction) or not (
+            0.0 <= config.linear_state_memory_fraction < 1.0
+        ):
+            raise ValueError("linear_state_memory_fraction must be in [0, 1)")
         if not math.isfinite(config.dram_kv_gb) or config.dram_kv_gb < 0.0:
             raise ValueError("dram_kv_gb must be finite and non-negative")
         if config.dram_kv_blocks < 0:
@@ -242,6 +250,8 @@ class ModelRunner:
             max_reqs=self.config.max_reqs,
             max_model_len=self.max_model_len,
             max_blocks=self.config.max_blocks,
+            linear_state_slots=self.config.linear_state_slots,
+            linear_state_memory_fraction=self.config.linear_state_memory_fraction,
             dram_kv_gb=self.config.dram_kv_gb,
             dram_kv_blocks=self.config.dram_kv_blocks,
             tp_size=ps.tp_size,

@@ -153,6 +153,15 @@ void instance_monitor_multi_dp_kv_bottleneck_and_concurrency() {
     CHECK(doms[1].domain_id == 1 && doms[1].active_requests == 5 && doms[1].active_tokens == 512 &&
           doms[1].hbm_free_pages == 10 && doms[1].hbm_total_pages == 16 && doms[1].ema_step_latency_us == 900.0);
 
+    InstanceMonitor hybrid_mon(/*dp_size=*/1, /*enable_metrics=*/false);
+    const std::vector<PoolMeta> hybrid_metas{{PoolTier::DeviceHBM, 0}, {PoolTier::DeviceHBM, 0}};
+    hybrid_mon.update_kv_load(std::vector<PoolCapacity>{{360, 360, 0}, {100000, 100000, 0}}, hybrid_metas);
+    hybrid_mon.publish();
+    CHECK(hybrid_mon.domains()[0].hbm_free_pages == 100000 && hybrid_mon.domains()[0].hbm_total_pages == 100000);
+    hybrid_mon.update_kv_load(std::vector<PoolCapacity>{{360, 36, 0}, {100000, 80000, 0}}, hybrid_metas);
+    hybrid_mon.publish();
+    CHECK(hybrid_mon.domains()[0].hbm_free_pages == 36 && hybrid_mon.domains()[0].hbm_total_pages == 360);
+
     const auto load = monitor.load_snapshot();
     CHECK(load != nullptr && load->healthy && load->waiting_requests == 3 && load->active_requests == 10 &&
           load->in_flight_steps == 2 && load->dram_free_pages == 60 && load->dram_total_pages == 96);

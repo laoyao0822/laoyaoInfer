@@ -27,6 +27,8 @@ void register_engine_args(Options& options, EngineArgs& args) {
     options.add_arg("engine", "gpu_memory_utilization", args.gpu_memory_utilization);
     options.add_arg("engine", "max_model_len", args.max_model_len);
     options.add_arg("engine", "max_blocks", args.max_blocks);
+    options.add_arg("engine", "linear_state_slots", args.linear_state_slots);
+    options.add_arg("engine", "linear_state_memory_fraction", args.linear_state_memory_fraction);
     options.add_arg("engine", "dram_kv_gb", args.dram_kv_gb);
     options.add_arg("engine", "dram_kv_blocks", args.dram_kv_blocks);
     options.add_arg("engine", "dram_kv_hugepage_size", args.dram_kv_hugepage_size);
