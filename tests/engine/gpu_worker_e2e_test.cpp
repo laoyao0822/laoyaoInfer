@@ -1,5 +1,8 @@
 #include "../scheduler/check.h"
 #include "engine/engine.h"
+#include "engine/planner/cuda_graph_planner.h"
+#include "engine/planner/kv_delta_planner.h"
+#include "engine/planner/kv_transfer_planner.h"
 #include "engine/worker_channel/ipc_worker_channel.h"
 #include "kv_manager/kv_manager.h"
 #include "request_service.grpc.pb.h"
@@ -47,7 +50,7 @@ bool wait_until(Predicate&& pred, std::chrono::milliseconds timeout = 30000ms) {
 
 WorkerLaunchConfig make_gpu_launch_config(const std::string& python_exe, const std::string& python_root,
                                           const std::string& model_path, ParallelArgs parallel, int master_port,
-                                          std::size_t dram_kv_blocks = 0) {
+                                          std::size_t dram_kv_blocks = 0, bool enable_cuda_graph = false) {
     WorkerLaunchConfig cfg;
     cfg.topology = ParallelTopology(parallel);
     cfg.command = {
@@ -69,13 +72,18 @@ WorkerLaunchConfig make_gpu_launch_config(const std::string& python_exe, const s
         cfg.command.push_back("--dram-kv-blocks");
         cfg.command.push_back(std::to_string(dram_kv_blocks));
     }
+    if (enable_cuda_graph) {
+        cfg.command.push_back("--enable-cuda-graph");
+        cfg.command.push_back("--cuda-graph-capture-sizes");
+        cfg.command.push_back("1,2,4");
+    }
     cfg.env = {
         {"PYTHONPATH", python_root},
         {"PYTHONDONTWRITEBYTECODE", "1"},
         {"MASTER_ADDR", "127.0.0.1"},
         {"MASTER_PORT", std::to_string(master_port)},
     };
-    cfg.handshake_timeout_ms = 60000;
+    cfg.handshake_timeout_ms = 90000;
     cfg.shutdown_timeout_ms = 10000;
     return cfg;
 }
@@ -93,10 +101,21 @@ StepResult wait_step(Engine& engine) {
 void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_exe, const std::string& python_root,
                                                      const std::string& model_path, ParallelArgs parallel,
                                                      int master_port, const std::vector<TokenId>& expected_a,
-                                                     const std::vector<TokenId>& expected_b, bool hybrid_mode) {
-    auto channel =
-        std::make_unique<IpcWorkerChannel>(make_gpu_launch_config(python_exe, python_root, model_path, parallel, master_port));
-    Engine engine(ParallelTopology(parallel), std::move(channel), "gpu-e2e");
+                                                     const std::vector<TokenId>& expected_b, bool hybrid_mode,
+                                                     bool cuda_graph_mode = false) {
+    auto channel = std::make_unique<IpcWorkerChannel>(
+        make_gpu_launch_config(python_exe, python_root, model_path, parallel, master_port, 0, cuda_graph_mode));
+    Engine::PlannerFactory factory;
+    if (cuda_graph_mode) {
+        factory = [](const ParallelTopology&, PoolBindingTable bindings) {
+            std::vector<std::unique_ptr<StepPlanner>> planners;
+            planners.push_back(std::make_unique<KvDeltaPlanner>(bindings));
+            planners.push_back(std::make_unique<KvTransferPlanner>(std::move(bindings)));
+            planners.push_back(std::make_unique<CudaGraphPlanner>(CudaGraphPlannerConfig{{1, 2, 4}}));
+            return planners;
+        };
+    }
+    Engine engine(ParallelTopology(parallel), std::move(channel), "gpu-e2e", std::move(factory));
 
     const auto layout = engine.start();
     if (hybrid_mode) {
@@ -264,17 +283,101 @@ void grpc_instance_runtime_prefill_e2e(const std::string& python_exe, const std:
     CHECK(runtime.engine()->healthy());
 }
 
+// 3. 真实 gRPC Full CUDA Graph Decode 全链路：ServerArgs(enable_cuda_graph=true) -> build_worker_launch_config
+//    -> InstanceRuntime(CudaGraphPlanner + EpMetaPlanner) -> Python CudaGraphRunner 多步 Decode。
+void grpc_instance_runtime_decode_cuda_graph_e2e(const std::string& python_exe, const std::string& python_root,
+                                                 const std::string& model_path, ParallelArgs parallel,
+                                                 int master_port, const std::vector<TokenId>& expected_a,
+                                                 const std::vector<TokenId>& expected_b) {
+    namespace wire_pb = laoyao::infer::v1;
+
+    ServerArgs args;
+    args.listen_address = "127.0.0.1:0";
+    args.role = InstanceRole::Decode;
+    args.scheduler.max_batch_size = 16;
+    args.scheduler.chunked_prefill_size = 6;
+    args.scheduler.max_in_flight_steps = 2;
+    args.scheduler.dp_balance_policy = DpBalancePolicy::RoundRobin;
+    args.parallel = parallel;
+    args.engine.model_path = model_path;
+    args.engine.worker_python = python_exe;
+    args.engine.page_size = 4;
+    args.engine.max_model_len = 256;
+    args.engine.max_blocks = 64;
+    args.engine.master_addr = "127.0.0.1";
+    args.engine.master_port = master_port;
+    args.engine.handshake_timeout_ms = 90000;
+    args.engine.shutdown_timeout_ms = 10000;
+    args.engine.enable_cuda_graph = true;
+    args.engine.cuda_graph_capture_sizes = {1, 2, 4};
+
+    auto launch_cfg = build_worker_launch_config(args);
+    launch_cfg.env.emplace_back("PYTHONPATH", python_root);
+    auto channel = std::make_unique<IpcWorkerChannel>(std::move(launch_cfg));
+    InstanceRuntime runtime(args, std::move(channel), "gpu-grpc-cg-decode");
+    int bound_port = 0;
+    CHECK(runtime.start(&bound_port) && bound_port > 0);
+    std::thread loop([&] { runtime.run(); });
+
+    auto stub = wire_pb::RequestService::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(bound_port), grpc::InsecureChannelCredentials()));
+
+    auto run_decode = [&](const std::string& req_id, std::size_t max_new) -> std::vector<TokenId> {
+        grpc::ClientContext ctx;
+        auto stream = stub->Run(&ctx);
+        wire_pb::RequestCommand cmd;
+        auto* submit = cmd.mutable_submit();
+        submit->set_request_id(req_id);
+        submit->set_max_new_tokens(static_cast<std::uint32_t>(max_new));
+        submit->set_entry_stage(wire_pb::STAGE_DECODE);
+        CHECK(stream->Write(cmd));
+
+        std::vector<TokenId> tokens;
+        bool finished = false;
+        wire_pb::RequestEvent ev;
+        while (stream->Read(&ev)) {
+            CHECK(ev.request_id() == req_id);
+            tokens.insert(tokens.end(), ev.new_token_ids().begin(), ev.new_token_ids().end());
+            if (ev.has_finish_reason()) finished = true;
+        }
+        CHECK(stream->Finish().ok());
+        CHECK(finished && tokens.size() == max_new);
+        return tokens;
+    };
+
+    // 1) 单请求触发连续 5 步 Full CUDA Graph Decode（bs=1，多 DP 时伴随 Dummy 同 bucket 回放）。
+    const auto got_a = run_decode("cg-A", expected_a.size());
+    CHECK(got_a.size() == expected_a.size());
+    for (TokenId t : got_a) CHECK(t >= 0 && t < 256);
+
+    // 2) 并发双请求：验证单 DP 下 bs=2 bucket 与多 DP 下双卡并发 Full CUDA Graph Decode 闭环，且同起点输出完全一致。
+    std::vector<TokenId> conc_a, conc_b;
+    std::thread ta([&] { conc_a = run_decode("cg-conc-A", expected_a.size()); });
+    std::thread tb([&] { conc_b = run_decode("cg-conc-B", expected_b.size()); });
+    ta.join();
+    tb.join();
+    CHECK(conc_a == got_a);
+    CHECK(conc_b == std::vector<TokenId>(got_a.begin(), got_a.begin() + static_cast<std::ptrdiff_t>(expected_b.size())));
+
+    runtime.stop();
+    loop.join();
+    CHECK(runtime.engine()->healthy());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     CHECK(argc >= 8);
     bool hybrid_mode = false;
+    bool cuda_graph_mode = false;
     std::size_t dp_size = 1;
     std::size_t ep_size = 1;
     for (int i = 8; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--hybrid") {
             hybrid_mode = true;
+        } else if (arg == "--cuda-graph") {
+            cuda_graph_mode = true;
         } else if (arg == "--dp" && i + 1 < argc) {
             dp_size = static_cast<std::size_t>(std::stoul(argv[++i]));
         } else if (arg == "--ep" && i + 1 < argc) {
@@ -293,6 +396,16 @@ int main(int argc, char** argv) {
     CHECK(expected_a.size() == 6 && expected_b.size() == 5);
 
     const ParallelArgs parallel{.tp_size = tp_size, .dp_size = dp_size, .ep_size = ep_size};
+    if (cuda_graph_mode) {
+        if (dp_size == 1) {
+            engine_ipc_gpu_prefill_shared_prefix_and_decode(python_exe, python_root, model_path, parallel, master_port,
+                                                            expected_a, expected_b, hybrid_mode, true);
+        }
+        grpc_instance_runtime_decode_cuda_graph_e2e(python_exe, python_root, model_path, parallel,
+                                                    dp_size == 1 ? master_port + 1 : master_port, expected_a,
+                                                    expected_b);
+        return 0;
+    }
     if (dp_size == 1) {
         engine_ipc_gpu_prefill_shared_prefix_and_decode(python_exe, python_root, model_path, parallel, master_port,
                                                         expected_a, expected_b, hybrid_mode);

@@ -258,6 +258,7 @@ class LatentMoE(nn.Module):
         topk_weights: torch.Tensor,
         ep_meta: EpStepMeta,
         is_dummy: bool,
+        ctx_is_padding: Optional[torch.Tensor],
     ) -> torch.Tensor:
         symm_buf = self.symm_buf
         if symm_buf is None:
@@ -275,14 +276,17 @@ class LatentMoE(nn.Module):
             local_x, local_ids, local_w = latent_x[lo:hi], topk_ids[lo:hi], topk_weights[lo:hi]
         else:
             chunk_len = t_dp
+            lo, hi = 0, t_dp
             local_x, local_ids, local_w = latent_x, topk_ids, topk_weights
 
-        valid_len = 0 if is_dummy else local_x.shape[0]
+        valid_len = (hi - lo) if ctx_is_padding is not None else (0 if is_dummy else (hi - lo))
         if valid_len == t_ep:
             x_in = local_x.contiguous()
             ids_in = local_ids.contiguous()
             w_in = local_w.contiguous()
-            is_padding: Optional[torch.Tensor] = None
+            is_padding: Optional[torch.Tensor] = (
+                None if ctx_is_padding is None else ctx_is_padding[lo:hi].contiguous()
+            )
         else:
             x_in = torch.zeros((t_ep, self.latent_size), dtype=latent_x.dtype, device=dev)
             ids_in = torch.zeros((t_ep, self.top_k), dtype=topk_ids.dtype, device=dev)
@@ -291,6 +295,12 @@ class LatentMoE(nn.Module):
                 x_in[:valid_len].copy_(local_x)
                 ids_in[:valid_len].copy_(local_ids)
                 w_in[:valid_len].copy_(local_w)
+            if ctx_is_padding is not None:
+                # CUDA Graph 路径：切片边界完全静态，真实/Dummy/尾部由 ctx_is_padding 统一驱动。
+                is_padding = torch.ones((t_ep,), dtype=torch.bool, device=dev)
+                if valid_len > 0:
+                    is_padding[:valid_len].copy_(ctx_is_padding[lo:hi])
+            elif valid_len > 0:
                 is_padding = torch.arange(t_ep, device=dev) >= valid_len
             else:
                 is_padding = torch.ones((t_ep,), dtype=torch.bool, device=dev)
@@ -340,6 +350,7 @@ class LatentMoE(nn.Module):
         return routed_ep[:t_dp]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        ctx = get_forward_context()
         router_logits = laoyao_ops.moe_router_gemm(x, self.gate.weight)
         topk_weights, topk_ids = laoyao_ops.moe_topk_routing(
             router_logits,
@@ -350,6 +361,7 @@ class LatentMoE(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             num_expert_group=self.num_expert_group,
             topk_group=self.topk_group,
+            is_padding=ctx.is_padding,
         )
 
         latent_x = self.routed_expert_down_proj(x)
@@ -358,10 +370,11 @@ class LatentMoE(nn.Module):
 
         ps = get_parallel_state()
         if self.use_ep:
-            ctx = get_forward_context()
             if ctx.ep_meta is None:
                 raise RuntimeError("LatentMoE with ep_size > 1 requires ForwardContext.ep_meta")
-            routed_latent = self._forward_ep(latent_x, topk_ids, topk_weights, ctx.ep_meta, ctx.is_dummy)
+            routed_latent = self._forward_ep(
+                latent_x, topk_ids, topk_weights, ctx.ep_meta, ctx.is_dummy, ctx.is_padding
+            )
             routed_up = self.routed_expert_up_proj(routed_latent)
             if self.shared_experts is None:
                 return routed_up

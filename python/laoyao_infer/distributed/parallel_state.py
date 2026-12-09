@@ -41,8 +41,13 @@ class ParallelState:
     def tp_all_gather(self, tensor: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if self.tp_size == 1:
             return tensor
-        gathered = [torch.empty_like(tensor) for _ in range(self.tp_size)]
-        dist.all_gather(gathered, tensor.contiguous(), group=self.tp_group)
+        src = tensor.contiguous()
+        if dim == 0:
+            out = torch.empty((self.tp_size * src.shape[0], *src.shape[1:]), dtype=src.dtype, device=src.device)
+            dist.all_gather_single(out, src, group=self.tp_group)
+            return out
+        gathered = [torch.empty_like(src) for _ in range(self.tp_size)]
+        dist.all_gather(gathered, src, group=self.tp_group)
         return torch.cat(gathered, dim=dim)
 
     def tp_broadcast(self, tensor: torch.Tensor, src_global_rank: int) -> torch.Tensor:

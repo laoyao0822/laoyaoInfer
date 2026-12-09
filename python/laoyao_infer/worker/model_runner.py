@@ -16,6 +16,7 @@ from laoyao_infer.ipc.wire_codec import (
     EpStepMeta,
     ExecutionKind,
     ExecutionPlan,
+    GraphMode,
     GroupSlotDelta,
     KVInitPlan,
     NewRequestExec,
@@ -28,6 +29,11 @@ from laoyao_infer.layers.latent_moe import LatentMoE
 from laoyao_infer.layers.sampler import GreedySampler
 from laoyao_infer.models.registry import build_model, load_model_config, resolve_dtype
 from laoyao_infer.weights.weight_loader import iter_safetensors_weights
+from laoyao_infer.worker.cuda_graph_runner import (
+    CudaGraphRunner,
+    default_decode_capture_sizes,
+    validate_capture_sizes,
+)
 from laoyao_infer.worker.forward_context import ForwardContext, StepBatch, set_forward_context
 from laoyao_infer.worker.request_slots import RequestSlots
 
@@ -44,11 +50,13 @@ class WorkerConfig:
     dram_kv_blocks: int = 0
     profile_num_tokens: int = 256
     ep_max_tokens: Optional[int] = None
+    enable_cuda_graph: bool = False
+    cuda_graph_capture_sizes: Optional[Sequence[int]] = None
     dtype: Optional[str] = None
 
 
 class ModelRunner:
-    """Executes C++ ExecutionPlans on one GPU rank in Eager mode (Stage 3a)."""
+    """Executes C++ ExecutionPlans on one GPU rank in Eager or Full Decode CUDA Graph mode."""
 
     def __init__(self, config: WorkerConfig, output_rank: int = 0, *, sync_after_step: bool = False) -> None:
         if config.page_size <= 0:
@@ -101,6 +109,17 @@ class ModelRunner:
             req_slots_cpu=[0],
             is_decode=True,
         )
+        if config.enable_cuda_graph:
+            self.cuda_graph_capture_sizes: tuple[int, ...] = (
+                validate_capture_sizes(config.cuda_graph_capture_sizes, config.max_reqs)
+                if config.cuda_graph_capture_sizes is not None
+                else default_decode_capture_sizes(config.max_reqs)
+            )
+        else:
+            if config.cuda_graph_capture_sizes is not None:
+                raise ValueError("cuda_graph_capture_sizes requires enable_cuda_graph=True")
+            self.cuda_graph_capture_sizes = ()
+        self.cuda_graph_runner: Optional[CudaGraphRunner] = None
         self._kv_initialized = False
         self.kv_pool_store: Optional[KVPoolStore] = None
 
@@ -175,7 +194,8 @@ class ModelRunner:
 
     @torch.inference_mode()
     def _profile_activation_peak(self) -> int:
-        profile_tokens = max(1, min(self.config.profile_num_tokens, self.max_model_len))
+        max_cg_bs = self.cuda_graph_capture_sizes[-1] if self.cuda_graph_capture_sizes else 0
+        profile_tokens = max(1, min(max(self.config.profile_num_tokens, max_cg_bs), self.max_model_len))
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(self.device)
@@ -198,7 +218,13 @@ class ModelRunner:
         peak = max(0, torch.cuda.max_memory_allocated(self.device) - before_alloc)
         del dummy_ids, dummy_pos, hidden, _
         torch.cuda.empty_cache()
-        return peak
+
+        decode_bs_peak = max_cg_bs if max_cg_bs > 0 else self.config.max_reqs
+        extra_ws = sum(
+            b.profile_workspace_bytes(decode_bs_peak, self.max_model_len, self.config.page_size)
+            for b in self.attn_backends
+        )
+        return peak + extra_ws
 
     @torch.inference_mode()
     def probe_worker_spec(self) -> WorkerSpec:
@@ -233,18 +259,37 @@ class ModelRunner:
         store = KVPoolStore.allocate_for_groups(
             init_plan, self._group_pool_specs(init_plan.page_size), self.device, shm_fds
         )
+        cg_runner: Optional[CudaGraphRunner] = None
         try:
             for gid, backend in enumerate(self.attn_backends):
                 backend.init_pool(store.get(gid), init_plan.page_size, self.config.max_reqs, self.max_model_len)
+            if self.cuda_graph_capture_sizes:
+                cg_runner = CudaGraphRunner(
+                    self.model,
+                    self.attn_backends,
+                    self.cuda_graph_capture_sizes,
+                    int(self.model_config["hidden_size"]),
+                    self.dtype,
+                    self.device,
+                )
+                cg_runner.capture()
         except Exception:
+            if cg_runner is not None:
+                cg_runner.close()
+            for backend in self.attn_backends:
+                backend.release_pool()
             store.close()
             raise
 
+        self.cuda_graph_runner = cg_runner
         self.kv_pool_store = store
         self._kv_initialized = True
 
     def close(self) -> None:
-        """Release all shared pinned HostDRAM registrations, EP symmetric buffers, and pool handles."""
+        """Destroy captured graphs first, then release EP buffers, KV pools, and pinned HostDRAM."""
+        if self.cuda_graph_runner is not None:
+            self.cuda_graph_runner.close()
+            self.cuda_graph_runner = None
         if self._ep_symm_buffers:
             torch.cuda.synchronize(self.device)
             for module in self.model.modules():
@@ -377,9 +422,17 @@ class ModelRunner:
         if plan.kind == ExecutionKind.CLEANUP:
             return None
 
-        # 2. Dummy 步复用保留槽 0 走完模型前向以配合多卡集合通信，不采样、不回包。
+        use_graph = plan.graph_meta is not None and plan.graph_meta.mode == GraphMode.FULL
+        if use_graph and self.cuda_graph_runner is None:
+            raise RuntimeError("ExecutionPlan requested GraphMode.FULL but ModelRunner has CUDA Graph disabled")
+
+        # 2. Dummy 步走完模型前向以配合多卡集合通信（Graph 锁步下直接回放对应 bucket 且全行 is_padding=True），不采样、不回包。
         if plan.kind == ExecutionKind.DUMMY:
-            _ = self._run_forward(self._dummy_batch, ep_meta=plan.ep_meta, is_dummy=True)
+            if use_graph:
+                assert plan.graph_meta is not None and self.cuda_graph_runner is not None
+                _ = self.cuda_graph_runner.replay(plan.graph_meta.padded_bs, 0, None, ep_meta=plan.ep_meta)
+            else:
+                _ = self._run_forward(self._dummy_batch, ep_meta=plan.ep_meta, is_dummy=True)
             return None
 
         # 3. 登记入场请求、查找驻留槽位并向各 AttentionBackend 应用 KV/State 增量。
@@ -409,9 +462,17 @@ class ModelRunner:
                 return WorkerOutput(step_id=plan.step_id, rank=self.rank, items=[])
             return None
 
-        # 4. 翻译为 5 个通用扁平张量，组装各组算子元数据并执行纯模型前向。
+        # 4. 翻译为 5 个通用扁平张量，按控制面决策走 Full CUDA Graph 回放或 Eager 前向。
         batch, sampled_req_slots = self._build_step_batch(items)
-        hidden_states = self._run_forward(batch, ep_meta=plan.ep_meta, is_dummy=False)
+        if use_graph:
+            assert plan.graph_meta is not None and self.cuda_graph_runner is not None
+            if not batch.is_decode:
+                raise RuntimeError("GraphMode.FULL requires a pure decode batch")
+            hidden_states = self.cuda_graph_runner.replay(
+                plan.graph_meta.padded_bs, len(items), batch, ep_meta=plan.ep_meta
+            )
+        else:
+            hidden_states = self._run_forward(batch, ep_meta=plan.ep_meta, is_dummy=False)
 
         # 5. 仅对 sample=True 请求计算 logits、跨 TP 广播采样结果并原地写回 last_sampled_token。
         sampled_tokens_gpu: Optional[torch.Tensor] = None

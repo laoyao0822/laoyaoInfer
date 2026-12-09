@@ -34,6 +34,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dram-kv-gb", type=float, default=0.0)
     parser.add_argument("--dram-kv-blocks", type=int, default=0)
     parser.add_argument("--profile-num-tokens", type=int, default=256)
+    parser.add_argument("--enable-cuda-graph", action="store_true")
+    parser.add_argument("--cuda-graph-capture-sizes", type=str, default=None)
     parser.add_argument("--dtype", type=str, default=None)
     parser.add_argument("--kv-transfer-backend", type=str, default="")
     return parser.parse_args(argv)
@@ -71,6 +73,11 @@ def main(argv: list[str] | None = None) -> int:
             master_addr=os.environ.get("MASTER_ADDR"),
             master_port=os.environ.get("MASTER_PORT"),
         )
+        cg_sizes = (
+            tuple(int(tok) for tok in args.cuda_graph_capture_sizes.split(",") if tok)
+            if args.cuda_graph_capture_sizes
+            else None
+        )
         cfg = WorkerConfig(
             model_path=args.model_path,
             page_size=args.page_size,
@@ -81,6 +88,8 @@ def main(argv: list[str] | None = None) -> int:
             dram_kv_gb=args.dram_kv_gb,
             dram_kv_blocks=args.dram_kv_blocks,
             profile_num_tokens=args.profile_num_tokens,
+            enable_cuda_graph=args.enable_cuda_graph,
+            cuda_graph_capture_sizes=cg_sizes,
             dtype=args.dtype,
         )
         runner = ModelRunner(cfg, output_rank=output_rank, sync_after_step=bool(args.kv_transfer_backend))

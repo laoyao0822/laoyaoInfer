@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import math
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -86,14 +86,19 @@ class AttentionBackend(ABC):
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: AttentionLayerBase, meta: Any) -> torch.Tensor:
         ...
 
-    # CUDA Graph 3 个轻量钩子（Stage 3b 启用 Graph 时按后端覆写，Eager 模式下不调用）。
+    def profile_workspace_bytes(self, max_decode_bs: int, max_model_len: int, page_size: int) -> int:
+        """Extra transient workspace bytes to account for during HBM activation profiling."""
+        del max_decode_bs, max_model_len, page_size
+        return 0
+
+    # CUDA Graph 3 个轻量钩子（启用 Full Decode Graph 时按后端覆写，Eager 模式下不调用）。
     def init_cuda_graph_state(self, max_bs: int) -> None:
         raise NotImplementedError(f"{type(self).__name__} does not implement CUDA Graph state yet")
 
     def prepare_metadata_for_capture(self, bs: int, static_batch: StepBatch) -> Any:
         raise NotImplementedError(f"{type(self).__name__} does not implement CUDA Graph capture yet")
 
-    def prepare_metadata_for_replay(self, bs: int, raw_bs: int, step_batch: StepBatch) -> Any:
+    def prepare_metadata_for_replay(self, bs: int, raw_bs: int, step_batch: Optional[StepBatch]) -> Any:
         raise NotImplementedError(f"{type(self).__name__} does not implement CUDA Graph replay yet")
 
 

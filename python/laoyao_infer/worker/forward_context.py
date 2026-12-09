@@ -35,6 +35,7 @@ class ForwardContext:
     attn_metadata: Sequence[Any]
     is_profile: bool = False
     is_dummy: bool = False
+    is_padding: Optional[torch.Tensor] = None
     ep_meta: Optional[EpStepMeta] = None
     cp_meta: Any = None
     pp_meta: Any = None

@@ -223,6 +223,40 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             is_decode=batch.is_decode,
         )
 
+    def init_cuda_graph_state(self, max_bs: int) -> None:
+        self._cg_in_state = torch.zeros((max_bs,), dtype=torch.int32, device=self.device)
+        self._cg_out_state = torch.zeros((max_bs,), dtype=torch.int32, device=self.device)
+        self._cg_has_init = torch.zeros((max_bs,), dtype=torch.bool, device=self.device)
+
+    def prepare_metadata_for_capture(self, bs: int, static_batch: StepBatch) -> KdaMetadata:
+        # 槽 0 哨兵：kda_fused_decode 核内见 out_state_indices <= 0 时跳过状态读写并输出 0。
+        self._cg_in_state[:bs].zero_()
+        self._cg_out_state[:bs].zero_()
+        self._cg_has_init[:bs].zero_()
+        return KdaMetadata(
+            in_state_indices=self._cg_in_state[:bs],
+            out_state_indices=self._cg_out_state[:bs],
+            has_initial_state=self._cg_has_init[:bs],
+            cu_seqlens_q=static_batch.cu_seqlens_q,
+            is_decode=True,
+        )
+
+    def prepare_metadata_for_replay(self, bs: int, raw_bs: int, step_batch: Optional[StepBatch]) -> None:
+        if raw_bs > 0:
+            assert step_batch is not None
+            req_slots = step_batch.req_slots.long()
+            out_dst = self._cg_out_state[:raw_bs]
+            torch.index_select(self.working_slot, 0, req_slots, out=out_dst)
+            restore = self.restore_from.index_select(0, req_slots)
+            in_idx = torch.where(restore > 0, restore, out_dst)
+            has_init = ((restore > 0) | (step_batch.positions > 0)) & (in_idx > 0)
+            self._cg_in_state[:raw_bs].copy_(in_idx)
+            self._cg_has_init[:raw_bs].copy_(has_init)
+        if raw_bs < bs:
+            self._cg_in_state[raw_bs:bs].zero_()
+            self._cg_out_state[raw_bs:bs].zero_()
+            self._cg_has_init[raw_bs:bs].zero_()
+
     def forward(  # type: ignore[override]
         self,
         qkv: torch.Tensor,

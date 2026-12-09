@@ -28,10 +28,8 @@ CUDA Graph 捕获后所有绑定 Tensor 的 GPU 地址不可改变，回放前�
 2. **`prepare_metadata_for_capture(bs, static_batch)`**：为指定 bucket `bs` 绑定前缀切片视图用于捕获；
 3. **`prepare_metadata_for_replay(bs, raw_bs, step_batch)`**：每次 `graph.replay()` 前原地刷新前 `raw_bs` 行真实元数据，并将末尾 padding 行置为槽 `0` / `False` 哨兵。[Attention 与显存池自治](attention-cache.md)
 
-## 捕获策略、护栏与分步实施
+## 捕获策略与护栏
 
-- **降序捕获 + 共享 `graph_pool`**：按 `decode_capture_sizes` 从大到小依次捕获，全程包在 `freeze_gc()` 防 GC 卸载 Triton 核，全部共享同一 `torch.cuda.graph_pool_handle()` 与专用 `graph_stream`（大 bucket 先占住峰值临时激活显存，小 bucket 全部复用）；捕获前先执行 2 次 warmup 并清理槽 0 脏状态。
-- **启动与停机顺序**：`HandshakeProbe` 摸底时预留 Graph 显存余量 → `InitKV` 建完真实 KV/State 池后、**发回 `InitAck` 之前**完成全部 Graph 捕获；停机时 `ModelRunner.close()` 必须**先销毁全部 `CUDAGraph` 再释放 KV 池与销毁 NCCL 进程组**，避免关停死锁。
-- **分步落地**：
-  1. **Step 1（已完成规划与先行落地）**：C++ 控制面 `GraphStepMeta` + C++/Python `wire_codec` + `CudaGraphPlanner`（[CudaGraphPlanner](../engine/cuda-graph-planner.md)）；
-  2. **Step 2（待 `laoyaoOps` DSA 算子就绪后接入）**：Python `CudaGraphRunner`、`AttentionBackend` 3 钩子实现、`ForwardContext.is_padding` 透传与零 host sync（`set_sync_debug_mode("error")`）全链路验证。[Python GPU Worker 总览](gpu-worker.md) · [Plan 翻译与同步执行](plan-execution.md)
+- **降序捕获 + 共享 `graph_pool`**：按 `decode_capture_sizes` 从大到小依次捕获，全程包在 `freeze_gc()` 内防 GC 干扰，全部共享同一 `torch.cuda.graph_pool_handle()` 与专用 `graph_stream`（大 bucket 先占住峰值临时激活显存，小 bucket 全部复用）；捕获前先执行 2 次 warmup，各后端用哨兵隔离（如 MLA `slot_mapping=-1`、KDA `out_state_indices=0`）确保不污染真实槽位。
+- **启动与停机顺序**：`HandshakeProbe` 摸底时计入 Graph 峰值临时工作区余量 → `InitKV` 建完真实 KV/State 池后、**发回 `InitAck` 之前**完成全部 Graph 捕获；停机时 `ModelRunner.close()` 必须**先销毁全部 `CUDAGraph` 再释放 EP 缓冲、KV 池与销毁 NCCL 进程组**，避免关停死锁。
+- **零隐式同步与 Fail-Fast**：回放热路径严禁任何 Host-Device 同步（需通过 `torch.cuda.set_sync_debug_mode("error")` 验证）；未启用 Graph 收到 `GraphMode.FULL`、命中未捕获 bucket 或后端未实现 Graph 钩子时立即失败，禁止静默降级。[Python GPU Worker 总览](gpu-worker.md) · [Plan 翻译与同步执行](plan-execution.md)

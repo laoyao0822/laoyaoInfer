@@ -10,7 +10,7 @@ flowchart LR
     P2["Phase 1/2 产出的 StepPlanDraft<br/>ranks[].kind / requests / emit"] --> CG["CudaGraphPlanner<br/>(PlannerPhase::ExecutionMeta)"]
     CFG["CudaGraphPlannerConfig<br/>decode_capture_sizes (严格递增正整数)"] --> CG
     CG -->|"EP 锁步全实例统一 / 非 EP 按 DP 域"| META["RankPlanDraft::graph_meta<br/>→ ExecutionPlan::graph_meta"]
-    META -->|"wire_codec (C++ ↔ Python)"| W["Python Worker<br/>(Step 2 待 DSA 就绪后接入 CudaGraphRunner)"]
+    META -->|"wire_codec (C++ ↔ Python)"| W["Python Worker<br/>(CudaGraphRunner)"]
 ```
 
 - **协议类型（[execution_plan.h](../../../csrc/engine/plan/execution_plan.h)）**：

@@ -1,6 +1,7 @@
 #include "engine/worker_channel/ipc_worker_channel.h"
 
 #include "config/server_args.h"
+#include "engine/planner/cuda_graph_planner.h"
 #include "engine/worker_channel/ipc_socket.h"
 #include "engine/worker_channel/shared_memory_region.h"
 #include "engine/worker_channel/wire_codec.h"
@@ -588,6 +589,17 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
     if (e.dram_kv_blocks > 0) {
         cfg.command.push_back("--dram-kv-blocks");
         cfg.command.push_back(std::to_string(e.dram_kv_blocks));
+    }
+    if (e.enable_cuda_graph) {
+        const auto sizes = resolve_decode_capture_sizes(e, args.scheduler.max_batch_size);
+        std::ostringstream cg_sizes;
+        for (std::size_t i = 0; i < sizes.size(); ++i) {
+            if (i > 0) cg_sizes << ',';
+            cg_sizes << sizes[i];
+        }
+        cfg.command.push_back("--enable-cuda-graph");
+        cfg.command.push_back("--cuda-graph-capture-sizes");
+        cfg.command.push_back(cg_sizes.str());
     }
     if (!e.dtype.empty()) {
         cfg.command.push_back("--dtype");

@@ -360,6 +360,19 @@ void shared_memory_region_prefault_and_hugetlb(const std::string& python_root, c
     sargs.engine.dram_kv_hugepage_size = HugePageSize::Size2MB;
     CHECK(build_worker_launch_config(sargs).dram_hugepage_bytes == (std::size_t{2} << 20));
 
+    // 开启 CUDA Graph 时，build_worker_launch_config 必须透传 --enable-cuda-graph 与解析后的档位列表。
+    sargs.scheduler.max_batch_size = 16;
+    sargs.engine.enable_cuda_graph = true;
+    sargs.engine.cuda_graph_max_bs = 6;  // 解析为 1,2,4,6
+    const auto cg_cfg = build_worker_launch_config(sargs);
+    auto has_arg = [&](const std::string& flag) {
+        return std::find(cg_cfg.command.begin(), cg_cfg.command.end(), flag) != cg_cfg.command.end();
+    };
+    CHECK(has_arg("--enable-cuda-graph"));
+    const auto it_sizes = std::find(cg_cfg.command.begin(), cg_cfg.command.end(), "--cuda-graph-capture-sizes");
+    CHECK(it_sizes != cg_cfg.command.end() && std::next(it_sizes) != cg_cfg.command.end() &&
+          *std::next(it_sizes) == "1,2,4,6");
+
     // 80 MiB 超过 64 MiB 阈值，验证多线程预触页路径与首尾读写一致。
     constexpr std::size_t kMultiThreadBytes = std::size_t{80} << 20;
     auto reg4k = SharedMemoryRegion::create("laoyao_mt_4k", kMultiThreadBytes, 0);
