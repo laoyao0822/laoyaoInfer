@@ -63,6 +63,31 @@ SlotPages GroupKV::replace_restore_from(SlotPages new_pages) {
     return std::visit([&new_pages](auto& state) { return state.replace_restore_from(std::move(new_pages)); }, state_);
 }
 
+StepExtraPlan GroupKV::plan_step_extra(std::size_t begin, std::size_t end, std::size_t page_size,
+                                       bool is_prefill) const {
+    return std::visit([begin, end, page_size, is_prefill](const auto& state) {
+        return state.plan_step_extra(begin, end, page_size, is_prefill);
+    }, state_);
+}
+
+void GroupKV::commit_step_extra(std::size_t begin, std::size_t end, const StepExtraPlan& plan, SlotPages allocated) {
+    std::visit([begin, end, &plan, &allocated](auto& state) {
+        state.commit_step_extra(begin, end, plan, std::move(allocated));
+    }, state_);
+}
+
+StepExport GroupKV::step_export(std::size_t begin, std::size_t end) const {
+    return std::visit([begin, end](const auto& state) { return state.step_export(begin, end); }, state_);
+}
+
+std::vector<ConfirmedSnapshot> GroupKV::take_confirmed_snapshots(std::size_t prev_confirmed,
+                                                                 std::size_t confirmed_tokens, std::size_t page_size,
+                                                                 bool is_terminal) {
+    return std::visit([prev_confirmed, confirmed_tokens, page_size, is_terminal](auto& state) {
+        return state.take_confirmed_snapshots(prev_confirmed, confirmed_tokens, page_size, is_terminal);
+    }, state_);
+}
+
 // 创建要求整个历史前缀连续就绪的缓存组。
 CacheGroup CacheGroup::full() { return CacheGroup{detail::FullGroup{}}; }
 
@@ -72,8 +97,14 @@ CacheGroup CacheGroup::swa(std::size_t window_tokens) {
 }
 
 // KDA 使用固定间隔的线性状态快照。
-CacheGroup CacheGroup::kda(std::size_t checkpoint_interval) {
-    return CacheGroup{detail::LinearStateGroup{checkpoint_interval}};
+CacheGroup CacheGroup::kda(std::size_t checkpoint_interval, DecodeSnapshotMode decode_mode, std::size_t export_align) {
+    return CacheGroup{detail::LinearStateGroup{checkpoint_interval, decode_mode, export_align}};
+}
+
+void CacheGroup::configure_snapshot_policy(std::size_t checkpoint_interval, DecodeSnapshotMode decode_mode,
+                                           std::size_t export_align, std::size_t page_size) {
+    std::visit([=](auto& rule) { rule.configure_snapshot_policy(checkpoint_interval, decode_mode, export_align, page_size); },
+               rule_);
 }
 
 // 由本组的规则判断能否发布到指定页末。
@@ -104,7 +135,8 @@ GroupKV CacheGroup::make_request_kv() const {
                 return GroupKV{detail::SwaRequestKV{rule.window_tokens()}};
             } else {
                 static_assert(std::is_same_v<T, detail::LinearStateGroup>);
-                return GroupKV{detail::LinearStateRequestKV{}};
+                return GroupKV{detail::LinearStateRequestKV{rule.checkpoint_interval(), rule.decode_snapshot_mode(),
+                                                            rule.export_align()}};
             }
         },
         rule_);

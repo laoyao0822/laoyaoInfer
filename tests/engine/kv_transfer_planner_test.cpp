@@ -88,8 +88,8 @@ void transfer_planner_filters_by_dp_and_tp_shared() {
         const auto p0 = make_tokens(1, 24);
         const auto p1 = make_tokens(100, 24);
         (void)kv.exchange(std::array{KVManager::Request{"a", p0}, KVManager::Request{"b", p1}});
-        CHECK(kv.prepare("a", 24, std::array<PoolId, 1>{0}));
-        CHECK(kv.prepare("b", 24, std::array<PoolId, 1>{2}));
+        CHECK(kv.prepare(std::array{KVManager::StepRequest{"a", 0, 24}}, std::array<PoolId, 1>{0}).admitted == 1);
+        CHECK(kv.prepare(std::array{KVManager::StepRequest{"b", 0, 24}}, std::array<PoolId, 1>{2}).admitted == 1);
         kv.confirm("a", p0);
         kv.confirm("b", p1);
 
@@ -138,7 +138,7 @@ void transfer_planner_filters_by_dp_and_tp_shared() {
 
         const auto p = make_tokens(1, 16);
         (void)kv.exchange(std::array{KVManager::Request{"r", p}});
-        CHECK(kv.prepare("r", 16));
+        CHECK(kv.prepare(std::array{KVManager::StepRequest{"r", 0, 16}}).admitted == 1);
         kv.confirm("r", p);
         const auto batch = kv.exchange({}, {}, std::array<std::string, 1>{"r"}, {}, /*plan_watermark=*/true);
         CHECK(batch.migrations.size() == 2);
@@ -174,7 +174,7 @@ void transfer_planner_filters_by_dp_and_tp_shared() {
         KVManager kv(layout);
         const auto p = make_tokens(1, 12);
         (void)kv.exchange(std::array{KVManager::Request{"m", p}});
-        CHECK(kv.prepare("m", 12, std::array<PoolId, 2>{0, 1}));
+        CHECK(kv.prepare(std::array{KVManager::StepRequest{"m", 0, 12}}, std::array<PoolId, 2>{0, 1}).admitted == 1);
         kv.confirm("m", p);
         const auto batch = kv.exchange({}, {}, std::array<std::string, 1>{"m"}, {}, /*plan_watermark=*/true);
         CHECK(batch.migrations.size() == 2);

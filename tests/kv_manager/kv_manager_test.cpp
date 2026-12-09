@@ -1,5 +1,6 @@
 #include "../scheduler/check.h"
 #include "kv_manager/kv_manager.h"
+#include "kv_test_helper.h"
 
 #include <algorithm>
 #include <array>
@@ -46,7 +47,7 @@ void instance_pool_capacities_and_validation() {
     CHECK(pools.size() == 2 && pools[0].total == 8 && pools[1].total == 3);
     CHECK(manager.find_request("missing") == nullptr);
     try {
-        (void)manager.prepare("missing", 4);
+        (void)test::prepare_one(manager, "missing", 4);
         CHECK(false);
     } catch (const std::out_of_range&) {}
     try {
@@ -57,9 +58,9 @@ void instance_pool_capacities_and_validation() {
     KVManager prefix_only({.page_size = 4, .cache_namespace = "model", .groups = {CacheGroup::full()}});
     CHECK(prefix_only.capacities().empty());
     (void)match(prefix_only, "q", std::span(tokens).first(4));
-    CHECK(prefix_only.prepare("q", 0));
+    CHECK(test::prepare_one(prefix_only, "q", 0));
     try {
-        (void)prefix_only.prepare("q", 4);
+        (void)test::prepare_one(prefix_only, "q", 4);
         CHECK(false);
     } catch (const std::logic_error&) {}
 
@@ -91,7 +92,7 @@ void prepare_confirm_evict_and_release_lifecycle() {
 
     // 请求 A：先 Prefill 到 10（2 整页 + 1 半页尾页），再 Decode 扩展到 16。
     CHECK(match(manager, "A", head16.first(10)).matched_tokens == 0);
-    CHECK(manager.prepare("A", 10));
+    CHECK(test::prepare_one(manager, "A", 10));
     CHECK(manager.capacities()[0].free == 1 && manager.find_request("A")->groups[0].slot_count() == 3);
     // 确认到 10：自动发布前 2 个整页（4、8），半页尾页不发布。
     manager.confirm("A", head16.first(10));
@@ -105,9 +106,9 @@ void prepare_confirm_evict_and_release_lifecycle() {
     } catch (const std::invalid_argument&) {}
 
     // Decode 在同一尾页推进到 12：0 缺口不新领页；跨页到 14：领第 4 页，池满。
-    CHECK(manager.prepare("A", 12));
+    CHECK(test::prepare_one(manager, "A", 12));
     CHECK(manager.capacities()[0].free == 1);
-    CHECK(manager.prepare("A", 14));
+    CHECK(test::prepare_one(manager, "A", 14));
     CHECK(manager.capacities()[0].free == 0 && manager.find_request("A")->groups[0].slot_count() == 4);
     // 确认到 16：自动发布页 12、16。
     manager.confirm("A", head16);
@@ -117,7 +118,7 @@ void prepare_confirm_evict_and_release_lifecycle() {
     std::array<std::int32_t, 16> other{};
     for (std::size_t i = 0; i < 16; ++i) other[i] = static_cast<std::int32_t>(100 + i);
     (void)match(manager, "B", other);
-    CHECK(!manager.prepare("B", 4));
+    CHECK(!test::prepare_one(manager, "B", 4));
     CHECK(manager.find_request("B")->groups[0].slot_count() == 0);
 
     // 释放 A 后，4 页仍留在前缀索引中（free = 0，均可淘汰）。
@@ -126,14 +127,14 @@ void prepare_confirm_evict_and_release_lifecycle() {
     CHECK(manager.search(std::array{Request{"q", head16}})[0].ready_tokens == 16);
 
     // B 申请 2 页（8 token）：自动按叶到根淘汰页 16 和页 12，前 8 个 token 仍可命中。
-    CHECK(manager.prepare("B", 8));
+    CHECK(test::prepare_one(manager, "B", 8));
     CHECK(manager.capacities()[0].free == 0 && manager.find_request("B")->groups[0].slot_count() == 2);
     CHECK(manager.search(std::array{Request{"q", head16}})[0].ready_tokens == 8);
 
     // C 命中前 8 个 token（共享页 4、8 并各自 pin 保护），此时再扩 B 到 12 必须失败（前 8 被 pin 不可淘汰）。
     auto c_grant = match(manager, "C", head16.first(8));
     CHECK(c_grant.matched_tokens == 8 && manager.find_request("C")->groups[0].slot_count() == 2);
-    CHECK(!manager.prepare("B", 12));
+    CHECK(!test::prepare_one(manager, "B", 12));
     CHECK(manager.find_request("B")->groups[0].slot_count() == 2);
 
     // 释放 B（未发布到索引的 2 页立即回到空闲池），再释放 C，最后新请求可淘汰剩余 2 页拿满 4 页。
@@ -144,7 +145,7 @@ void prepare_confirm_evict_and_release_lifecycle() {
     CHECK(manager.capacities()[0].free == 2);
 
     (void)match(manager, "D", other);
-    CHECK(manager.prepare("D", 16));
+    CHECK(test::prepare_one(manager, "D", 16));
     CHECK(manager.capacities()[0].free == 0 && manager.search(std::array{Request{"q", head16}})[0].ready_tokens == 0);
     (void)manager.exchange({}, {}, std::array{std::string{"D"}});
     CHECK(manager.capacities()[0].free == 4);
@@ -159,7 +160,7 @@ void prefix_sharing_and_tail_allocation() {
     const auto head16 = std::span(tokens).first(16);
 
     (void)match(manager, "A", head16);
-    CHECK(manager.prepare("A", 16));
+    CHECK(test::prepare_one(manager, "A", 16));
     manager.confirm("A", head16);
     const SlotPages p0(manager.find_request("A")->groups[0].slot(0).begin(),
                        manager.find_request("A")->groups[0].slot(0).end());
@@ -171,10 +172,10 @@ void prefix_sharing_and_tail_allocation() {
     const auto* req_b = manager.find_request("B");
     CHECK(req_b->confirmed_tokens == 16 && req_b->groups[0].slot_count() == 4);
     CHECK(std::ranges::equal(req_b->groups[0].slot(0), p0));
-    CHECK(manager.prepare("B", 16) && manager.capacities()[0].free == 1);
-    CHECK(manager.prepare("B", 18) && manager.capacities()[0].free == 0 && req_b->groups[0].slot_count() == 5);
+    CHECK(test::prepare_one(manager, "B", 16) && manager.capacities()[0].free == 1);
+    CHECK(test::prepare_one(manager, "B", 18) && manager.capacities()[0].free == 0 && req_b->groups[0].slot_count() == 5);
     // 同一尾页内推进到 20 不再分配。
-    CHECK(manager.prepare("B", 20) && manager.capacities()[0].free == 0);
+    CHECK(test::prepare_one(manager, "B", 20) && manager.capacities()[0].free == 0);
 
     // B 退出：未发布尾页立刻回到 free，前 4 页仍可命中但可被后续请求淘汰。
     (void)manager.exchange({}, {}, std::array{std::string{"B"}});
@@ -194,7 +195,7 @@ void hybrid_full_swa_kda_multi_pool_pipeline() {
     // 1. 种子请求 A：计算 [0, 8)，通过 PendingKV 发布 KDA @8，confirm 自动发布 Full/SWA（不发布 KDA 工作槽）。
     const std::array kda_target{Target{2, 8}};
     auto lease_a = manager.exchange(std::array{Request{"A", head8, kda_target}}).grants.front().pending;
-    CHECK(manager.prepare("A", 8));
+    CHECK(test::prepare_one(manager, "A", 8));
     CHECK(manager.capacities()[0].free == 2 && manager.capacities()[1].free == 2 &&
           manager.capacities()[2].free == 2 && manager.capacities()[3].free == 1);
 
@@ -220,13 +221,13 @@ void hybrid_full_swa_kda_multi_pool_pipeline() {
     CHECK(req_b->groups[2].slot_count() == 0 && std::ranges::equal(req_b->groups[2].restore_from(), kda_snap));
 
     // 流水线第 1 步（target = 10）：Full/SWA 各领页 2，KDA 领 1 份可写工作槽（池 3 占满）。
-    CHECK(manager.prepare("B", 10));
+    CHECK(test::prepare_one(manager, "B", 10));
     CHECK(manager.capacities()[0].free == 1 && manager.capacities()[1].free == 1 &&
           manager.capacities()[2].free == 1 && manager.capacities()[3].free == 0);
     CHECK(req_b->groups[2].slot_count() == 1 && !std::ranges::equal(req_b->groups[2].slot(0), kda_snap));
 
     // 流水线第 2 步（第 1 步尚未确认，target = 13）：Full/SWA 各领页 3（全池占满），KDA 0 缺口；SWA 页 0 与 KDA restore_from 保活。
-    CHECK(manager.prepare("B", 13));
+    CHECK(test::prepare_one(manager, "B", 13));
     CHECK(manager.capacities()[0].free == 0 && manager.capacities()[1].free == 0 &&
           manager.capacities()[2].free == 0 && manager.capacities()[3].free == 0);
     CHECK(req_b->groups[1].slot_base() == 0 && !req_b->groups[2].restore_from().empty());
@@ -249,7 +250,7 @@ void hybrid_full_swa_kda_multi_pool_pipeline() {
     std::array<std::int32_t, 16> fresh{};
     for (std::size_t i = 0; i < 16; ++i) fresh[i] = static_cast<std::int32_t>(200 + i);
     (void)match(manager, "C", fresh);
-    CHECK(manager.prepare("C", 16));
+    CHECK(test::prepare_one(manager, "C", 16));
     (void)manager.exchange({}, {}, std::array{std::string{"C"}});
     const auto mid_caps = manager.capacities();
     CHECK(mid_caps[0].free == 4 && mid_caps[1].free == 4 && mid_caps[2].free == 4 && mid_caps[3].free == 1);
@@ -259,7 +260,7 @@ void hybrid_full_swa_kda_multi_pool_pipeline() {
     std::array<std::int32_t, 4> e_tok{401, 402, 403, 404};
     (void)match(manager, "D", d_tok);
     (void)match(manager, "E", e_tok);
-    CHECK(manager.prepare("D", 4) && manager.prepare("E", 4));
+    CHECK(test::prepare_one(manager, "D", 4) && test::prepare_one(manager, "E", 4));
     (void)manager.exchange({}, {}, std::array{std::string{"D"}, std::string{"E"}});
     const auto caps = manager.capacities();
     CHECK(caps[0].free == 4 && caps[1].free == 4 && caps[2].free == 4 && caps[3].free == 2);
@@ -275,7 +276,7 @@ void multi_pool_sharded_eviction_and_shared_pool() {
     const auto head8 = std::span(tokens).first(8);
     const std::array kda_target{Target{1, 8}};
     auto lease = manager.exchange(std::array{Request{"seed", head8, kda_target}}).grants.front().pending;
-    CHECK(manager.prepare("seed", 8));
+    CHECK(test::prepare_one(manager, "seed", 8));
     manager.confirm("seed", head8);
     const SlotPages k_pages(manager.find_request("seed")->groups[1].slot(0).begin(),
                             manager.find_request("seed")->groups[1].slot(0).end());
@@ -286,12 +287,12 @@ void multi_pool_sharded_eviction_and_shared_pool() {
     // 池 2 的 KDA 槽仍被 lease->segment.pin 保护，新请求需全池各 1 槽：预留失败且不白删池 0/1 的 Full 缓存。
     std::array<std::int32_t, 8> other{91, 92, 93, 94, 95, 96, 97, 98};
     (void)match(manager, "other", other);
-    CHECK(!manager.prepare("other", 4));
+    CHECK(!test::prepare_one(manager, "other", 4));
     CHECK(manager.search(std::array{Request{"q", head8}})[0].ready_tokens == 8);
 
     // 解除 KDA 的 pin 后，other 自动淘汰 Full 叶页（同步释放池 0/1 各 1 页）和 KDA 快照（池 2），分配成功。
     lease.reset();
-    CHECK(manager.prepare("other", 4));
+    CHECK(test::prepare_one(manager, "other", 4));
     CHECK(manager.capacities()[0].free == 0 && manager.capacities()[1].free == 0 && manager.capacities()[2].free == 0);
     (void)manager.exchange({}, {}, std::array{std::string{"other"}});
     CHECK(manager.capacities()[0].free == 1 && manager.capacities()[1].free == 1 && manager.capacities()[2].free == 1);
@@ -304,13 +305,13 @@ void multi_pool_sharded_eviction_and_shared_pool() {
                            .group_pools = {{0}, {0}}});
     const auto head4 = std::span(tokens).first(4);
     (void)match(shared_pool, "req", head4);
-    CHECK(shared_pool.prepare("req", 4));
+    CHECK(test::prepare_one(shared_pool, "req", 4));
     shared_pool.confirm("req", head4);
     (void)shared_pool.exchange({}, {}, std::array{std::string{"req"}});
     CHECK(shared_pool.capacities()[0].free == 0);
 
     (void)match(shared_pool, "next", std::span(other).first(4));
-    CHECK(shared_pool.prepare("next", 4));
+    CHECK(test::prepare_one(shared_pool, "next", 4));
     CHECK(shared_pool.capacities()[0].free == 0);
     (void)shared_pool.exchange({}, {}, std::array{std::string{"next"}});
     CHECK(shared_pool.capacities()[0].free == 2);
@@ -321,13 +322,13 @@ void multi_pool_sharded_eviction_and_shared_pool() {
                         .groups = {CacheGroup::swa(4)},
                         .pool_sizes = {2}});
     (void)match(swa_only, "live", head8);
-    CHECK(swa_only.prepare("live", 8));
+    CHECK(test::prepare_one(swa_only, "live", 8));
     swa_only.confirm("live", head8);  // 发布页 0、1，并裁剪出窗页 0（解除页 0 pin 与请求引用）。
     CHECK(swa_only.find_request("live")->groups[0].slot_base() == 1);
     CHECK(swa_only.capacities()[0].free == 0);  // 页 0 在前缀索引中（可淘汰），页 1 仍在 live 窗口内（受 pin 保护）。
     (void)match(swa_only, "newcomer", std::span(other).first(4));
-    CHECK(swa_only.prepare("newcomer", 4));  // 淘汰出窗页 0 成功分配；但无法再淘汰 live 仍在用的页 1。
-    CHECK(!swa_only.prepare("newcomer", 8));
+    CHECK(test::prepare_one(swa_only, "newcomer", 4));  // 淘汰出窗页 0 成功分配；但无法再淘汰 live 仍在用的页 1。
+    CHECK(!test::prepare_one(swa_only, "newcomer", 8));
     (void)swa_only.exchange({}, {}, std::array{std::string{"live"}, std::string{"newcomer"}});
     CHECK(swa_only.capacities()[0].free == 1);  // newcomer 未发布页立即空闲，live 页 1 留在索引中。
 }
@@ -346,7 +347,7 @@ void pending_kv_ready_auto_binds_into_request_kv() {
     CHECK(a->produces(0) && a->produces(1) && !b->produces(0) && !b->produces(1));
 
     // A 领 2 页并完成生产交接。
-    CHECK(manager.prepare("A", 8));
+    CHECK(test::prepare_one(manager, "A", 8));
     const SlotPages p0(manager.find_request("A")->groups[0].slot(0).begin(),
                        manager.find_request("A")->groups[0].slot(0).end());
     const SlotPages p1(manager.find_request("A")->groups[0].slot(1).begin(),
@@ -356,7 +357,7 @@ void pending_kv_ready_auto_binds_into_request_kv() {
     CHECK(manager.capacities()[0].free == 2);
 
     // B 未再次调 exchange，直接 prepare("B", 10)：自动把已 Ready 的页 0/1 绑入 B，仅新领 1 张尾页 2！
-    CHECK(manager.prepare("B", 10));
+    CHECK(test::prepare_one(manager, "B", 10));
     CHECK(manager.capacities()[0].free == 1);
     const auto* req_b = manager.find_request("B");
     CHECK(req_b->groups[0].slot_count() == 3);
@@ -577,7 +578,7 @@ void prefix_hits_by_pools_and_allowed_pools_isolation() {
 
     // 请求 A 在池集合 {0, 1} 写满并确认前 8 个 token。
     (void)manager.exchange(std::array{Request{"A", head8, {}, pools_d0}});
-    CHECK(manager.prepare("A", 8, pools_d0));
+    CHECK(test::prepare_one(manager, "A", 8, pools_d0));
     manager.confirm("A", head8);
 
     // 探测：{0, 1} 完整命中 8 tokens；单池 {0} 缺 SWA 组返回 0；{2, 3} 无命中返回 0。
@@ -602,9 +603,113 @@ void prefix_hits_by_pools_and_allowed_pools_isolation() {
 
     const auto g1 = manager.exchange(std::array{Request{"B1", head8, {}, pools_d1}}).grants.front();
     CHECK(g1.matched_tokens == 0);
-    CHECK(manager.prepare("B1", 8, pools_d1));
+    CHECK(test::prepare_one(manager, "B1", 8, pools_d1));
     const auto* kv1 = manager.find_request("B1");
     CHECK(kv1 && kv1->groups[0].slot(0).front().pool_id == 2 && kv1->groups[1].slot(0).front().pool_id == 3);
+}
+
+// 验证 LinearState（KDA）Prefill 顺路导出、Decode 双槽 COW 轮转、latest_only/periodic 清理、
+// 批量 prepare 必选优先不互抢、满池 best-effort 跳过及可回收余量口径。
+void kda_prefill_export_decode_cow_rotation_latest_only_and_full_pool() {
+    // 1) Prefill 顺路导出 + 去重 + 取消自动回收 + capacities(include_reclaimable=true)。
+    KVManager kv({
+        .page_size = 4,
+        .cache_namespace = "kda-snap",
+        .groups = {CacheGroup::full(), CacheGroup::kda(8, DecodeSnapshotMode::LatestOnly, /*export_align=*/4)},
+        .pool_sizes = {16, 4},
+        .group_pools = {{0}, {1}},
+    });
+    const std::vector<std::int32_t> prompt12{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const auto p1 = kv.prepare(std::array{KVManager::StepRequest{"A", 0, 12, prompt12, {}, /*is_prefill=*/true}});
+    CHECK(p1.admitted == 1 && p1.matched_tokens[0] == 0);
+    const auto* req_a = kv.find_request("A");
+    CHECK(req_a != nullptr && req_a->groups[1].slot_count() == 1);
+    const auto exp_a = req_a->groups[1].step_export(0, 12);
+    CHECK(exp_a.offset == 8 && exp_a.pages.size() == 1);
+    CHECK(kv.capacities()[1].free == 2);  // 1 working + 1 snapshot export
+
+    // 确认后快照自动发布且 pins == 0，capacities(true) 应把可回收快照计入可用余量。
+    kv.confirm("A", prompt12);
+    CHECK(kv.capacities()[1].free == 2);
+    CHECK(kv.capacities(true)[1].free == 3);  // 2 free + 1 unpinned KDA snapshot
+    CHECK(kv.search(std::array{Request{"q", std::span(prompt12).first(8)}})[0].ready_tokens == 8);
+
+    // 2) 取消未确认的导出请求：导出槽与工作槽全部归还零泄漏。
+    const std::vector<std::int32_t> other12{21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{"cancel", 0, 12, other12, {}, true}}).admitted == 1);
+    CHECK(kv.capacities()[1].free == 0);
+    (void)kv.exchange({}, {}, std::array<std::string, 1>{"cancel"});
+    CHECK(kv.capacities()[1].free == 2);
+
+    // 3) Decode 双槽 COW 轮转 + latest_only 仅保留最新 Decode 边界，不误删 Prefill 快照（位置 8）。
+    std::vector<std::int32_t> seq = prompt12;
+    for (std::size_t pos = 12; pos < 16; ++pos) {
+        seq.push_back(static_cast<std::int32_t>(100 + pos));
+        CHECK(kv.prepare(std::array{KVManager::StepRequest{"A", pos, pos + 1}}).admitted == 1);
+        kv.confirm("A", seq);
+    }
+    const auto slot_before_rot = kv.find_request("A")->groups[1].slot(0)[0].page_id;
+    // 跨边界步 [16, 17)：触发双槽轮转（working 切到 S2，restore_from = S1）。
+    seq.push_back(116);
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{"A", 16, 17}}).admitted == 1);
+    const auto* a_rot = kv.find_request("A");
+    CHECK(a_rot->groups[1].slot(0)[0].page_id != slot_before_rot);
+    CHECK(!a_rot->groups[1].restore_from().empty() && a_rot->groups[1].restore_from()[0].page_id == slot_before_rot);
+    CHECK(a_rot->groups[1].restore_end() == 16);
+    kv.confirm("A", seq);
+    // 确认 17 后：S1@16 已发布且 restore_from 裁剪归零，S1 转为 pins == 0 可命中可淘汰。
+    CHECK(kv.find_request("A")->groups[1].restore_from().empty());
+    CHECK(kv.search(std::array{Request{"q16", std::span(seq).first(16)}})[0].ready_tokens == 16);
+    CHECK(kv.capacities()[1].free == 1 && kv.capacities(true)[1].free == 3);  // S@8 + S@16 均可回收
+
+    // 继续推进到第二个 Decode 边界 [24, 25)：latest_only 自动摘除旧 Decode 边界 @16，保留 Prefill @8。
+    for (std::size_t pos = 17; pos < 24; ++pos) {
+        seq.push_back(static_cast<std::int32_t>(100 + pos));
+        CHECK(kv.prepare(std::array{KVManager::StepRequest{"A", pos, pos + 1}}).admitted == 1);
+        kv.confirm("A", seq);
+    }
+    seq.push_back(124);
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{"A", 24, 25}}).admitted == 1);
+    kv.confirm("A", seq);
+    CHECK(kv.search(std::array{Request{"q24", std::span(seq).first(24)}})[0].ready_tokens == 24);
+    CHECK(kv.search(std::array{Request{"q16", std::span(seq).first(16)}})[0].ready_tokens == 8);  // @16 已清理，@8 完好！
+    CHECK(kv.capacities()[1].free == 1 && kv.capacities(true)[1].free == 3);
+
+    // 4) 精确边界终结（is_terminal=true 且无下一步轮转）：直接原地发布工作槽。
+    for (std::size_t pos = 25; pos < 32; ++pos) {
+        seq.push_back(static_cast<std::int32_t>(100 + pos));
+        CHECK(kv.prepare(std::array{KVManager::StepRequest{"A", pos, pos + 1}}).admitted == 1);
+        kv.confirm("A", seq, /*is_terminal=*/pos + 1 == 32);
+    }
+    (void)kv.exchange({}, {}, std::array<std::string, 1>{"A"});
+    CHECK(kv.search(std::array{Request{"q32", std::span(seq).first(32)}})[0].ready_tokens == 32);
+    CHECK(kv.search(std::array{Request{"q24", std::span(seq).first(24)}})[0].ready_tokens == 8);
+    CHECK(kv.capacities()[1].free == 2 && kv.capacities(true)[1].free == 4);
+
+    // 5) 批量 prepare 必选优先不互抢 + 满池 best-effort 跳过不 OOM：
+    // KDA 池容量 2：同批 2 条新请求各占 1 个工作槽，必选全部放行；两者的可选快照因余量为 0 静默跳过。
+    KVManager tight({
+        .page_size = 4,
+        .cache_namespace = "kda-tight",
+        .groups = {CacheGroup::full(), CacheGroup::kda(8, DecodeSnapshotMode::Periodic, 4)},
+        .pool_sizes = {16, 2},
+        .group_pools = {{0}, {1}},
+    });
+    const std::array batch2{
+        KVManager::StepRequest{"R1", 0, 8, std::span(prompt12).first(8), {}, true},
+        KVManager::StepRequest{"R2", 0, 8, std::span(other12).first(8), {}, true},
+    };
+    const auto p_tight = tight.prepare(batch2);
+    CHECK(p_tight.admitted == 2 && tight.capacities()[1].free == 0);
+    CHECK(tight.find_request("R1")->groups[1].step_export(0, 8).offset == 0);
+    CHECK(tight.find_request("R2")->groups[1].step_export(0, 8).offset == 0);
+    tight.confirm("R1", std::span(prompt12).first(8));
+    tight.confirm("R2", std::span(other12).first(8));
+    // 满池下 R1 跨边界 Decode [8, 9) 也静默跳过轮转继续原地推进，绝不失败。
+    const auto r1_slot = tight.find_request("R1")->groups[1].slot(0)[0].page_id;
+    CHECK(tight.prepare(std::array{KVManager::StepRequest{"R1", 8, 9}}).admitted == 1);
+    CHECK(tight.find_request("R1")->groups[1].slot(0)[0].page_id == r1_slot);
+    CHECK(tight.find_request("R1")->groups[1].restore_from().empty());
 }
 
 }  // namespace
@@ -622,4 +727,5 @@ int main() {
     search_ready_and_potential_prefixes();
     release_and_reuse_request_id();
     prefix_hits_by_pools_and_allowed_pools_isolation();
+    kda_prefill_export_decode_cow_rotation_latest_only_and_full_pool();
 }

@@ -54,11 +54,15 @@ private:
     void take_inbound(std::uint64_t step_id);
     std::vector<std::shared_ptr<const MigrationLease>> retire_and_admit(std::span<const DomainLoad> domain_loads,
                                                                         bool allow_watermark);
-    std::optional<StepPlan> build_step_plan(std::uint64_t step_id,
+    std::optional<StepPlan> build_step_plan(std::uint64_t step_id, std::span<const DomainLoad> domain_loads,
                                             std::vector<std::shared_ptr<const MigrationLease>> migrations);
+    void admit_domain_batches(StepKind kind, std::span<const std::vector<Candidate>> by_domain, StepPlan& plan,
+                              std::vector<std::shared_ptr<const MigrationLease>>& promotions,
+                              std::unordered_map<std::string, std::size_t>& admitted_waiting_ready);
+    void commit_plan_requests(StepPlan& plan, const std::unordered_map<std::string, std::size_t>& admitted_waiting_ready);
     void settle_migrations(std::vector<std::shared_ptr<const MigrationLease>> leases,
                            std::span<const TransferResult> results);
-    void confirm_kv(const ActiveRequest& request, std::size_t confirmed_end);
+    void confirm_kv(const ActiveRequest& request, std::size_t confirmed_end, bool is_terminal);
 
     RequestIO& request_io_;
     SchedulerArgs args_;

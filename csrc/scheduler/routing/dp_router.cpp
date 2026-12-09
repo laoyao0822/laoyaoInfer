@@ -4,6 +4,7 @@
 #include "scheduler/request/active_request/active_request.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace laoyao::infer {
@@ -17,34 +18,50 @@ void DpRouter::validate_loads(std::span<const DomainLoad> domain_loads) const {
     }
 }
 
-std::vector<kv::Request> DpRouter::route_waiting(std::vector<const ActiveRequest*> waiting,
-                                                 std::span<const DomainLoad> domain_loads,
-                                                 const KVManager& kv_manager) {
-    if (waiting.empty()) return {};
+std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveRequest*> waiting,
+                                                   std::span<const DomainLoad> domain_loads,
+                                                   const KVManager& kv_manager, std::size_t max_candidates,
+                                                   bool probe_matched) {
+    if (waiting.empty() || max_candidates == 0) return {};
 
     std::ranges::sort(waiting, [](const ActiveRequest* a, const ActiveRequest* b) {
         if (a->input().received_at != b->input().received_at) return a->input().received_at < b->input().received_at;
         return a->input().request_id < b->input().request_id;
     });
+    if (waiting.size() > max_candidates) waiting.resize(max_candidates);
 
-    std::vector<const ActiveRequest*> unbound;
-    for (const auto* req : waiting) {
-        if (!placement_.domain_of(req->input().request_id)) unbound.push_back(req);
+    auto probe_domain = [&](std::span<const TokenId> prompt, std::size_t dp) -> std::size_t {
+        if (!probe_matched) return 0;
+        const std::array<std::span<const PoolId>, 1> sets{allowed_pools(dp)};
+        return kv_manager.prefix_hits_by_pools(prompt, sets, /*for_prefill=*/true)[0];
+    };
+
+    std::vector<std::size_t> unbound_indices;
+    unbound_indices.reserve(waiting.size());
+    for (std::size_t i = 0; i < waiting.size(); ++i) {
+        if (!placement_.domain_of(waiting[i]->input().request_id)) unbound_indices.push_back(i);
     }
 
-    if (!unbound.empty()) {
+    std::vector<RoutedWaiting> out(waiting.size());
+    for (std::size_t i = 0; i < waiting.size(); ++i) out[i].request = waiting[i];
+
+    if (!unbound_indices.empty()) {
         if (placement_.dp_size() == 1) {
-            for (const auto* req : unbound) placement_.bind(req->input().request_id, 0);
+            for (const auto idx : unbound_indices) {
+                const auto* req = waiting[idx];
+                placement_.bind(req->input().request_id, 0);
+                out[idx] = {req, 0, probe_domain(req->input().prompt_token_ids, 0), true};
+            }
         } else {
             const auto page_size = kv_manager.page_size();
             const auto pool_views = placement_.all_hbm_pools();
             std::vector<std::vector<std::size_t>> hit_storage;
-            hit_storage.reserve(unbound.size());
+            hit_storage.reserve(unbound_indices.size());
             std::vector<RouteRequest> route_reqs;
-            route_reqs.reserve(unbound.size());
-            for (const auto* req : unbound) {
-                const auto& prompt = req->input().prompt_token_ids;
-                hit_storage.push_back(kv_manager.prefix_hits_by_pools(prompt, pool_views));
+            route_reqs.reserve(unbound_indices.size());
+            for (const auto idx : unbound_indices) {
+                const auto& prompt = waiting[idx]->input().prompt_token_ids;
+                hit_storage.push_back(kv_manager.prefix_hits_by_pools(prompt, pool_views, probe_matched));
                 route_reqs.push_back({
                     .prompt_tokens = prompt.size(),
                     .estimated_new_pages = (prompt.size() + page_size - 1) / page_size,
@@ -52,19 +69,28 @@ std::vector<kv::Request> DpRouter::route_waiting(std::vector<const ActiveRequest
                 });
             }
             const auto chosen = balancer_.select_domains(domain_loads, route_reqs);
-            for (std::size_t i = 0; i < unbound.size(); ++i) {
-                placement_.bind(unbound[i]->input().request_id, chosen[i]);
+            for (std::size_t k = 0; k < unbound_indices.size(); ++k) {
+                const auto idx = unbound_indices[k];
+                const auto* req = waiting[idx];
+                const auto dp = chosen[k];
+                placement_.bind(req->input().request_id, dp);
+                const auto matched =
+                    !probe_matched ? std::size_t{0}
+                                   : (placement_.allowed_pools(dp).size() > placement_.hbm_pools(dp).size()
+                                          ? probe_domain(req->input().prompt_token_ids, dp)
+                                          : hit_storage[k][dp]);
+                out[idx] = {req, dp, matched, true};
             }
         }
     }
 
-    std::vector<kv::Request> kv_requests;
-    kv_requests.reserve(waiting.size());
-    for (const auto* req : waiting) {
-        const auto& id = req->input().request_id;
-        kv_requests.push_back({id, req->input().prompt_token_ids, {}, allowed_pools(*placement_.domain_of(id))});
+    for (std::size_t i = 0; i < waiting.size(); ++i) {
+        if (out[i].newly_bound) continue;
+        const auto* req = waiting[i];
+        const auto dp = *placement_.domain_of(req->input().request_id);
+        out[i] = {req, dp, probe_domain(req->input().prompt_token_ids, dp), false};
     }
-    return kv_requests;
+    return out;
 }
 
 }  // namespace laoyao::infer

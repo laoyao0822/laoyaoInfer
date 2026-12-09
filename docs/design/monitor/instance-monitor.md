@@ -44,7 +44,7 @@ flowchart TD
     ENG["Engine / StepResultCollector"] -.仅依赖纯接口.-> OBS
     MON["InstanceMonitor（实现全部 Observer，唯一账本）"] -.继承实现.-> OBS
     SCH -->|"事件 Push (Observer) + 步末 load()"| MON
-    KV -->|"事件 Push (Observer) + 步末 capacities()"| MON
+    KV -->|"事件 Push (Observer) + 步末 capacities(include_reclaimable=true)"| MON
     ENG -->|"事件 Push (Observer) + 步末 healthy/in_flight"| MON
     MON -->|"控制线程零锁读 domains()"| LB["内部 LoadBalancer (只吃 span of DomainLoad)"]
     MON -->|"旁路只读快照与 atomic healthy"| HTTP["MonitorHttpServer (同进程旁路 HTTP 线程)"]
@@ -70,7 +70,7 @@ flowchart TD
 | 来源模块 | 步末热负载直读（Gauge） | 实时事件回调（`Observer`，控制线程无锁直写 `InstanceMonitor`） |
 | --- | --- | --- |
 | **`Scheduler`** | `load()` → `SchedulerLoad`（`waiting_requests`、`active_requests`、各域 `active_requests / active_tokens`） | `SchedulerObserver`：`on_request_admitted(prompt_tokens)`、`on_tokens_generated(count)`、`on_request_finished()`、`on_request_cancelled()`、`on_request_failed()` |
-| **`KVManager`** | `capacities()` / `pool_metas()`（各 DP 域 HBM 瓶颈池 `free / total`、整机共享 DRAM `free / total`） | `KVObserver`：`on_prefix_hit(tokens)`、`on_watermark_demote(pages)`、`on_watermark_drop(pages)`、`on_dram_promote(pages)` |
+| **`KVManager`** | `capacities(include_reclaimable=true)` / `pool_metas()`（各 DP 域 HBM 瓶颈池 `available + reclaimable(pins==0)` 真实可分配余量与 `total`、整机共享 DRAM `free / total`，避免只读前缀缓存铺满池子时 `/load` 与 `DpLoadBalancer` 误判 HBM 100% 满载） | `KVObserver`：`on_prefix_hit(tokens)`、`on_watermark_demote(pages)`、`on_watermark_drop(pages)`、`on_dram_promote(pages)` |
 | **`Engine`** | `healthy()`、`in_flight_count()` | `EngineObserver`：`on_step_completed(dp_domains, latency_us, mtp_accepted)`（常开更新各 DP 域步耗时 EMA，开启 metrics 时同步累计步数/MTP/最近步耗时）、`on_dummy_steps(count)` |
 
 ## 旁路 HTTP 端点与容错契约（`MonitorHttpServer`）

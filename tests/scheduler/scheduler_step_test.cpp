@@ -25,7 +25,7 @@ GatewayRequest make_request(std::string id, std::vector<TokenId> prompt, std::si
 void seed_prefix(KVManager& kv, std::string id, std::span<const TokenId> prompt) {
     const std::array reqs{KVManager::Request{id, prompt}};
     (void)kv.exchange(reqs);
-    CHECK(kv.prepare(id, prompt.size()));
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{id, 0, prompt.size()}}).admitted == 1);
     kv.confirm(id, prompt);
     (void)kv.exchange({}, {}, std::array{id});
 }
@@ -323,6 +323,78 @@ void hybrid_role_prefill_first_transitions_to_decode_and_batches() {
     CHECK(scheduler.take_finished_request_ids() == (std::vector<std::string>{"A", "B"}));
 }
 
+// 验证 WAITING 延迟原子准入（显存不足零 pin 泄漏且计入 waiting_requests）、Hybrid 满池 Prefill 排队自动转 Decode 不死锁、
+// 以及 KDA 精确对齐同前缀保留末 token 防止重复折叠。
+void waiting_delayed_admission_and_hybrid_full_pool_runs_decode() {
+    KVManager kv({
+        .page_size = 4,
+        .cache_namespace = "hybrid-kda",
+        .groups = {CacheGroup::full(), CacheGroup::kda(8, DecodeSnapshotMode::LatestOnly, 4)},
+        .pool_sizes = {32, 2},  // KDA 仅 2 槽，最多 2 条并发
+        .group_pools = {{0}, {1}},
+    });
+    RequestIO io;
+    SchedulerArgs args{.max_batch_size = 4, .max_batch_tokens = 32, .chunked_prefill_size = 32, .max_in_flight_steps = 1};
+    Scheduler scheduler(io, args, InstanceRole::Hybrid, &kv);
+
+    const std::vector<TokenId> pa{1, 2, 3, 4, 5, 6, 7, 8};
+    const std::vector<TokenId> pb{11, 12, 13, 14, 15, 16, 17, 18};
+    const std::vector<TokenId> pc{1, 2, 3, 4, 5, 6, 7, 8, 99, 100};
+    CHECK(io.try_submit(make_request("A", pa, 2, {999}, Stage::Prefill, 0)));
+    CHECK(io.try_submit(make_request("B", pb, 3, {999}, Stage::Prefill, 1)));
+    CHECK(io.try_submit(make_request("C", pc, 2, {999}, Stage::Prefill, 2)));
+
+    // Step 1：A/B 拿走全部 2 个 KDA 槽进入 Prefill；C 因 KDA 池满留在 WAITING（零 RequestKV、waiting_requests==1）。
+    const auto p1 = scheduler.step();
+    CHECK(p1 && p1->kind == StepKind::Prefill && p1->items.size() == 2);
+    CHECK(p1->items[0].request_id == "A" && p1->items[1].request_id == "B");
+    CHECK(kv.find_request("C") == nullptr && scheduler.load().waiting_requests == 1);
+    scheduler.apply_result({p1->step_id, {{"A", 8, {50}, false}, {"B", 8, {60}, false}}});
+
+    // Step 2：A/B 原地转 Decode 仍占 2/2 KDA 槽；C 仍在 WAITING，Hybrid 尝试 Prefill 放行 0 条后必须自动转排 Decode！
+    const auto d1 = scheduler.step();
+    CHECK(d1 && d1->kind == StepKind::Decode && d1->items.size() == 2);
+    CHECK(kv.find_request("C") == nullptr && scheduler.load().waiting_requests == 1);
+    // A 产第 2 个 token（达 max_new=2，is_terminal=true）精确在 9 结束（注意之前 A 的 Prefill 8 因满池跳过导出）。
+    scheduler.apply_result({d1->step_id, {{"A", 9, {51}, false}, {"B", 9, {61}, false}}});
+
+    // Step 3：A 退场释放 1 个 KDA 槽 -> C 立刻从 WAITING 放行进入 Prefill！
+    const auto p2 = scheduler.step();
+    CHECK(p2 && p2->kind == StepKind::Prefill && p2->items.size() == 1 && p2->items[0].request_id == "C");
+    CHECK(p2->items[0].begin == 0 && p2->items[0].end == 10);
+    CHECK(kv.find_request("A") == nullptr && scheduler.load().waiting_requests == 0);
+    // 此时 KDA 池有 2 槽（B 占 1、C 占 1），free == 0，C 正常推进。
+    scheduler.apply_result({p2->step_id, {{"C", 10, {70}, false}}});
+
+    // 释放 B/C 后再验证：Prefill 导出 8-token 快照，同长 8-token 重复 prompt 不复用 8（防止重复折叠末 token），
+    // 而 10-token prompt 命中 8 并从 [8, 10) 续算！
+    const auto d2 = scheduler.step();
+    CHECK(d2 && d2->kind == StepKind::Decode && d2->items.size() == 2);
+    scheduler.apply_result({d2->step_id, {{"B", 10, {62}, false}, {"C", 11, {71}, false}}});
+    CHECK(!scheduler.step().has_value());
+    CHECK(kv.capacities()[1].free == 2);
+
+    CHECK(io.try_submit(make_request("D", pc, 1, {}, Stage::Prefill, 3)));
+    const auto pd = scheduler.step();
+    CHECK(pd && pd->items.size() == 1 && pd->items[0] == (ScheduledItem{"D", 0, 10, true}));
+    CHECK(kv.find_request("D")->groups[1].step_export(0, 10).offset == 8);
+    scheduler.apply_result({pd->step_id, {{"D", 10, {72}, false}}});
+    CHECK(!scheduler.step().has_value());
+
+    // 恰好 8 token（与 KDA 检查点相等）：prefill_match_limit(8)==7 -> 从 0 干净计算，不复用 restore_end=8。
+    CHECK(io.try_submit(make_request("E_exact8", pa, 1, {}, Stage::Prefill, 4)));
+    const auto pe = scheduler.step();
+    CHECK(pe && pe->items.size() == 1 && pe->items[0] == (ScheduledItem{"E_exact8", 0, 8, true}));
+    scheduler.apply_result({pe->step_id, {{"E_exact8", 8, {73}, false}}});
+    CHECK(!scheduler.step().has_value());
+
+    // 10 token（严格长于 8）：精准命中 8-token KDA+MLA 快照，只算 [8, 10)！
+    CHECK(io.try_submit(make_request("F_hit8", pc, 1, {}, Stage::Prefill, 5)));
+    const auto pf = scheduler.step();
+    CHECK(pf && pf->items.size() == 1 && pf->items[0] == (ScheduledItem{"F_hit8", 8, 10, true}));
+    CHECK(!kv.find_request("F_hit8")->groups[1].restore_from().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -334,5 +406,6 @@ int main() {
     oom_stops_batching_in_fcfs_order();
     partial_confirmation_drains_resumes_and_failure_cleans_up();
     hybrid_role_prefill_first_transitions_to_decode_and_batches();
+    waiting_delayed_admission_and_hybrid_full_pool_runs_decode();
     return 0;
 }

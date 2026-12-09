@@ -2,13 +2,13 @@
 
 #include "config/groups/scheduler_args.h"
 #include "config/instance_role.h"
-#include "kv_manager/types/kv_exchange.h"
 #include "kv_manager/types/physical_page.h"
 #include "monitor/load_snapshot.h"
 #include "scheduler/routing/domain_placement.h"
 #include "scheduler/routing/dp_load_balancer.h"
 
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -18,6 +18,14 @@ namespace laoyao::infer {
 
 class ActiveRequest;
 class KVManager;
+
+// Waiting 请求经路由后的落点与可选只读前缀命中（未放行时由 Scheduler 按 newly_bound 回滚 unbind）。
+struct RoutedWaiting {
+    const ActiveRequest* request = nullptr;
+    std::size_t domain_id = 0;
+    std::size_t matched_tokens = 0;
+    bool newly_bound = false;
+};
 
 // 组合 DpLoadBalancer 与 DomainPlacement，向 Scheduler 提供单一路由入口：
 // 负责 Waiting 请求批量路由与粘性绑定、退场解绑及按域查询目标 HBM 池。
@@ -31,11 +39,12 @@ public:
     // 多 DP 时校验 domain_loads 长度与 dp_size 一致，不匹配直接 fail-fast。
     void validate_loads(std::span<const DomainLoad> domain_loads) const;
 
-    // 按到达顺序稳定路由尚未绑定的 Waiting 请求（多 DP 先按池探测前缀并批量防惊群选域），
-    // 绑定落点后直接返回带目标池过滤的 kv::Request 列表。
-    [[nodiscard]] std::vector<kv::Request> route_waiting(std::vector<const ActiveRequest*> waiting,
-                                                         std::span<const DomainLoad> domain_loads,
-                                                         const KVManager& kv_manager);
+    // 按到达顺序稳定路由队首最多 max_candidates 条 Waiting 请求（多 DP 先按池探测前缀并批量防惊群选域）；
+    // probe_matched=true 时额外做 Prefill 视角的只读前缀探测（不加 pin、不污染 LRU）并填充 matched_tokens。
+    [[nodiscard]] std::vector<RoutedWaiting> route_waiting(
+        std::vector<const ActiveRequest*> waiting, std::span<const DomainLoad> domain_loads,
+        const KVManager& kv_manager, std::size_t max_candidates = std::numeric_limits<std::size_t>::max(),
+        bool probe_matched = false);
 
     void unbind(const std::string& request_id) { placement_.unbind(request_id); }
     [[nodiscard]] std::size_t dp_size() const noexcept { return placement_.dp_size(); }

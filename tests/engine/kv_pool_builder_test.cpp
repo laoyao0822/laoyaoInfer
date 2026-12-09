@@ -114,7 +114,7 @@ void pp_with_heterogeneous_hybrid_groups_aligns_shared_groups() {
     KVManager kv(built.kv_layout);
     const std::array<std::int32_t, 8> prompt{1, 2, 3, 4, 5, 6, 7, 8};
     (void)kv.exchange(std::array{KVManager::Request{"req", prompt}});
-    CHECK(kv.prepare("req", 8));
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{"req", 0, 8}}).admitted == 1);
     // Full 跨 Stage0(池0) 与 Stage1(池2) 各领 2 页，SWA(池1) 领 2 页，KDA(池3) 领 1 槽。
     const auto caps = kv.capacities();
     CHECK(caps[0].free == 68 && caps[1].free == 58 && caps[2].free == 68 && caps[3].free == 39);
@@ -224,8 +224,8 @@ void multi_dp_topology_and_shared_dram_pool_builder() {
     const std::array<std::int32_t, 4> p1{1, 2, 3, 4};
     const std::array<std::int32_t, 4> p2{5, 6, 7, 8};
     (void)kv.exchange(std::array{KVManager::Request{"A", p1}, KVManager::Request{"B", p2}});
-    CHECK(kv.prepare("A", 4, std::array<PoolId, 1>{0}));
-    CHECK(kv.prepare("B", 4, std::array<PoolId, 1>{2}));
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{"A", 0, 4}}, std::array<PoolId, 1>{0}).admitted == 1);
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{"B", 0, 4}}, std::array<PoolId, 1>{2}).admitted == 1);
     const auto caps = kv.capacities();
     CHECK(caps[0].free == 15 && caps[1].free == 100 && caps[2].free == 17);
 }

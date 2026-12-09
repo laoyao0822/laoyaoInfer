@@ -134,6 +134,8 @@ class LinearStateDelta:
     working_slot: Optional[int] = None
     restore_from: Optional[int] = None
     clear_restore_from: bool = False
+    checkpoint_offset: int = 0
+    checkpoint_slot: Optional[int] = None
 
 
 SlotDeltaPayload = Union[FullSlotDelta, SwaSlotDelta, LinearStateDelta]
@@ -389,7 +391,7 @@ def _read_slot_deltas(r: _Reader) -> list[GroupSlotDelta]:
         elif tag == 1:
             payload = SwaSlotDelta(r.u64(), r.u64_vec())
         elif tag == 2:
-            payload = LinearStateDelta(r.opt_u64(), r.opt_u64(), r.flag())
+            payload = LinearStateDelta(r.opt_u64(), r.opt_u64(), r.flag(), r.u64(), r.opt_u64())
         else:
             raise ValueError(f"invalid GroupSlotDelta payload tag: {tag}")
         out.append(GroupSlotDelta(local_group_id, local_pool_id, payload))

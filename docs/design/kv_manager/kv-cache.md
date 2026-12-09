@@ -31,10 +31,10 @@ flowchart TD
 
 | 类别 | 接口 | 职责 |
 | --- | --- | --- |
-| **只读查询** | `capacities()` / `search()` / `prefix_hits_by_pools()` / `find_request()` | 读取各池容量、近似前缀命中长度、按候选存储池集合（`PoolId` 视角，不感知计算域）统计的连续可恢复前缀命中（不加 pin、不污染 LRU）与单条请求真实块表 |
-| **批量交接** | `exchange(requests, completions, released, migrations, plan_watermark)` | 调度边界依次结算 `PendingKV` 与 `MigrationLease` 回报、释放退出请求、为新请求匹配前缀入表（支持可选 `allowed_pools` 仅复用全部物理页均落在指定池集合内的槽位，与 `prepare(..., target_pools)` 纯存储视角一致）与登记生产目标，并按需执行水位 Drop 与颁发新 `MigrationLease` |
-| **备齐显存** | `prepare(request_id, target_tokens, target_pools, promotions)` | 同步已就绪异步段，若请求账本含 L2 `HostDRAM` 前缀页则将升迁所需 HBM 与新算缺口合并做一次原子 `try_reserve`（不足时按目标 `PoolId` 精准淘汰兜底），领页后原地替换请求账本为 HBM 页并输出 `Promote` `MigrationLease`（未开 L2 或纯 HBM 命中时零开销跳过）；仍不足返回 `false` 且不改账本 |
-| **确认发布** | `confirm(request_id, confirmed_inputs)` | GPU 回报后将新写满整页（Full/SWA）自动发布进 `PrefixManager`，再裁剪 SWA 出窗老页与 KDA 只读初态快照 |
+| **只读查询** | `capacities(include_reclaimable)` / `search()` / `prefix_hits_by_pools()` / `find_request()` | 读取各池物理容量（`include_reclaimable=true` 计入 `pins == 0` 可回收缓存供 `InstanceMonitor`）、近似前缀命中长度、按候选存储池集合（`PoolId` 视角，空集合匹配全池）统计的连续可恢复前缀命中（不加 pin、不污染 LRU）与单条请求真实块表 |
+| **批量交接** | `exchange(requests, completions, released, migrations, plan_watermark)` | 调度边界依次结算 `PendingKV` 与 `MigrationLease` 回报、释放退出请求、为显式请求匹配前缀入表（支持可选 `allowed_pools` 仅复用全部物理页均落在指定池集合内的槽位，与 `prepare(..., target_pools)` 纯存储视角一致）与登记生产目标，并按需执行水位 Drop 与颁发新 `MigrationLease` |
+| **备齐显存** | `prepare(items, target_pools, promotions)` | 调度主路径的统一准入与备槽入口：先按 FCFS 逐条完成必选准入——对未入表 `WAITING` 请求原子合并前缀匹配与必选槽预留（失败立即回滚释放 `PrefixPin` 与临时账本，零副作用留在 `WAITING`），对已入表请求合并 L2 `Promote` 与新增缺口一次原子 `try_reserve`（不足自动按目标 `PoolId` 淘汰 `pins == 0` 缓存），首条不足即截断返回 `admitted`；再仅对已放行的 `0..admitted-1` 用剩余池余量按组委派组件执行 best-effort 可选扩展（`Full`/`SWA` 空操作，`LinearState` 执行 Prefill 导出或 Decode COW 轮转，满池静默跳过） |
+| **确认发布** | `confirm(request_id, confirmed_inputs, is_terminal)` | GPU 回报后将新写满整页（Full/SWA）及各组件已确认的只读快照（[LinearState 前缀快照](linear-state-snapshot.md)）自动发布进 `PrefixManager`，再裁剪 SWA 出窗老页与 KDA 只读初态快照 |
 
 ## 选批前近似查询（`search`）
 

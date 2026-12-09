@@ -35,6 +35,8 @@ class KdaMetadata:
     has_initial_state: torch.Tensor  # bool [B]
     cu_seqlens_q: torch.Tensor       # int32 [B + 1]
     is_decode: bool
+    checkpoint_offsets: Optional[torch.Tensor] = None        # int32 [B], 1-based offset from chunk start (0 = skip)
+    checkpoint_state_indices: Optional[torch.Tensor] = None  # int32 [B], physical slot (0 = skip)
 
 
 class KdaAttention(AttentionLayerBase):
@@ -215,12 +217,17 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
 
     def prepare_metadata(self, batch: StepBatch) -> KdaMetadata:
         in_idx, out_idx, has_init = self._gather_state_indices(batch)
+        ckpt_offs, ckpt_slots = (
+            (None, None) if batch.is_decode else self._take_step_checkpoints(batch.req_slots.long())
+        )
         return KdaMetadata(
             in_state_indices=in_idx,
             out_state_indices=out_idx,
             has_initial_state=has_init,
             cu_seqlens_q=batch.cu_seqlens_q,
             is_decode=batch.is_decode,
+            checkpoint_offsets=ckpt_offs,
+            checkpoint_state_indices=ckpt_slots,
         )
 
     def init_cuda_graph_state(self, max_bs: int) -> None:
@@ -302,6 +309,8 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             has_initial_state=meta.has_initial_state,
             activation="silu",
             conv_layout="SD",
+            checkpoint_offsets=meta.checkpoint_offsets,
+            checkpoint_state_indices=meta.checkpoint_state_indices,
         )
         raw_g = layer.f_b_proj(f_a).view(num_tokens, layer.local_num_heads, _KDA_HEAD_DIM)
         core_out = laoyao_ops.kda_chunk_prefill(
@@ -318,6 +327,8 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             in_state_indices=meta.in_state_indices,
             has_initial_state=meta.has_initial_state,
             lower_bound=layer.gate_lower_bound,
+            checkpoint_offsets=meta.checkpoint_offsets,
+            checkpoint_state_indices=meta.checkpoint_state_indices,
         )
         gated = layer.o_norm(core_out, o_gate.view(num_tokens, layer.local_num_heads, _KDA_HEAD_DIM))
         return gated.reshape(num_tokens, layer.local_d_proj)

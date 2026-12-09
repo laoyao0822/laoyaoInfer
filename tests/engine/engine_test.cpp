@@ -4,6 +4,7 @@
 #include "engine/result/step_result_collector.h"
 #include "engine/worker_channel/in_process_worker_channel.h"
 #include "kv_manager/kv_manager.h"
+#include "../kv_manager/kv_test_helper.h"
 
 #include <array>
 #include <atomic>
@@ -57,7 +58,7 @@ void handshake_builds_kv_layout_and_dispatches_tp_deltas() {
     KVManager kv(layout);
     const std::vector<TokenId> prompt{1, 2, 3, 4};
     (void)kv.exchange(std::array{KVManager::Request{"A", prompt}});
-    CHECK(kv.prepare("A", 4));
+    CHECK(test::prepare_one(kv, "A", 4));
     const auto p0 = kv.find_request("A")->groups[0].slot(0)[0].page_id;
 
     // Step 1: Prefill -> new_requests 带全量页 0。
@@ -81,7 +82,7 @@ void handshake_builds_kv_layout_and_dispatches_tp_deltas() {
 
     // Step 2: Decode 跨页 -> cached_requests 只带页 1。
     kv.confirm("A", prompt);
-    CHECK(kv.prepare("A", 5));
+    CHECK(test::prepare_one(kv, "A", 5));
     const auto p1 = kv.find_request("A")->groups[0].slot(1)[0].page_id;
     engine.submit({.step_id = 2, .kind = StepKind::Decode, .items = {{"A", 4, 5, true}}}, kv);
     CHECK(dispatched.size() == 2);
@@ -119,7 +120,7 @@ void pipelined_in_flight_ordering_item_reordering_and_mtp() {
     const std::vector<TokenId> pa{1, 2, 3, 4};
     const std::vector<TokenId> pb{5, 6, 7, 8};
     (void)kv.exchange(std::array{KVManager::Request{"A", pa}, KVManager::Request{"B", pb}});
-    CHECK(kv.prepare("A", 8) && kv.prepare("B", 8));
+    CHECK(test::prepare_one(kv, "A", 8) && test::prepare_one(kv, "B", 8));
 
     engine.submit({.step_id = 10,
                    .kind = StepKind::Decode,
@@ -160,7 +161,7 @@ void worker_crash_drains_all_in_flight_steps_as_failed_and_triggers_wakeup() {
 
     const std::vector<TokenId> prompt{1, 2, 3, 4};
     (void)kv.exchange(std::array{KVManager::Request{"A", prompt}});
-    CHECK(kv.prepare("A", 6));
+    CHECK(test::prepare_one(kv, "A", 6));
 
     engine.submit({.step_id = 1,
                    .kind = StepKind::Prefill,
@@ -212,7 +213,7 @@ void custom_planner_factory_mounts_extra_planner() {
 
     const std::vector<TokenId> prompt{9, 8, 7, 6};
     (void)kv.exchange(std::array{KVManager::Request{"X", prompt}});
-    CHECK(kv.prepare("X", 4));
+    CHECK(test::prepare_one(kv, "X", 4));
     engine.submit({.step_id = 1,
                    .kind = StepKind::Prefill,
                    .items = {{"X", 0, 4, true}},
@@ -244,8 +245,8 @@ void multi_dp_parallel_output_aggregation_ep_dummy_and_transfers() {
     const std::vector<TokenId> pa{1, 2, 3, 4};
     const std::vector<TokenId> pb{5, 6, 7, 8};
     (void)kv.exchange(std::array{KVManager::Request{"A", pa}, KVManager::Request{"B", pb}});
-    CHECK(kv.prepare("A", 4, std::array<PoolId, 1>{0}));
-    CHECK(kv.prepare("B", 4, std::array<PoolId, 1>{2}));
+    CHECK(test::prepare_one(kv, "A", 4, std::array<PoolId, 1>{0}));
+    CHECK(test::prepare_one(kv, "B", 4, std::array<PoolId, 1>{2}));
 
     // Step 1: 双 DP 并发（A 在 DP0, B 在 DP1）-> 两个 output_rank(0, 2) 乱序回包均到达后合并为 1 份有序 StepResult。
     engine.submit({.step_id = 1,
@@ -273,7 +274,7 @@ void multi_dp_parallel_output_aggregation_ep_dummy_and_transfers() {
 
     // Step 2: 仅 DP1 运行 Decode -> 仅下发 ranks 2, 3，仅 rank 2 回包即完成。
     kv.confirm("B", pb);
-    CHECK(kv.prepare("B", 5, std::array<PoolId, 1>{2}));
+    CHECK(test::prepare_one(kv, "B", 5, std::array<PoolId, 1>{2}));
     engine.submit({.step_id = 2, .kind = StepKind::Decode, .items = {{"B", 4, 5, true, {1}}}}, kv);
     CHECK(dispatched.back().size() == 2 && dispatched.back()[0].rank == 2 && dispatched.back()[1].rank == 3);
     ch->push_output({.step_id = 2, .rank = 2, .items = {{"B", 5, {203}, false}}});
@@ -303,7 +304,7 @@ void multi_dp_parallel_output_aggregation_ep_dummy_and_transfers() {
     Engine ep_engine(ParallelTopology({.tp_size = 2, .dp_size = 2, .ep_size = 4}), std::move(ep_ch_uptr), "ep-eng");
     KVManager kv_ep(ep_engine.start());
     (void)kv_ep.exchange(std::array{KVManager::Request{"A", pa}});
-    CHECK(kv_ep.prepare("A", 4, std::array<PoolId, 1>{0}));
+    CHECK(test::prepare_one(kv_ep, "A", 4, std::array<PoolId, 1>{0}));
     ep_engine.submit({.step_id = 1,
                       .kind = StepKind::Prefill,
                       .items = {{"A", 0, 4, true, {0}}},

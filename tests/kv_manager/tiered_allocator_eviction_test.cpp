@@ -1,5 +1,6 @@
 #include "../scheduler/check.h"
 #include "kv_manager/kv_manager.h"
+#include "kv_test_helper.h"
 
 #include <array>
 #include <cstddef>
@@ -112,32 +113,32 @@ void prepare_with_target_pools_and_default_hbm_only() {
 
     (void)match_req(mgr, "A", tok_a);
     const std::array<PoolId, 1> dp0{0};
-    CHECK(mgr.prepare("A", 8, dp0));
+    CHECK(test::prepare_one(mgr, "A", 8, dp0));
     CHECK(mgr.capacities()[0].free == 2 && mgr.capacities()[1].free == 4 && mgr.capacities()[2].free == 8);
 
     (void)match_req(mgr, "B", tok_b);
     const std::array<PoolId, 1> dp1{1};
-    CHECK(mgr.prepare("B", 8, dp1));
+    CHECK(test::prepare_one(mgr, "B", 8, dp1));
     CHECK(mgr.capacities()[0].free == 2 && mgr.capacities()[1].free == 2 && mgr.capacities()[2].free == 8);
 
     // Dynamic CP=2 跨 {0, 1} 原子领页，仍不触碰 DRAM(pool 2)。
     (void)match_req(mgr, "C", tok_c);
     const std::array<PoolId, 2> cp2{0, 1};
-    CHECK(mgr.prepare("C", 4, cp2));
+    CHECK(test::prepare_one(mgr, "C", 4, cp2));
     CHECK(mgr.capacities()[0].free == 1 && mgr.capacities()[1].free == 1 && mgr.capacities()[2].free == 8);
     CHECK(mgr.find_request("C")->groups[0].slot(0).size() == 2);
 
     // 多 DP 实例漏传 target_pools 必须抛异常，防止静默在全部 DP 域双倍分配。
     const auto tok_e = make_tokens(300, 4);
     (void)match_req(mgr, "E", tok_e);
-    expect_throw([&] { (void)mgr.prepare("E", 4); });
+    expect_throw([&] { (void)test::prepare_one(mgr, "E", 4); });
     expect_throw([&] {
         const std::array<PoolId, 1> oob{9};
-        (void)mgr.prepare("E", 4, oob);
+        (void)test::prepare_one(mgr, "E", 4, oob);
     });
     expect_throw([&] {
         const std::array<PoolId, 2> dup{0, 0};
-        (void)mgr.prepare("E", 4, dup);
+        (void)test::prepare_one(mgr, "E", 4, dup);
     });
 
     // 单域 TP=2（同属 domain_id=0）+ 共享 DRAM：默认 target_pools={} 仅分配两个 HBM 池，不误领 DRAM。
@@ -154,7 +155,7 @@ void prepare_with_target_pools_and_default_hbm_only() {
         },
     });
     (void)match_req(tp2_single_dp, "D", tok_c);
-    CHECK(tp2_single_dp.prepare("D", 4));
+    CHECK(test::prepare_one(tp2_single_dp, "D", 4));
     CHECK(tp2_single_dp.capacities()[0].free == 3 && tp2_single_dp.capacities()[1].free == 3 &&
           tp2_single_dp.capacities()[2].free == 6);
 }
@@ -181,18 +182,18 @@ void per_pool_lru_eviction_isolates_domains() {
     const std::array<PoolId, 1> dp1{1};
 
     (void)match_req(mgr, "old-dp1", tok_dp1);
-    CHECK(mgr.prepare("old-dp1", 8, dp1));
+    CHECK(test::prepare_one(mgr, "old-dp1", 8, dp1));
     mgr.confirm("old-dp1", tok_dp1);
     (void)mgr.exchange({}, {}, std::array<std::string, 1>{"old-dp1"});
 
     (void)match_req(mgr, "new-dp0", tok_dp0);
-    CHECK(mgr.prepare("new-dp0", 8, dp0));
+    CHECK(test::prepare_one(mgr, "new-dp0", 8, dp0));
     mgr.confirm("new-dp0", tok_dp0);
     (void)mgr.exchange({}, {}, std::array<std::string, 1>{"new-dp0"});
     CHECK(mgr.capacities()[0].free == 0 && mgr.capacities()[1].free == 0);
 
     (void)match_req(mgr, "fresh-dp0", tok_new);
-    CHECK(mgr.prepare("fresh-dp0", 4, dp0));
+    CHECK(test::prepare_one(mgr, "fresh-dp0", 4, dp0));
     const auto sr = mgr.search(std::array{KVManager::Request{"q1", tok_dp1}, KVManager::Request{"q0", tok_dp0}});
     CHECK(sr[0].ready_tokens == 8 && sr[1].ready_tokens == 4);
 }
@@ -274,7 +275,7 @@ void migration_lease_full_lifecycle_via_exchange() {
     // 发布一条 4 页（16 token）Full 链并释放请求 -> HBM 4/4 (100% > 75%), DRAM 0/2。
     const auto tok16 = make_tokens(1, 16);
     (void)match_req(mgr, "seed", tok16);
-    CHECK(mgr.prepare("seed", 16));
+    CHECK(test::prepare_one(mgr, "seed", 16));
     mgr.confirm("seed", tok16);
     // 默认 plan_watermark=false 不应触发任何降级或分配。
     const auto no_wm = mgr.exchange({}, {}, std::array<std::string, 1>{"seed"});
@@ -335,7 +336,7 @@ void migration_lease_full_lifecycle_via_exchange() {
     });
     const auto tok_x = make_tokens(500, 16);
     (void)match_req(mgr2, "x", tok_x);
-    CHECK(mgr2.prepare("x", 16));
+    CHECK(test::prepare_one(mgr2, "x", 16));
     mgr2.confirm("x", tok_x);
     (void)mgr2.exchange({}, {}, std::array<std::string, 1>{"x"});
     CHECK(mgr2.capacities()[0].free == 0 && mgr2.capacities()[1].free == 4);
@@ -397,7 +398,7 @@ void migration_lease_full_lifecycle_via_exchange() {
         const auto id = "p" + std::to_string(i);
         const auto tok = make_tokens(1000 + i * 10, 4);
         (void)match_req(mgr3, id, tok);
-        CHECK(mgr3.prepare(id, 4));
+        CHECK(test::prepare_one(mgr3, id, 4));
         mgr3.confirm(id, tok);
         (void)mgr3.exchange({}, {}, std::array<std::string, 1>{id});
     }
@@ -411,7 +412,7 @@ void migration_lease_full_lifecycle_via_exchange() {
     // 调 plan_watermark=true 必须先 Drop 掉 DRAM 里最老的 p0，再立刻复用该 DRAM 页颁发 p1 的 MigrationLease！
     const auto tok_p4 = make_tokens(1040, 4);
     (void)match_req(mgr3, "p4", tok_p4);
-    CHECK(mgr3.prepare("p4", 4));
+    CHECK(test::prepare_one(mgr3, "p4", 4));
     mgr3.confirm("p4", tok_p4);
     (void)mgr3.exchange({}, {}, std::array<std::string, 1>{"p4"});
     CHECK(mgr3.capacities()[0].free == 0 && mgr3.capacities()[1].free == 0);
@@ -441,7 +442,7 @@ void migration_lease_full_lifecycle_via_exchange() {
         });
         const auto tok = make_tokens(2000, 16);
         (void)match_req(short_lived, "s", tok);
-        CHECK(short_lived.prepare("s", 16));
+        CHECK(test::prepare_one(short_lived, "s", 16));
         short_lived.confirm("s", tok);
         (void)short_lived.exchange({}, {}, std::array<std::string, 1>{"s"});
         auto res = short_lived.exchange({}, {}, {}, {}, /*plan_watermark=*/true);
@@ -479,7 +480,7 @@ void multi_pool_tp_shared_and_cp_watermark_demotion() {
     });
     const auto tok8 = make_tokens(3000, 8);
     (void)match_req(tp2_mla, "m", tok8);
-    CHECK(tp2_mla.prepare("m", 8));  // 单域 TP=2：pool 0 和 pool 1 各领 2 页
+    CHECK(test::prepare_one(tp2_mla, "m", 8));  // 单域 TP=2：pool 0 和 pool 1 各领 2 页
     tp2_mla.confirm("m", tok8);
     (void)tp2_mla.exchange({}, {}, std::array<std::string, 1>{"m"});
     CHECK(tp2_mla.capacities()[0].free == 0 && tp2_mla.capacities()[1].free == 0 && tp2_mla.capacities()[2].free == 4);
@@ -519,7 +520,7 @@ void multi_pool_tp_shared_and_cp_watermark_demotion() {
     for (const auto& [id, tok] : std::array<std::pair<std::string, std::vector<std::int32_t>>, 2>{{
              {"c0", tok_cp0}, {"c1", tok_cp1}}}) {
         (void)match_req(cp2_non_shared, id, tok);
-        CHECK(cp2_non_shared.prepare(id, 4, cp2_pools));
+        CHECK(test::prepare_one(cp2_non_shared, id, 4, cp2_pools));
         cp2_non_shared.confirm(id, tok);
         (void)cp2_non_shared.exchange({}, {}, std::array<std::string, 1>{id});
     }
@@ -540,7 +541,7 @@ void multi_pool_tp_shared_and_cp_watermark_demotion() {
     // 再塞一条 CP=2 链把 HBM 填满 2/2；此时 DRAM 2/2 满且只存了 1 个占 2 页的 c0 槽 ->
     // plan_watermark Drop 掉 c0 必须准确记账释放 2 页 DRAM，从而当步立刻为 c1 颁发 2 页新降级租约！
     (void)match_req(cp2_non_shared, "c2", tok_cp2);
-    CHECK(cp2_non_shared.prepare("c2", 4, cp2_pools));
+    CHECK(test::prepare_one(cp2_non_shared, "c2", 4, cp2_pools));
     cp2_non_shared.confirm("c2", tok_cp2);
     (void)cp2_non_shared.exchange({}, {}, std::array<std::string, 1>{"c2"});
 
@@ -583,7 +584,7 @@ void dram_promote_lifecycle_concurrent_and_hybrid_groups() {
     // 预热 Full(2页) + SWA(2页) + KDA(1个 checkpoint 在 end=8)。
     const std::array<PendingKV::Target, 1> kda_targets{{{2, 8, {}}}};
     auto g0 = hybrid.exchange(std::array{KVManager::Request{"seed", tok8, kda_targets}});
-    CHECK(hybrid.prepare("seed", 8));
+    CHECK(test::prepare_one(hybrid, "seed", 8));
     hybrid.confirm("seed", tok8);
     const auto kda_page = hybrid.find_request("seed")->groups[2].slot(0)[0];
     CHECK(hybrid.exchange({}, std::array{KVManager::Completion{g0.grants[0].pending, 0, {kda_page}}},
@@ -612,7 +613,7 @@ void dram_promote_lifecycle_concurrent_and_hybrid_groups() {
     hit.pin.reset();  // 释放测试侧额外拷贝，与 Scheduler 行为一致。
     bool threw_no_out = false;
     try {
-        (void)hybrid.prepare("r1", 12);
+        (void)test::prepare_one(hybrid, "r1", 12);
     } catch (const std::logic_error&) {
         threw_no_out = true;
     }
@@ -620,7 +621,7 @@ void dram_promote_lifecycle_concurrent_and_hybrid_groups() {
 
     // 传入 promotions：Full 升迁 2 页 + 新 1 页；SWA 仅窗口内 1 页升迁 + 新 1 页；KDA 升迁 restore_from 1 页 + 新 working 1 页。
     std::vector<std::shared_ptr<const MigrationLease>> promos;
-    CHECK(hybrid.prepare("r1", 12, {}, &promos));
+    CHECK(test::prepare_one(hybrid, "r1", 12, {}, &promos));
     CHECK(promos.size() == 4);  // Full:2 + SWA:1 + KDA:1
     for (const auto& l : promos) {
         CHECK(l->kind() == MigrationLease::Kind::Promote);
@@ -649,7 +650,7 @@ void dram_promote_lifecycle_concurrent_and_hybrid_groups() {
     CHECK(hit2.matched_tokens == 8);
     hit2.pin.reset();
     std::vector<std::shared_ptr<const MigrationLease>> promos2;
-    CHECK(hybrid.prepare("r2", 12, {}, &promos2));
+    CHECK(test::prepare_one(hybrid, "r2", 12, {}, &promos2));
     CHECK(promos2.empty());
     (void)hybrid.exchange({}, {}, std::array<std::string, 1>{"r2"});
 
@@ -673,7 +674,7 @@ void dram_promote_lifecycle_concurrent_and_hybrid_groups() {
     const std::array<PoolId, 2> dp0_allow{0, 1};
     const std::array<PoolId, 2> dp1_allow{2, 1};
     (void)multi_dp.exchange(std::array{KVManager::Request{"s0", tok4, {}, dp0_allow}});
-    CHECK(multi_dp.prepare("s0", 4, dp0_hbm));
+    CHECK(test::prepare_one(multi_dp, "s0", 4, dp0_hbm));
     multi_dp.confirm("s0", tok4);
     (void)multi_dp.exchange({}, {}, std::array<std::string, 1>{"s0"});
     auto d0 = multi_dp.exchange({}, {}, {}, {}, /*plan_watermark=*/true);
@@ -693,14 +694,14 @@ void dram_promote_lifecycle_concurrent_and_hybrid_groups() {
 
     // 先测 HBM 不足原子回退：要求 target_tokens=12（需 1 升迁 + 2 新页 = 3 > HBM 容量 2）必须失败且零副作用！
     std::vector<std::shared_ptr<const MigrationLease>> failed_p;
-    CHECK(!multi_dp.prepare("a", 12, dp0_hbm, &failed_p));
+    CHECK(!test::prepare_one(multi_dp, "a", 12, dp0_hbm, &failed_p));
     CHECK(failed_p.empty() && multi_dp.capacities()[0].free == 2 && multi_dp.find_request("a")->groups[0].slot(0)[0].pool_id == 1);
 
     // 正常并发升迁（各需 1 升迁 + 1 新页 = 2 == HBM 容量）。
     std::vector<std::shared_ptr<const MigrationLease>> pa_leases;
     std::vector<std::shared_ptr<const MigrationLease>> pb_leases;
-    CHECK(multi_dp.prepare("a", 8, dp0_hbm, &pa_leases));
-    CHECK(multi_dp.prepare("b", 8, dp1_hbm, &pb_leases));
+    CHECK(test::prepare_one(multi_dp, "a", 8, dp0_hbm, &pa_leases));
+    CHECK(test::prepare_one(multi_dp, "b", 8, dp1_hbm, &pb_leases));
     CHECK(pa_leases.size() == 1 && pb_leases.size() == 1);
     CHECK(multi_dp.capacities()[0].free == 0 && multi_dp.capacities()[2].free == 0 && multi_dp.capacities()[1].used() == 1);
 
@@ -725,7 +726,7 @@ void dram_promote_lifecycle_concurrent_and_hybrid_groups() {
     auto g_fail = multi_dp.exchange(std::array{KVManager::Request{"f", tok8_p, {}, dp0_allow}});
     g_fail.grants.clear();
     std::vector<std::shared_ptr<const MigrationLease>> pf;
-    CHECK(multi_dp.prepare("f", 8, dp0_hbm, &pf));
+    CHECK(test::prepare_one(multi_dp, "f", 8, dp0_hbm, &pf));
     CHECK(pf.size() == 1 && multi_dp.capacities()[0].free == 0);
     // 上报 H2D 失败：仅解锁源 DRAM pin，不双重释放 RequestKV 的 HBM 页；待请求 f 退出时统一归还。
     const auto sf = multi_dp.exchange({}, {}, {}, std::array{KVManager::MigrationCompletion{pf[0], false}});

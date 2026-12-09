@@ -27,7 +27,8 @@ public:
 
     // 针对指定 rank 和请求计算本次 KV 增量并推进游标：首次见到返回全量初始槽位，后续仅返回发生变化的组。
     [[nodiscard]] std::vector<GroupSlotDelta> diff(std::size_t rank, const std::string& request_id,
-                                                   const RequestKV& kv);
+                                                   const RequestKV& kv, std::size_t step_begin = 0,
+                                                   std::size_t step_end = 0);
     // 清除已退场请求在全部 rank 上的同步游标。
     void erase(std::span<const std::string> finished_ids);
 
@@ -38,11 +39,13 @@ private:
     struct GroupCursor {
         std::size_t synced_base = 0;
         std::size_t synced_end = 0;
+        std::optional<PageId> synced_working;
         std::optional<PageId> synced_restore_from;
     };
 
     static std::optional<GroupSlotDelta> diff_group(const RankGroupBinding& binding, const GroupKV& group_kv,
-                                                    GroupCursor& cursor, bool is_new);
+                                                    GroupCursor& cursor, bool is_new, std::size_t step_begin,
+                                                    std::size_t step_end);
 
     PoolBindingTable bindings_;
     // rank -> (request_id -> 按 bindings_.by_rank[rank] 下标对齐的同步游标)。

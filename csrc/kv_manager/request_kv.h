@@ -5,6 +5,7 @@
 #include "kv_manager/types/kv_exchange.h"
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -15,7 +16,10 @@ namespace laoyao::infer {
 // 单条请求在当前实例上的 KV 账本，保存前缀哈希链、当前租约、已确认进度及各缓存组槽位状态。
 struct RequestKV {
     explicit RequestKV(BlockHashChain chain, std::span<const CacheGroup> layout = {})
-        : chain(std::move(chain)), published_pins(layout.size()) {
+        : chain(std::move(chain)),
+          published_pins(layout.size()),
+          transient_pins(layout.size()),
+          replaced_snapshot_keys(layout.size()) {
         groups.reserve(layout.size());
         for (const auto& group : layout) groups.push_back(group.make_request_kv());
     }
@@ -30,6 +34,7 @@ struct RequestKV {
             pages.insert(pages.end(), group_pages.begin(), group_pages.end());
         }
         for (auto& pins : published_pins) pins.clear();
+        for (auto& pin : transient_pins) pin = PrefixPin{};
         return pages;
     }
 
@@ -39,6 +44,10 @@ struct RequestKV {
     std::vector<GroupKV> groups;
     // 保护本请求通过 confirm() 刚发布且仍在块表中的槽位，避免存活期间被无意义淘汰；裁剪或退出时自动解除。
     std::vector<std::unordered_map<std::size_t, PrefixPin>> published_pins;
+    // 保护正在被本请求 restore_from 引用读取的刚发布快照（如 Decode COW 轮转旧槽），随 restore_from 裁剪或退出解除。
+    std::vector<PrefixPin> transient_pins;
+    // 记录该组最近一次声明 replace_previous 的已发布快照键，下次发布同类新快照时按需清理旧键。
+    std::vector<std::optional<PrefixKey>> replaced_snapshot_keys;
 };
 
 }  // namespace laoyao::infer

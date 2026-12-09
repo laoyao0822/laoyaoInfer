@@ -56,7 +56,7 @@ void KvDeltaPlanner::plan_step(StepPlanDraft& draft) {
     for (auto& rank_draft : draft.ranks) {
         for (auto& req : rank_draft.requests) {
             req.is_new = !is_tracked(rank_draft.rank, req.request_id);
-            req.slots = diff(rank_draft.rank, req.request_id, *resolved[idx++]);
+            req.slots = diff(rank_draft.rank, req.request_id, *resolved[idx++], req.begin, req.end);
         }
     }
 }
@@ -74,7 +74,8 @@ void KvDeltaPlanner::erase(std::span<const std::string> finished_ids) {
 }
 
 std::optional<GroupSlotDelta> KvDeltaPlanner::diff_group(const RankGroupBinding& binding, const GroupKV& group_kv,
-                                                         GroupCursor& cursor, bool is_new) {
+                                                         GroupCursor& cursor, bool is_new, std::size_t step_begin,
+                                                         std::size_t step_end) {
     const auto base = group_kv.slot_base();
     const auto end = base + group_kv.slot_count();
 
@@ -82,7 +83,7 @@ std::optional<GroupSlotDelta> KvDeltaPlanner::diff_group(const RankGroupBinding&
     case CacheGroupKind::Full: {
         const auto start = is_new ? base : std::max(base, cursor.synced_end);
         auto pages = collect_slot_pages(group_kv, binding.global_pool_id, start, end);
-        cursor = {base, end, std::nullopt};
+        cursor = {base, end, std::nullopt, std::nullopt};
         if (pages.empty()) return std::nullopt;
         return GroupSlotDelta{binding.local_group_id, binding.local_pool_id, FullSlotDelta{std::move(pages)}};
     }
@@ -90,28 +91,47 @@ std::optional<GroupSlotDelta> KvDeltaPlanner::diff_group(const RankGroupBinding&
         const auto start = is_new ? base : std::max(base, cursor.synced_end);
         auto pages = collect_slot_pages(group_kv, binding.global_pool_id, start, end);
         const bool base_changed = !is_new && base != cursor.synced_base;
-        cursor = {base, end, std::nullopt};
+        cursor = {base, end, std::nullopt, std::nullopt};
         if (pages.empty() && !base_changed) return std::nullopt;
         return GroupSlotDelta{binding.local_group_id, binding.local_pool_id, SwaSlotDelta{base, std::move(pages)}};
     }
     case CacheGroupKind::LinearState: {
         const auto working = collect_slot_pages(group_kv, binding.global_pool_id, 0, group_kv.slot_count());
-        const auto restore = find_pool_page(group_kv.restore_from(), binding.global_pool_id);
+        // restore_from 仅作用于起点恰好等于 restore_end 的那一步（双步重叠时，后续步虽尚未 confirm 但必须改读新 working_slot）。
+        const bool use_restore = step_end == 0 || step_begin == group_kv.restore_end();
+        const auto restore =
+            use_restore ? find_pool_page(group_kv.restore_from(), binding.global_pool_id) : std::nullopt;
+        const std::optional<PageId> cur_working =
+            !working.empty() ? std::optional<PageId>{working[0]} : std::nullopt;
         const std::optional<PageId> new_working =
-            (!working.empty() && (is_new || cursor.synced_end == 0)) ? std::optional<PageId>{working[0]} : std::nullopt;
+            (cur_working && (is_new || cur_working != cursor.synced_working)) ? cur_working : std::nullopt;
         const bool set_restore = restore.has_value() && (is_new || restore != cursor.synced_restore_from);
         const bool clear_restore = !is_new && !restore.has_value() && cursor.synced_restore_from.has_value();
-        cursor = {0, working.size(), restore};
-        if (!new_working && !set_restore && !clear_restore) return std::nullopt;
+
+        std::size_t checkpoint_offset = 0;
+        std::optional<PageId> checkpoint_slot;
+        if (step_end > step_begin) {
+            if (const auto exp = group_kv.step_export(step_begin, step_end); exp.offset > 0 && !exp.pages.empty()) {
+                checkpoint_slot = find_pool_page(exp.pages, binding.global_pool_id);
+                if (!checkpoint_slot) {
+                    throw std::logic_error("missing checkpoint physical page for bound global_pool_id");
+                }
+                checkpoint_offset = exp.offset;
+            }
+        }
+
+        cursor = {0, working.size(), cur_working, restore};
+        if (!new_working && !set_restore && !clear_restore && checkpoint_offset == 0) return std::nullopt;
         return GroupSlotDelta{binding.local_group_id, binding.local_pool_id,
-                              LinearStateDelta{new_working, set_restore ? restore : std::nullopt, clear_restore}};
+                              LinearStateDelta{new_working, set_restore ? restore : std::nullopt, clear_restore,
+                                               checkpoint_offset, checkpoint_slot}};
     }
     }
     throw std::logic_error("unhandled CacheGroupKind");
 }
 
-std::vector<GroupSlotDelta> KvDeltaPlanner::diff(std::size_t rank, const std::string& request_id,
-                                                 const RequestKV& kv) {
+std::vector<GroupSlotDelta> KvDeltaPlanner::diff(std::size_t rank, const std::string& request_id, const RequestKV& kv,
+                                                 std::size_t step_begin, std::size_t step_end) {
     const auto& rank_bindings = bindings_.by_rank.at(rank);
     auto& rank_cursors = cursors_.at(rank);
     auto it = rank_cursors.find(request_id);
@@ -124,7 +144,8 @@ std::vector<GroupSlotDelta> KvDeltaPlanner::diff(std::size_t rank, const std::st
     for (std::size_t b = 0; b < rank_bindings.size(); ++b) {
         const auto& binding = rank_bindings[b];
         if (binding.tier != PoolTier::DeviceHBM) continue;
-        if (auto delta = diff_group(binding, kv.groups.at(binding.global_group_id), next_cursors[b], is_new)) {
+        if (auto delta = diff_group(binding, kv.groups.at(binding.global_group_id), next_cursors[b], is_new, step_begin,
+                                    step_end)) {
             deltas.push_back(std::move(*delta));
         }
     }

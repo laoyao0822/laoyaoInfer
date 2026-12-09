@@ -252,7 +252,8 @@ std::vector<std::size_t> PrefixManager::match_tokens_by_pools(
                 if (!alive[k]) continue;
                 const auto allowed = pool_sets[k];
                 const bool ok = lengths[k].append([&](std::size_t g) {
-                    return entry && entry->slots[g].key && detail::all_pages_in_pools(entry->slots[g].resource.pages, allowed);
+                    return entry && entry->slots[g].key &&
+                           (allowed.empty() || detail::all_pages_in_pools(entry->slots[g].resource.pages, allowed));
                 });
                 if (!ok) {
                     alive[k] = 0;
@@ -280,6 +281,14 @@ PrefixPin PrefixManager::pin_ready(const PrefixKey& key) {
     pin.slots_.push_back(&slot);
     pin.acquire(index_);
     return pin;
+}
+
+bool PrefixManager::contains(const PrefixKey& key) const {
+    auto& index = *index_;
+    if (key.group_id >= index.groups.size()) return false;
+    std::lock_guard lock(index.mutex);
+    const auto it = index.entries.find(key.hash);
+    return it != index.entries.end() && it->second.slots[key.group_id].key;
 }
 
 // 后台迁址专用锁页：仅在当前无活跃 pin（pins == 0）时加 pin，且不刷新 LRU 访问时间。
@@ -316,6 +325,12 @@ std::size_t PrefixManager::evictable_count(std::size_t group_id, std::optional<P
     std::lock_guard lock(index.mutex);
     const auto& policy = *index.policies.at(group_id);
     return pool ? policy.evictable_count(*pool) : policy.evictable_count();
+}
+
+std::size_t PrefixManager::unpinned_count(std::size_t group_id, PoolId pool) const {
+    auto& index = *index_;
+    std::lock_guard lock(index.mutex);
+    return index.policies.at(group_id)->demotable_count(pool);
 }
 
 // 每次移除一个完整的组槽，将其物理页列表一并交回调用方。

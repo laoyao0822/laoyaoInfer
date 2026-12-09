@@ -7,6 +7,7 @@
 #include "engine/worker_channel/shared_memory_region.h"
 #include "engine/worker_channel/wire_codec.h"
 #include "kv_manager/kv_manager.h"
+#include "../kv_manager/kv_test_helper.h"
 #include "runtime/instance_runtime.h"
 
 #include <sys/mman.h>
@@ -100,7 +101,7 @@ void wire_codec_round_trips_all_message_types() {
             .slots = {
                 {0, 0, FullSlotDelta{{10, 20}}},
                 {1, 1, SwaSlotDelta{2, {30}}},
-                {2, 2, LinearStateDelta{40, 50, false}},
+                {2, 2, LinearStateDelta{40, 50, false, 16, 55}},
             },
             .initial_decode_token = 12345,
             .sampling = SamplingParams{0.75f, 0.9f, 40, 424242LL},
@@ -194,7 +195,7 @@ void ipc_tp2_hybrid_engine_lifecycle(const std::string& python_root, const std::
     KVManager kv(layout);
     const std::vector<TokenId> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     (void)kv.exchange(std::array{KVManager::Request{"A", prompt}});
-    CHECK(kv.prepare("A", 8));
+    CHECK(test::prepare_one(kv, "A", 8));
 
     // Step 1: Prefill [0, 8) -> 两卡建立 Full/SWA/KDA 初始块表。
     engine.submit({.step_id = 1,
@@ -211,7 +212,7 @@ void ipc_tp2_hybrid_engine_lifecycle(const std::string& python_root, const std::
 
     // Step 2: 确认 [0, 8) 触发 SWA 裁剪与新页增量，Prefill 末块 [8, 10) 采样出首 token 10。
     kv.confirm("A", std::span(prompt).first(8));
-    CHECK(kv.prepare("A", 10));
+    CHECK(test::prepare_one(kv, "A", 10));
     engine.submit({.step_id = 2, .kind = StepKind::Prefill, .items = {{"A", 8, 10, true}}}, kv);
     std::optional<StepResult> r2;
     CHECK(wait_until([&] {
@@ -222,7 +223,7 @@ void ipc_tp2_hybrid_engine_lifecycle(const std::string& python_root, const std::
 
     // Step 3: 同尾页零增量 Decode [10, 11) 采样出 20；随后 Cleanup + Dummy + 停机。
     kv.confirm("A", prompt);
-    CHECK(kv.prepare("A", 11));
+    CHECK(test::prepare_one(kv, "A", 11));
     engine.submit({.step_id = 3, .kind = StepKind::Decode, .items = {{"A", 10, 11, true}}}, kv);
     std::optional<StepResult> r3;
     CHECK(wait_until([&] {
@@ -292,8 +293,8 @@ void run_dp2_tp2_shm_zero_copy_case(const std::string& python_root, const std::s
     const std::vector<TokenId> pa{1, 2, 3, 4};
     const std::vector<TokenId> pb{5, 6, 7, 8};
     (void)kv.exchange(std::array{KVManager::Request{"A", pa}, KVManager::Request{"B", pb}});
-    CHECK(kv.prepare("A", 4, std::array<PoolId, 1>{0}));
-    CHECK(kv.prepare("B", 4, std::array<PoolId, 1>{2}));
+    CHECK(test::prepare_one(kv, "A", 4, std::array<PoolId, 1>{0}));
+    CHECK(test::prepare_one(kv, "B", 4, std::array<PoolId, 1>{2}));
 
     // Step 1: 仅唤醒 DP0 (ranks 0, 1) 向各自映射的 memfd 写入特征字节。
     engine.submit({.step_id = 1,
@@ -425,7 +426,7 @@ void ipc_cuda_graph_planner_wire_interop(const std::string& python_root, const s
 
     const std::vector<TokenId> prompt{1, 2, 3, 4};
     (void)kv.exchange(std::array{KVManager::Request{"A", prompt}, KVManager::Request{"B", prompt}});
-    CHECK(kv.prepare("A", 4) && kv.prepare("B", 4));
+    CHECK(test::prepare_one(kv, "A", 4) && test::prepare_one(kv, "B", 4));
 
     // step 1: Prefill -> Python 校验 Eager(0, 0)。
     engine.submit({.step_id = 1,
@@ -438,7 +439,7 @@ void ipc_cuda_graph_planner_wire_interop(const std::string& python_root, const s
     CHECK(r1 && r1->items.size() == 2);
 
     // step 2: 2 条 Decode -> Python 校验 Full(2, 2)。
-    CHECK(kv.prepare("A", 5) && kv.prepare("B", 5));
+    CHECK(test::prepare_one(kv, "A", 5) && test::prepare_one(kv, "B", 5));
     engine.submit({.step_id = 2,
                    .kind = StepKind::Decode,
                    .items = {{"A", 4, 5, true, {0}}, {"B", 4, 5, true, {0}}}},
@@ -454,7 +455,7 @@ void ipc_cuda_graph_planner_wire_interop(const std::string& python_root, const s
     // step 5: 新 Prefill 回包作同步栅栏，确保两卡已完成 step 3/4 的 graph_meta 校验后再停机。
     const std::vector<TokenId> prompt_c{5, 6, 7, 8};
     (void)kv.exchange(std::array{KVManager::Request{"C", prompt_c}});
-    CHECK(kv.prepare("C", 4));
+    CHECK(test::prepare_one(kv, "C", 4));
     engine.submit({.step_id = 5,
                    .kind = StepKind::Prefill,
                    .items = {{"C", 0, 4, true, {0}}},

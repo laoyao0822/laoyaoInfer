@@ -128,6 +128,11 @@ public:
         return pit == evictable_by_pool_.end() ? 0 : pit->second.size();
     }
 
+    std::size_t demotable_count(PoolId pool) const override {
+        const auto pit = demotable_by_pool_.find(pool);
+        return pit == demotable_by_pool_.end() ? 0 : pit->second.size();
+    }
+
 protected:
     using EvictableSet = std::set<std::pair<std::uint64_t, const BlockHash*>>;
 

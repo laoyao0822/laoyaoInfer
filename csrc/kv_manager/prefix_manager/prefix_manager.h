@@ -59,6 +59,8 @@ public:
         const BlockHashChain& chain, std::span<const std::span<const PoolId>> pool_sets) const;
     // 保护键对应的已发布槽位，缺失时返回空凭据。
     [[nodiscard]] PrefixPin pin_ready(const PrefixKey& key);
+    // 只读判断指定键是否已发布进前缀索引（不加 pin、不刷新 LRU）。
+    [[nodiscard]] bool contains(const PrefixKey& key) const;
     // 为后台原地迁址锁定一个当前无 pin 的已发布槽位（不刷新 LRU 访问时间）；缺失或已有活跃 pin 返回空凭据。
     [[nodiscard]] PrefixPin pin_for_migration(const PrefixKey& key);
     // 发布并保护该槽，重复提交时返回原资源的 pin，参数无效时返回空结果。
@@ -68,6 +70,8 @@ public:
     static void unpin(PrefixPin& pin) noexcept { pin.release(); }
     // 返回该组策略当前可直接淘汰的槽位数；传入 pool 时仅统计驻留在该物理池上的可淘汰槽位。
     [[nodiscard]] std::size_t evictable_count(std::size_t group_id, std::optional<PoolId> pool = std::nullopt) const;
+    // 返回该组在指定物理池上当前无活跃 pin（pins == 0、可按需直接或级联淘汰）的缓存槽位数。
+    [[nodiscard]] std::size_t unpinned_count(std::size_t group_id, PoolId pool) const;
     // 返回撤销的索引引用，由 KVAllocator 判断物理资源何时可复用；传入 pool 时仅淘汰该池上的槽位。
     [[nodiscard]] std::vector<PrefixResource> evict(std::size_t group_id, std::size_t count,
                                                     std::optional<PoolId> pool = std::nullopt);

@@ -36,4 +36,4 @@ python/laoyao_infer/attention/
 与 C++ [KvDeltaPlanner 与流水线](../engine/kv-delta-planner.md) 配合，共享前缀对 5 个输入张量完全透明：
 
 - **Full / MLA 组（零拷贝共享）**：多条请求命中同一前缀页 `P10` 时，各自 `block_table[req_slot]` 直接指向同一物理页 `P10`；本步新算 token 由 `positions` 映射到独占尾页写入，绝不污染只读共享页。
-- **LinearState / KDA 组（原生双槽 COW）**：只读快照 `restore_from` 不可原地改写；KDA 核原生支持 `in_state_indices = restore_from`、`out_state_indices = working_slot` 单步零拷贝读旧写新（非原生核可先拷贝再就地更新），下一步收到 `clear_restore_from = True` 后恢复原地更新。[Python GPU Worker 总览](gpu-worker.md) · [GPU / 共享 DRAM 物理池](kv-pool.md) · [Kimi K3.1 Pro 接入](kimi-k3.md) · [Plan 翻译与同步执行](plan-execution.md)
+- **LinearState / KDA 组（原生双槽 COW 与顺路快照导出）**：只读快照 `restore_from` 不可原地改写；KDA 核原生支持 `in_state_indices = restore_from`、`out_state_indices = working_slot` 单步零拷贝读旧写新（既用于前缀命中恢复，也用于 Decode 跨边界双槽轮转，全在 Full CUDA Graph 内执行），下一步收到 `clear_restore_from = True` 后恢复原地更新；Prefill 步收到一次性 `checkpoint_offset` / `checkpoint_slot` 时直接透传 `laoyaoOps` 算子顺路导出快照（[LinearState 前缀快照](../kv_manager/linear-state-snapshot.md)）。[Python GPU Worker 总览](gpu-worker.md) · [GPU / 共享 DRAM 物理池](kv-pool.md) · [Kimi K3.1 Pro 接入](kimi-k3.md) · [Plan 翻译与同步执行](plan-execution.md)

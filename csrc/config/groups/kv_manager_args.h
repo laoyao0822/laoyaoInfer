@@ -8,7 +8,9 @@ namespace laoyao::infer {
 
 class Options;
 
-// KVManager 分级水位驱逐配置：默认关闭以保持无 DRAM 场景零副作用，开启后为 KVLayout 装配 WatermarkLruPolicy。
+enum class DecodeSnapshotMode { LatestOnly, Periodic, Off };
+
+// KVManager 配置：分级水位驱逐与 KDA 前缀快照策略。
 struct KVManagerArgs {
     bool enable_watermark = false;
     double hbm_high_watermark = 0.85;
@@ -17,6 +19,8 @@ struct KVManagerArgs {
     double dram_low_watermark = 0.80;
     std::size_t max_demote_per_step = 32;
     std::size_t max_drop_per_step = 64;
+    std::size_t kda_checkpoint_interval = 256;  // 0 表示关闭 KDA 前缀快照发布；开启时须为 lcm(page_size, 16) 整数倍。
+    DecodeSnapshotMode kda_decode_snapshot_mode = DecodeSnapshotMode::LatestOnly;
 
     bool operator==(const KVManagerArgs&) const = default;
 };

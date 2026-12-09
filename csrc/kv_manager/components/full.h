@@ -22,6 +22,7 @@ struct FullGroup {
     std::size_t required_pages(std::size_t prefix_pages, std::size_t) const { return prefix_pages; }
     // Full 页仅在未被 pin 且没有在缓存子页时具备淘汰资格。
     bool can_evict(std::size_t pins, std::size_t children) const { return pins == 0 && children == 0; }
+    void configure_snapshot_policy(std::size_t, DecodeSnapshotMode, std::size_t, std::size_t) {}
 };
 
 // Full Attention 组在单条请求上的逻辑块表。
@@ -98,6 +99,19 @@ public:
         return std::exchange(pages_[logical_idx], std::move(new_pages));
     }
     SlotPages replace_restore_from(SlotPages) { throw std::logic_error("FullRequestKV has no restore_from slot"); }
+    StepExtraPlan plan_step_extra(std::size_t, std::size_t, std::size_t, bool) const { return {}; }
+    void commit_step_extra(std::size_t, std::size_t, const StepExtraPlan&, SlotPages) {}
+    StepExport step_export(std::size_t, std::size_t) const { return {}; }
+    std::vector<ConfirmedSnapshot> take_confirmed_snapshots(std::size_t prev_confirmed, std::size_t confirmed_tokens,
+                                                            std::size_t page_size, bool) {
+        std::vector<ConfirmedSnapshot> ready;
+        for (std::size_t idx = prev_confirmed / page_size; idx < confirmed_tokens / page_size; ++idx) {
+            if (idx < pages_.size() && !pages_[idx].empty()) {
+                ready.push_back({(idx + 1) * page_size, pages_[idx], false, false});
+            }
+        }
+        return ready;
+    }
 
 private:
     std::vector<SlotPages> pages_;

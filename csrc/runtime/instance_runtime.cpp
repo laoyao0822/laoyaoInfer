@@ -113,6 +113,11 @@ void InstanceRuntime::attach_transfer_manager(std::unique_ptr<TransferManager> t
 void InstanceRuntime::start_engine() {
     if (engine_ && !engine_->started()) {
         auto layout = engine_->start();
+        for (auto& group : layout.groups) {
+            group.configure_snapshot_policy(args_.kv_manager.kda_checkpoint_interval,
+                                            args_.kv_manager.kda_decode_snapshot_mode, /*export_align=*/16,
+                                            layout.page_size);
+        }
         if (args_.kv_manager.enable_watermark) {
             const WatermarkConfig wm{
                 .hbm_high_watermark = args_.kv_manager.hbm_high_watermark,
@@ -242,7 +247,7 @@ bool InstanceRuntime::drive_once() {
 
 void InstanceRuntime::sync_monitor() {
     if (scheduler_) monitor_.update_scheduler_load(scheduler_->load());
-    if (kv_manager_) monitor_.update_kv_load(kv_manager_->capacities(), kv_manager_->pool_metas());
+    if (kv_manager_) monitor_.update_kv_load(kv_manager_->capacities(/*include_reclaimable=*/true), kv_manager_->pool_metas());
     if (engine_) monitor_.update_engine_load(engine_->healthy(), engine_->in_flight_count());
     monitor_.publish();
 }

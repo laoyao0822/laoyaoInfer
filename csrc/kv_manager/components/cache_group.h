@@ -36,6 +36,14 @@ public:
     [[nodiscard]] SlotPages replace_slot(std::size_t logical_idx, SlotPages new_pages);
     [[nodiscard]] SlotPages install_slot(std::size_t logical_idx, SlotPages new_pages);
     [[nodiscard]] SlotPages replace_restore_from(SlotPages new_pages);
+    // 规划与提交单步可选扩展（Full/SWA 为空操作，LinearState 为 Prefill 导出或 Decode COW 轮转）。
+    [[nodiscard]] StepExtraPlan plan_step_extra(std::size_t begin, std::size_t end, std::size_t page_size,
+                                                bool is_prefill) const;
+    void commit_step_extra(std::size_t begin, std::size_t end, const StepExtraPlan& plan, SlotPages allocated);
+    [[nodiscard]] StepExport step_export(std::size_t begin, std::size_t end) const;
+    [[nodiscard]] std::vector<ConfirmedSnapshot> take_confirmed_snapshots(std::size_t prev_confirmed,
+                                                                          std::size_t confirmed_tokens,
+                                                                          std::size_t page_size, bool is_terminal);
 
 private:
     friend class CacheGroup;
@@ -51,8 +59,14 @@ public:
     static CacheGroup full();
     // 按恢复所需的窗口长度创建 SWA 组，单位为 token。
     static CacheGroup swa(std::size_t window_tokens);
-    // 按可保存快照的 token 间隔创建 KDA 组。
-    static CacheGroup kda(std::size_t checkpoint_interval);
+    // 按可保存快照的 token 间隔与保留策略创建 KDA 组（checkpoint_interval == 0 表示关闭快照发布）。
+    static CacheGroup kda(std::size_t checkpoint_interval,
+                          DecodeSnapshotMode decode_mode = DecodeSnapshotMode::LatestOnly,
+                          std::size_t export_align = 1);
+
+    // 覆写线性状态组的快照策略并校验对齐约束（Full/SWA 为空操作，零外部类型分支）。
+    void configure_snapshot_policy(std::size_t checkpoint_interval, DecodeSnapshotMode decode_mode,
+                                   std::size_t export_align, std::size_t page_size);
 
     // 判断恢复时是否要求从序列起点到当前页连续就绪。
     bool needs_full_prefix() const {

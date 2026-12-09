@@ -11,7 +11,7 @@
 | --- | --- | --- | --- |
 | **Full** | 按逻辑页持续向后扩展（含未满尾页） | 直接共享命中页（零拷贝） | 新写满整页自动发布进 `PrefixManager`；请求结束前不裁剪 |
 | **SWA** | 按逻辑页向后扩展，只保留滑动窗口内存活页 | 直接共享窗口内命中页；忽略已过窗的迟到页 | 先将新写满整页发布进 `PrefixManager`，再裁剪滑出窗口的老页并归还物理引用 |
-| **KDA** | 持有 1 份运行期独占可写状态槽，不随长度增页 | 不占可写槽，只读快照作首步初态输入，kernel 直读写出（零额外拷贝）；忽略落后于已确认进度的旧快照 | 可写槽持续原地更新，不在确认时发布；首步确认跨过快照位置后释放对只读快照的引用 |
+| **KDA** | 持有 1 份运行期独占可写状态槽，不随长度增页 | 不占可写槽，只读快照作首步初态输入，kernel 直读写出（零额外拷贝）；忽略落后于已确认进度的旧快照 | Prefill 算子内顺路导出快照、Decode 跨边界零拷贝双槽 COW 轮转并在确认后发布（满池 best-effort 跳过）；首步确认跨过快照位置后释放 `restore_from` 引用（[LinearState 前缀快照](linear-state-snapshot.md)） |
 
 ## 核心原则
 
@@ -23,9 +23,9 @@
 
 ```mermaid
 flowchart LR
-    C["1. confirm<br/>发布新写满整页 · 推进进度并裁剪旧页"] --> E["2. exchange<br/>收异步回报 · 释放退出请求 · 前缀命中入表"]
-    E --> P["3. prepare<br/>同步就绪异步段 · 跨池原子补齐缺页"]
+    C["1. confirm<br/>发布新写满整页与快照 · 推进进度并裁剪旧页"] --> E["2. exchange<br/>收异步回报 · 释放退出请求 · 水位驱动"]
+    E --> P["3. prepare<br/>必选准入与跨池补槽 · 组件可选扩展"]
     P --> F["4. find_request<br/>Engine 读取真实块表，按 rank 算增量"]
 ```
 
-Prefill、Decode 以及 Decode 兼部分 Prefill 走同一条路径：已有命中页或先前已分配的页自动沿用，`prepare()` 仅补齐缺口；请求结束或取消经 `exchange(..., released)` 一次性归还全部物理引用。[容量预留与物理页分配](kv-allocator.md) · [单步调度](../scheduler/scheduler-step.md)
+Prefill、Decode 以及 Hybrid 走同一条路径：已有命中页或先前已分配的页自动沿用，`prepare()` 仅补齐缺口并原子完成 `WAITING` 准入；请求结束或取消经 `exchange(..., released)` 一次性归还全部物理引用。[容量预留与物理页分配](kv-allocator.md) · [单步调度](../scheduler/scheduler-step.md)

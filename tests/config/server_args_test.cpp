@@ -100,7 +100,15 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
           cg_explicit.engine.cuda_graph_capture_sizes == (std::vector<std::size_t>{1, 2, 4, 16}));
     CHECK(!parse({"infer", "--config", config_path, "--enable_cuda_graph=false"}).engine.enable_cuda_graph);
     CHECK(!overridden.kv_manager.enable_watermark && overridden.kv_manager.hbm_high_watermark == 0.90 &&
-          overridden.kv_manager.hbm_low_watermark == 0.60 && overridden.kv_manager.max_demote_per_step == 8);
+          overridden.kv_manager.hbm_low_watermark == 0.60 && overridden.kv_manager.max_demote_per_step == 8 &&
+          overridden.kv_manager.kda_checkpoint_interval == 256 &&
+          overridden.kv_manager.kda_decode_snapshot_mode == DecodeSnapshotMode::LatestOnly);
+    const auto kda_cfg = parse({"infer", "--kda_checkpoint_interval=0", "--kda_decode_snapshot_mode=periodic"});
+    CHECK(kda_cfg.kv_manager.kda_checkpoint_interval == 0 &&
+          kda_cfg.kv_manager.kda_decode_snapshot_mode == DecodeSnapshotMode::Periodic);
+    CHECK(parse({"infer", "--kda_decode_snapshot_mode=off"}).kv_manager.kda_decode_snapshot_mode ==
+          DecodeSnapshotMode::Off);
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--kda_decode_snapshot_mode=invalid"}); }));
     const auto kt = parse({"infer", "--kv_transfer_backend=nixl", "--kv_transfer_direction=write",
                            "--kv_transfer_export_ttl_ms=12000", "--kv_transfer_rpc_timeout_ms=3000",
                            "--kv_transfer_advertise_address=10.0.0.1:50051", "--kv_transfer_instance_id=p0"});

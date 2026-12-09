@@ -147,7 +147,7 @@ void engine_planner_factory_integration() {
     KVManager kv(engine.start());
     const std::vector<TokenId> p4{1, 2, 3, 4};
     (void)kv.exchange(std::array{KVManager::Request{"A", p4}, KVManager::Request{"B", p4}});
-    CHECK(kv.prepare("A", 4) && kv.prepare("B", 4));
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{"A", 0, 4}, KVManager::StepRequest{"B", 0, 4}}).admitted == 2);
 
     engine.submit({.step_id = 1,
                    .kind = StepKind::Prefill,
@@ -157,7 +157,7 @@ void engine_planner_factory_integration() {
     CHECK(engine.poll_result().has_value());
     for (const auto& p : last_plans) CHECK(p.graph_meta == (GraphStepMeta{GraphMode::Eager, 0, 0}));
 
-    CHECK(kv.prepare("A", 5) && kv.prepare("B", 5));
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{"A", 4, 5}, KVManager::StepRequest{"B", 4, 5}}).admitted == 2);
     engine.submit({.step_id = 2, .kind = StepKind::Decode, .items = {{"A", 4, 5, true, {0}}, {"B", 4, 5, true, {0}}}}, kv);
     CHECK(engine.poll_result().has_value());
     for (const auto& p : last_plans) CHECK(p.graph_meta == (GraphStepMeta{GraphMode::Full, 2, 2}));

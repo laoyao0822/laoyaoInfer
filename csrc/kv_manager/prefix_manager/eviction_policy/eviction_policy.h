@@ -79,6 +79,8 @@ public:
         (void)pool;
         return evictable_count();
     }
+    // 返回指定物理池上当前无活跃 pin（pins == 0，含可级联淘汰父节点）的缓存槽位数。
+    [[nodiscard]] virtual std::size_t demotable_count(PoolId pool) const { return evictable_count(pool); }
     // 纯决策接口：根据各物理池当前容量与层级元数据产出本步水位 Demote / Drop 计划，不直接改索引。
     [[nodiscard]] virtual WatermarkDecision plan_watermark(std::span<const PoolCapacity> caps,
                                                            std::span<const PoolMeta> metas) const {

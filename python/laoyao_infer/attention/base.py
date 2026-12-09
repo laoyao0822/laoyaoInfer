@@ -170,6 +170,9 @@ class LinearStateTableMixin:
     def _init_state_table(self, max_reqs: int, device: torch.device) -> None:
         self.working_slot = torch.zeros((max_reqs + 1,), dtype=torch.int32, device=device)
         self.restore_from = torch.zeros((max_reqs + 1,), dtype=torch.int32, device=device)
+        self.checkpoint_offset = torch.zeros((max_reqs + 1,), dtype=torch.int32, device=device)
+        self.checkpoint_slot = torch.zeros((max_reqs + 1,), dtype=torch.int32, device=device)
+        self._has_step_checkpoints = False
 
     def _free_state_slots(self, freed_slots: list[int]) -> None:
         if not freed_slots:
@@ -185,11 +188,19 @@ class LinearStateTableMixin:
         work_vals: list[int] = []
         rest_rows: list[int] = []
         rest_vals: list[int] = []
+        ckpt_rows: list[int] = []
+        ckpt_offs: list[int] = []
+        ckpt_slots: list[int] = []
 
         for req_slot, is_new, delta in deltas:
             if not isinstance(delta.payload, LinearStateDelta):
                 raise TypeError(f"expected LinearStateDelta, got {type(delta.payload).__name__}")
             p = delta.payload
+            if p.checkpoint_offset > 0 and p.checkpoint_slot is not None:
+                ckpt_rows.append(req_slot)
+                ckpt_offs.append(p.checkpoint_offset)
+                ckpt_slots.append(p.checkpoint_slot + 1)
+
             if is_new:
                 work_rows.append(req_slot)
                 work_vals.append(0 if p.working_slot is None else p.working_slot + 1)
@@ -216,6 +227,21 @@ class LinearStateTableMixin:
             self.restore_from[torch.tensor(rest_rows, dtype=torch.long, device=dev)] = torch.tensor(
                 rest_vals, dtype=torch.int32, device=dev
             )
+        if ckpt_rows:
+            r_t = torch.tensor(ckpt_rows, dtype=torch.long, device=dev)
+            self.checkpoint_offset[r_t] = torch.tensor(ckpt_offs, dtype=torch.int32, device=dev)
+            self.checkpoint_slot[r_t] = torch.tensor(ckpt_slots, dtype=torch.int32, device=dev)
+            self._has_step_checkpoints = True
+
+    def _take_step_checkpoints(self, req_slots: torch.Tensor) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if not self._has_step_checkpoints:
+            return None, None
+        offsets = self.checkpoint_offset.index_select(0, req_slots).contiguous()
+        slots = self.checkpoint_slot.index_select(0, req_slots).contiguous()
+        self.checkpoint_offset.zero_()
+        self.checkpoint_slot.zero_()
+        self._has_step_checkpoints = False
+        return offsets, slots
 
     def _gather_state_indices(self, batch: StepBatch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         req_slots = batch.req_slots.long()

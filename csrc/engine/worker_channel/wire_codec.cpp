@@ -194,6 +194,8 @@ void write_slot_deltas(Writer& w, const std::vector<GroupSlotDelta>& deltas) {
                     w.opt_u64(payload.working_slot);
                     w.opt_u64(payload.restore_from);
                     w.flag(payload.clear_restore_from);
+                    w.u64(payload.checkpoint_offset);
+                    w.opt_u64(payload.checkpoint_slot);
                 }
             },
             d.payload);
@@ -221,7 +223,9 @@ std::vector<GroupSlotDelta> read_slot_deltas(Reader& r) {
             const auto working = r.opt_u64();
             const auto restore = r.opt_u64();
             const auto clear = r.flag();
-            d.payload = LinearStateDelta{working, restore, clear};
+            const auto ckpt_offset = static_cast<std::size_t>(r.u64());
+            const auto ckpt_slot = r.opt_u64();
+            d.payload = LinearStateDelta{working, restore, clear, ckpt_offset, ckpt_slot};
             break;
         }
         default:

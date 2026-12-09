@@ -61,6 +61,24 @@ struct MigrationCompletion {
     bool success = true;
 };
 
+// 批量 prepare() 的单条步内请求描述：
+// - 已入表请求（Prompt / Decode / Ready）仅需填 request_id、begin、end；
+// - 未入表的 WAITING 请求额外携带 prompt_tokens（非空）与可选 allowed_pools，由 prepare 原子完成前缀匹配与必选槽预留。
+struct StepRequest {
+    std::string request_id;
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    std::span<const std::int32_t> prompt_tokens{};
+    std::span<const PoolId> allowed_pools{};
+    bool is_prefill = false;  // prompt_tokens 非空时生效：非可重算组保留末 token 供 Prefill 采样。
+};
+
+// 批量 prepare() 返回的放行前缀条数及每条放行请求的实际命中前缀长度。
+struct PrepareResult {
+    std::size_t admitted = 0;
+    std::vector<std::size_t> matched_tokens;
+};
+
 // exchange() 返回的整批申请结果、完成回执与按水位新颁发的迁址租约。
 struct BatchResult {
     std::vector<Grant> grants;                                      // 与请求顺序一致。

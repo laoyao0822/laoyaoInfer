@@ -24,11 +24,13 @@ struct SwaSlotDelta {
     bool operator==(const SwaSlotDelta&) const = default;
 };
 
-// KDA（Linear State）状态槽变更：单份独占可写工作槽及只读前缀初态快照的绑定或清除。
+// KDA（Linear State）状态槽变更：单份独占可写工作槽、只读前缀初态快照的绑定/清除，及可选一次性 Prefill 顺路导出指令。
 struct LinearStateDelta {
     std::optional<PageId> working_slot = {};
     std::optional<PageId> restore_from = {};
     bool clear_restore_from = false;
+    std::size_t checkpoint_offset = 0;         // 0 表示本步无 Prefill 顺路导出；>0 为 chunk 内 1-based 导出偏移。
+    std::optional<PageId> checkpoint_slot = {};  // 与 checkpoint_offset 配对的只读快照目标物理槽。
 
     bool operator==(const LinearStateDelta&) const = default;
 };

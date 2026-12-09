@@ -29,6 +29,8 @@ public:
     using Completion = kv::Completion;
     using MigrationCompletion = kv::MigrationCompletion;
     using BatchResult = kv::BatchResult;
+    using StepRequest = kv::StepRequest;
+    using PrepareResult = kv::PrepareResult;
 
     // 按实例 KV 布局初始化前缀索引、多级物理池及内部协作者；observer 留空时零监控开销。
     explicit KVManager(KVLayout layout, KVObserver* observer = nullptr);
@@ -37,37 +39,47 @@ public:
     [[nodiscard]] std::span<const CacheGroup> groups() const { return prefixes_.groups(); }
     // 计算给定 token 序列的链式逻辑页哈希（纯只读，不修改请求表）。
     [[nodiscard]] std::vector<BlockHash> block_hashes(std::span<const std::int32_t> token_ids) const;
-    // 控制线程读取容量快照，数组下标即 PoolId。
-    [[nodiscard]] std::vector<PoolCapacity> capacities() const { return allocator_.capacities(); }
+    // 控制线程读取容量快照（数组下标即 PoolId）；include_reclaimable=true 时额外计入 pins == 0 可回收缓存供监控与负载均衡使用。
+    [[nodiscard]] std::vector<PoolCapacity> capacities(bool include_reclaimable = false) const;
     // 读取各物理池静态元信息（PoolTier、所属域、配对降级池与 TP 共享标记）。
     [[nodiscard]] std::span<const PoolMeta> pool_metas() const { return allocator_.metas(); }
     [[nodiscard]] PoolTier pool_tier(PoolId pool) const { return allocator_.tier(pool); }
     // 按输入顺序返回近似前缀长度。可由控制线程或外部路由线程并发调用，不阻塞主流程。
     [[nodiscard]] std::vector<kv::SearchResult> search(std::span<const Request> requests,
                                                        bool include_potential = false) const;
-    // 单次哈希计算与单次短锁，按候选存储池集合（纯 PoolId 视角）返回各自已发布且可恢复的连续前缀 token 数（不加 pin、不刷 LRU）。
+    // 单次哈希计算与单次短锁，按候选存储池集合（纯 PoolId 视角，空集合匹配全池）返回各自已发布且可恢复的连续前缀 token 数（不加 pin、不刷 LRU）；
+    // for_prefill=true 时按组件规则为非可原地重算组保留末 token。
     [[nodiscard]] std::vector<std::size_t> prefix_hits_by_pools(
-        std::span<const std::int32_t> token_ids, std::span<const std::span<const PoolId>> pool_sets) const;
+        std::span<const std::int32_t> token_ids, std::span<const std::span<const PoolId>> pool_sets,
+        bool for_prefill = false) const;
     // 按序结算 PendingKV 与 MigrationLease 回报、释放退出请求、成批匹配前缀入表，并按需执行水位 Drop 与颁发新迁址租约。
     [[nodiscard]] BatchResult exchange(std::span<const Request> requests = {},
                                        std::span<const Completion> completions = {},
                                        std::span<const std::string> released = {},
                                        std::span<const MigrationCompletion> migrations = {},
                                        bool plan_watermark = false);
-    // 为请求备齐到 target_tokens 所需的全部槽位（含未满尾页）；
-    // 启用 L2 且请求账本含 HostDRAM 命中页时，合并升迁与新增缺口一次原子预留 HBM 并向 promotions 追加 Promote 租约；
-    // target_pools 显式指定本步写入的目标存储池，留空时默认仅使用各组的 DeviceHBM 池（不误领共享 DRAM）。
-    [[nodiscard]] bool prepare(const std::string& request_id, std::size_t target_tokens,
-                               std::span<const PoolId> target_pools = {},
-                               std::vector<std::shared_ptr<const MigrationLease>>* promotions = nullptr);
-    // 确认 GPU 已完成计算到 confirmed_inputs：自动发布新写满整页并裁剪过期槽位，归还不再需要的物理引用。
-    void confirm(const std::string& request_id, std::span<const std::int32_t> confirmed_inputs);
+    // 统一准入与备槽入口：先按 FCFS 逐条完成必选准入（对未入表 WAITING 请求原子合并前缀匹配与必选槽预留，失败零副作用回滚；
+    // 启用 L2 且请求含 HostDRAM 命中页时合并升迁与新增缺口一次原子预留并追加 Promote 租约），
+    // 再仅对已放行项用剩余余量按组回调组件执行 best-effort 可选扩展（满池静默跳过）；
+    // target_pools 留空时默认仅使用各组的 DeviceHBM 池（不误领共享 DRAM）。
+    [[nodiscard]] PrepareResult prepare(
+        std::span<const StepRequest> items, std::span<const PoolId> target_pools = {},
+        std::vector<std::shared_ptr<const MigrationLease>>* promotions = nullptr);
+    // 确认 GPU 已完成计算到 confirmed_inputs：自动发布新写满整页及组件已确认快照，再推进进度并裁剪过期槽位。
+    void confirm(const std::string& request_id, std::span<const std::int32_t> confirmed_inputs,
+                 bool is_terminal = false);
     // 只读查看活跃请求的 KV 账本，不存在返回空指针。
     [[nodiscard]] const RequestKV* find_request(const std::string& request_id) const;
 
 private:
     void validate_requests(std::span<const Request> requests, std::span<const std::string> released) const;
+    [[nodiscard]] std::size_t prefill_match_limit(std::size_t prompt_size) const;
+    [[nodiscard]] bool prepare_mandatory(RequestKV& req, std::size_t target_tokens,
+                                         std::span<const PoolId> target_pools,
+                                         std::vector<std::shared_ptr<const MigrationLease>>* promotions);
     Grant acquire(const Request& request);
+    RequestKV& acquire_local(const std::string& request_id, std::span<const std::int32_t> token_ids,
+                             std::span<const PoolId> allowed_pools, std::size_t max_match_tokens);
     std::shared_ptr<const PendingKV> claim(const Request& request, const RequestKV& local);
     bool settle(const Completion& completion);
     void apply_prefix_resource(RequestKV& req, const PrefixResource& resource);

@@ -44,6 +44,7 @@ flowchart TD
 | | [kimi-k3.md](worker/kimi-k3.md) | Kimi K3.1 Pro 与 `laoyaoOps`（SM103 AOT）接入设计：KDA/MLA+DSA 池布局、Latent MXFP4 MoE 与 Block AttnRes |
 | **kv_manager** | [kv-cache.md](kv_manager/kv-cache.md) | 本地 KV Cache 总体分层、对外 6 个接口与主链路 |
 | | [request-kv.md](kv_manager/request-kv.md) | 每条请求的 `RequestKV` 账本与 Full/SWA/KDA 组件规则 |
+| | [linear-state-snapshot.md](kv_manager/linear-state-snapshot.md) | LinearState（KDA）前缀快照顺路导出、Decode 双槽 COW 轮转与满载 best-effort 策略 |
 | | [prefix-manager.md](kv_manager/prefix-manager.md) | 链式 SHA-256 前缀索引、跨组件匹配与按组淘汰 |
 | | [kv-allocator.md](kv_manager/kv-allocator.md) | 多物理池原子预留、页号分配与引用计数归还 |
 | | [prefix-pin.md](kv_manager/prefix-pin.md) | `PrefixPin` 就绪前缀租约与托管释放规则 |

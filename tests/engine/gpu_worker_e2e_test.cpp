@@ -5,6 +5,7 @@
 #include "engine/planner/kv_transfer_planner.h"
 #include "engine/worker_channel/ipc_worker_channel.h"
 #include "kv_manager/kv_manager.h"
+#include "../kv_manager/kv_test_helper.h"
 #include "request_service.grpc.pb.h"
 #include "runtime/instance_runtime.h"
 
@@ -149,7 +150,7 @@ void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_e
     CHECK(ex_a.grants[0].matched_tokens == 0);
 
     // Chunked Prefill A: [0, 6) -> [6, 10)，验证两块与尾块采样。
-    CHECK(kv.prepare("A", 6));
+    CHECK(test::prepare_one(kv, "A", 6));
     engine.submit({.step_id = 1,
                    .kind = StepKind::Prefill,
                    .items = {{"A", 0, 6, false}},
@@ -159,7 +160,7 @@ void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_e
     CHECK(r1.step_id == 1 && r1.items.size() == 1 && r1.items[0] == (ItemResult{"A", 6, {}, false}));
     kv.confirm("A", std::span(kPromptA).first(6));
 
-    CHECK(kv.prepare("A", 10));
+    CHECK(test::prepare_one(kv, "A", 10));
     engine.submit({.step_id = 2, .kind = StepKind::Prefill, .items = {{"A", 6, 10, true}}}, kv);
     const auto r2 = wait_step(engine);
     CHECK(r2.step_id == 2 && r2.items[0].confirmed_end == 10 && r2.items[0].output_tokens.size() == 1);
@@ -171,7 +172,7 @@ void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_e
     const auto ex_b = kv.exchange(std::array{KVManager::Request{"B", kPromptB}});
     const std::size_t b_begin = hybrid_mode ? 0 : 4;
     CHECK(ex_b.grants[0].matched_tokens == b_begin);
-    CHECK(kv.prepare("B", 6));
+    CHECK(test::prepare_one(kv, "B", 6));
     engine.submit({.step_id = 3,
                    .kind = StepKind::Prefill,
                    .items = {{"B", b_begin, 6, true}},
@@ -184,10 +185,10 @@ void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_e
     std::vector<TokenId> got_b = r3.items[0].output_tokens;
 
     // 连续双步重叠提交 Decode（step 4 & step 5 背靠背派发，验证 GPU 原地 last_sampled_token 零气泡衔接！）。
-    CHECK(kv.prepare("A", 11) && kv.prepare("B", 7));
+    CHECK(test::prepare_one(kv, "A", 11) && test::prepare_one(kv, "B", 7));
     engine.submit({.step_id = 4, .kind = StepKind::Decode, .items = {{"A", 10, 11, true}, {"B", 6, 7, true}}}, kv);
 
-    CHECK(kv.prepare("A", 12) && kv.prepare("B", 8));
+    CHECK(test::prepare_one(kv, "A", 12) && test::prepare_one(kv, "B", 8));
     engine.submit({.step_id = 5, .kind = StepKind::Decode, .items = {{"A", 11, 12, true}, {"B", 7, 8, true}}}, kv);
 
     const auto r4 = wait_step(engine);
@@ -199,7 +200,7 @@ void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_e
     got_b.push_back(r5.items[1].output_tokens[0]);
 
     // 跨页边界 Decode（step 6: A 12->13 与 B 8->9 均跨页分配新页）+ step 7 Dummy + 最终 Decode。
-    CHECK(kv.prepare("A", 13) && kv.prepare("B", 9));
+    CHECK(test::prepare_one(kv, "A", 13) && test::prepare_one(kv, "B", 9));
     engine.submit({.step_id = 6, .kind = StepKind::Decode, .items = {{"A", 12, 13, true}, {"B", 8, 9, true}}}, kv);
     const auto r6 = wait_step(engine);
     got_a.push_back(r6.items[0].output_tokens[0]);
@@ -207,13 +208,13 @@ void engine_ipc_gpu_prefill_shared_prefix_and_decode(const std::string& python_e
 
     engine.submit_dummy(7);
 
-    CHECK(kv.prepare("A", 14) && kv.prepare("B", 10));
+    CHECK(test::prepare_one(kv, "A", 14) && test::prepare_one(kv, "B", 10));
     engine.submit({.step_id = 8, .kind = StepKind::Decode, .items = {{"A", 13, 14, true}, {"B", 9, 10, true}}}, kv);
     const auto r8 = wait_step(engine);
     got_a.push_back(r8.items[0].output_tokens[0]);
     got_b.push_back(r8.items[1].output_tokens[0]);
 
-    CHECK(kv.prepare("A", 15));
+    CHECK(test::prepare_one(kv, "A", 15));
     engine.submit({.step_id = 9, .kind = StepKind::Decode, .items = {{"A", 14, 15, true}}}, kv);
     const auto r9 = wait_step(engine);
     got_a.push_back(r9.items[0].output_tokens[0]);

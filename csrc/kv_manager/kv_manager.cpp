@@ -23,6 +23,24 @@ KVManager::KVManager(KVLayout layout, KVObserver* observer)
     }
 }
 
+std::vector<PoolCapacity> KVManager::capacities(bool include_reclaimable) const {
+    auto caps = allocator_.capacities();
+    if (!include_reclaimable) return caps;
+    for (PoolId p = 0; p < caps.size(); ++p) {
+        std::size_t reclaimable = 0;
+        for (const auto g : pool_map_.groups_of(p)) reclaimable += prefixes_.unpinned_count(g, p);
+        caps[p].free = std::min(caps[p].total, caps[p].free + reclaimable);
+    }
+    return caps;
+}
+
+std::size_t KVManager::prefill_match_limit(std::size_t prompt_size) const {
+    if (prompt_size == 0) return 0;
+    const bool all_inplace = std::ranges::all_of(
+        prefixes_.groups(), [](const CacheGroup& g) { return g.publishes_working_slot(); });
+    return all_inplace ? prompt_size : prompt_size - 1;
+}
+
 std::vector<BlockHash> KVManager::block_hashes(std::span<const std::int32_t> token_ids) const {
     auto chain = empty_chain_;
     chain.extend(token_ids);
@@ -54,6 +72,7 @@ void KVManager::trim_request(RequestKV& req, std::size_t confirmed_tokens) {
     for (std::size_t g = 0; g < req.groups.size(); ++g) {
         const auto freed = req.groups[g].trim(req.confirmed_tokens, req.page_size());
         if (!freed.empty()) reserver_.release_pages(freed);
+        if (req.groups[g].restore_from().empty()) req.transient_pins[g] = PrefixPin{};
         const auto base = req.groups[g].slot_base();
         std::erase_if(req.published_pins[g], [base](const auto& item) { return item.first < base; });
     }
@@ -86,13 +105,15 @@ std::vector<kv::SearchResult> KVManager::search(std::span<const Request> request
 }
 
 std::vector<std::size_t> KVManager::prefix_hits_by_pools(std::span<const std::int32_t> token_ids,
-                                                         std::span<const std::span<const PoolId>> pool_sets) const {
+                                                         std::span<const std::span<const PoolId>> pool_sets,
+                                                         bool for_prefill) const {
     for (const auto pools : pool_sets) {
         for (const PoolId p : pools) {
             if (p >= allocator_.pool_count()) throw std::out_of_range("pool_id out of range in prefix_hits_by_pools");
         }
     }
     if (pool_sets.empty()) return {};
+    if (for_prefill) token_ids = token_ids.first(prefill_match_limit(token_ids.size()));
     if (token_ids.size() < empty_chain_.page_size()) return std::vector<std::size_t>(pool_sets.size(), 0);
     auto chain = empty_chain_;
     chain.extend(token_ids);
@@ -166,24 +187,17 @@ KVManager::BatchResult KVManager::exchange(std::span<const Request> requests,
 }
 
 // 命中长度由 PrefixManager 计算，命中页自动写入 RequestKV 并独立增加请求侧物理引用。
-KVManager::Grant KVManager::acquire(const Request& request) {
-    if (!request.page_hashes.empty()) {
-        auto match = prefixes_.match_and_pin(request.page_hashes, 0, request.allowed_pools);
-        if (match.matched_tokens == 0) return {};
-        return Grant{.matched_tokens = match.matched_tokens,
-                     .pin = std::make_shared<PrefixPin>(std::move(match.pin))};
-    }
-
-    auto& local = requests_.try_emplace(request.request_id, empty_chain_, prefixes_.groups()).first->second;
+RequestKV& KVManager::acquire_local(const std::string& request_id, std::span<const std::int32_t> token_ids,
+                                    std::span<const PoolId> allowed_pools, std::size_t max_match_tokens) {
+    auto& local = requests_.try_emplace(request_id, empty_chain_, prefixes_.groups()).first->second;
     sync_pending_ready(local);
-    local.chain.extend(request.token_ids);
+    local.chain.extend(token_ids);
     auto& grant = local.grant;
-    if (grant.matched_tokens < local.chain.pages().size() * local.chain.page_size()) {
-        if (auto match = prefixes_.match_and_pin(local.chain, grant.matched_tokens, request.allowed_pools);
+    const auto max_pages = std::min(local.chain.pages().size(), max_match_tokens / local.chain.page_size());
+    if (grant.matched_tokens < max_pages * local.chain.page_size()) {
+        if (auto match = prefixes_.match_and_pin(local.chain.pages().first(max_pages), grant.matched_tokens,
+                                                 allowed_pools);
             match.matched_tokens > 0) {
-            if (observer_ && match.matched_tokens > grant.matched_tokens) {
-                observer_->on_prefix_hit(match.matched_tokens - grant.matched_tokens);
-            }
             grant.pin = std::make_shared<PrefixPin>(std::move(match.pin));
             grant.matched_tokens = match.matched_tokens;
             if (grant.matched_tokens > local.confirmed_tokens) {
@@ -194,11 +208,28 @@ KVManager::Grant KVManager::acquire(const Request& request) {
             }
         }
     }
-    grant.pending.reset();  // 在途任务仍持有原租约，本轮不续期时归还管理器侧的旧租约。
-    if (request.targets.empty()) return grant;
-    grant.pending = claim(request, local);
+    return local;
+}
+
+KVManager::Grant KVManager::acquire(const Request& request) {
+    if (!request.page_hashes.empty()) {
+        auto match = prefixes_.match_and_pin(request.page_hashes, 0, request.allowed_pools);
+        if (match.matched_tokens == 0) return {};
+        return Grant{.matched_tokens = match.matched_tokens,
+                     .pin = std::make_shared<PrefixPin>(std::move(match.pin))};
+    }
+
+    const auto prev_it = requests_.find(request.request_id);
+    const auto prev_matched = prev_it == requests_.end() ? std::size_t{0} : prev_it->second.grant.matched_tokens;
+    auto& local = acquire_local(request.request_id, request.token_ids, request.allowed_pools, request.token_ids.size());
+    if (observer_ && local.grant.matched_tokens > prev_matched) {
+        observer_->on_prefix_hit(local.grant.matched_tokens - prev_matched);
+    }
+    local.grant.pending.reset();  // 在途任务仍持有原租约，本轮不续期时归还管理器侧的旧租约。
+    if (request.targets.empty()) return local.grant;
+    local.grant.pending = claim(request, local);
     sync_pending_ready(local);
-    return grant;
+    return local.grant;
 }
 
 // 同一槽位的申请者共享同一个段，前置关系只在首次登记生产时确定；开启 allocate_targets 时先完成原子预留再登记，OOM 零副作用。
@@ -353,11 +384,9 @@ bool KVManager::settle(const Completion& completion) {
     return published.accepted;
 }
 
-// 为请求备齐到 target_tokens 的全部槽位：按需合并 L2 升迁与新增缺口做一次原子预留并写入块表。
-bool KVManager::prepare(const std::string& request_id, std::size_t target_tokens,
-                        std::span<const PoolId> target_pools,
-                        std::vector<std::shared_ptr<const MigrationLease>>* promotions) {
-    auto& req = requests_.at(request_id);
+// 为单条请求备齐到 target_tokens 的全部必选槽位：按需合并 L2 升迁与新增缺口做一次原子预留并写入块表。
+bool KVManager::prepare_mandatory(RequestKV& req, std::size_t target_tokens, std::span<const PoolId> target_pools,
+                                  std::vector<std::shared_ptr<const MigrationLease>>* promotions) {
     sync_pending_ready(req);
     const auto group_count = req.groups.size();
     std::vector<std::size_t> missing(group_count, 0);
@@ -401,33 +430,116 @@ bool KVManager::prepare(const std::string& request_id, std::size_t target_tokens
     return true;
 }
 
-// 确认计算结果后，先将新写满且可原地发布的整页发布进前缀索引，再推进进度并裁剪过期槽位。
-void KVManager::confirm(const std::string& request_id, std::span<const std::int32_t> confirmed_inputs) {
+// 调度主路径的统一准入与备槽入口：先按 FCFS 完成整批必选准入，再对已放行项执行组件可选扩展。
+KVManager::PrepareResult KVManager::prepare(
+    std::span<const StepRequest> items, std::span<const PoolId> target_pools,
+    std::vector<std::shared_ptr<const MigrationLease>>* promotions) {
+    PrepareResult result;
+    result.matched_tokens.reserve(items.size());
+    std::vector<RequestKV*> admitted_reqs;
+    admitted_reqs.reserve(items.size());
+
+    for (const auto& item : items) {
+        const bool is_new_waiting = !item.prompt_tokens.empty() && !requests_.contains(item.request_id);
+        RequestKV* req = nullptr;
+        std::size_t prev_matched = 0;
+        if (!item.prompt_tokens.empty()) {
+            for (const PoolId p : item.allowed_pools) {
+                if (p >= allocator_.pool_count()) throw std::out_of_range("allowed_pool out of range");
+            }
+            if (!is_new_waiting) prev_matched = requests_.at(item.request_id).grant.matched_tokens;
+            const auto max_match =
+                item.is_prefill ? prefill_match_limit(item.prompt_tokens.size()) : item.prompt_tokens.size();
+            req = &acquire_local(item.request_id, item.prompt_tokens, item.allowed_pools, max_match);
+        } else {
+            req = &requests_.at(item.request_id);
+        }
+        if (!prepare_mandatory(*req, item.end, target_pools, promotions)) {
+            if (is_new_waiting) release_request(item.request_id);
+            break;
+        }
+        if (!item.prompt_tokens.empty() && observer_ && req->grant.matched_tokens > prev_matched) {
+            observer_->on_prefix_hit(req->grant.matched_tokens - prev_matched);
+        }
+        result.matched_tokens.push_back(std::max(req->grant.matched_tokens, req->confirmed_tokens));
+        admitted_reqs.push_back(req);
+    }
+    result.admitted = result.matched_tokens.size();
+
+    if (!reserver_.has_pools() || result.admitted == 0) return result;
+    const auto group_count = prefixes_.group_count();
+    std::vector<std::vector<PoolId>> all_group_pools;
+    std::vector<std::size_t> counts;
+
+    for (std::size_t i = 0; i < result.admitted; ++i) {
+        const auto& item = items[i];
+        auto& req = *admitted_reqs[i];
+        const auto page_size = req.page_size();
+        const auto begin = item.prompt_tokens.empty() ? item.begin : std::min(item.begin, result.matched_tokens[i]);
+        for (std::size_t g = 0; g < group_count; ++g) {
+            const auto plan = req.groups[g].plan_step_extra(begin, item.end, page_size, item.is_prefill);
+            if (plan.kind == StepExtraPlan::Kind::None) continue;
+            if (plan.snapshot_end > 0 && plan.snapshot_end % page_size == 0) {
+                const auto page_idx = plan.snapshot_end / page_size - 1;
+                if (page_idx < req.chain.pages().size()) {
+                    const PrefixKey key{req.chain.pages()[page_idx], g};
+                    if (prefixes_.contains(key) || producers_->by_key.contains(key)) continue;
+                }
+            }
+            if (all_group_pools.empty()) {
+                all_group_pools =
+                    reserver_.resolve_target_pools(target_pools, std::vector<std::size_t>(group_count, 1));
+                counts.resize(allocator_.pool_count(), 0);
+            }
+            std::ranges::fill(counts, 0);
+            for (const PoolId pool : all_group_pools[g]) counts[pool] += 1;
+            const auto reservation = reserver_.try_reserve(counts);
+            if (!reservation) continue;
+            req.groups[g].commit_step_extra(begin, item.end, plan,
+                                            reserver_.acquire_slot(all_group_pools[g], *reservation));
+        }
+    }
+    return result;
+}
+
+// 确认计算结果后，统一提取各组件已确认可发布的整页/快照进前缀索引，再推进进度并裁剪过期槽位。
+void KVManager::confirm(const std::string& request_id, std::span<const std::int32_t> confirmed_inputs,
+                        bool is_terminal) {
     auto& req = requests_.at(request_id);
     if (confirmed_inputs.size() < req.confirmed_tokens) {
         throw std::invalid_argument("confirmed_inputs cannot shrink below confirmed_tokens");
     }
     const auto page_size = req.page_size();
-    const auto prev_pages = req.confirmed_tokens / page_size;
-    const auto confirmed_pages = confirmed_inputs.size() / page_size;
+    const auto prev_confirmed = req.confirmed_tokens;
     // 仅在 Decode 跨出已有链长度时增量计算新增整页哈希，避免每步从头重算。
-    if (confirmed_pages > req.chain.pages().size()) req.chain.extend(confirmed_inputs);
+    if (confirmed_inputs.size() / page_size > req.chain.pages().size()) req.chain.extend(confirmed_inputs);
 
-    const auto groups = prefixes_.groups();
-    for (std::size_t g = 0; g < groups.size(); ++g) {
-        if (!groups[g].publishes_working_slot()) continue;
-        for (std::size_t page_idx = prev_pages; page_idx < confirmed_pages; ++page_idx) {
-            const auto pages = req.groups[g].slot(page_idx);
-            if (pages.empty()) continue;
+    for (std::size_t g = 0; g < req.groups.size(); ++g) {
+        for (auto& snap :
+             req.groups[g].take_confirmed_snapshots(prev_confirmed, confirmed_inputs.size(), page_size, is_terminal)) {
+            const auto page_idx = snap.end / page_size - 1;
             const PrefixKey key{req.chain.pages()[page_idx], g};
-            if (producers_->by_key.contains(key)) continue;
+            if (producers_->by_key.contains(key)) {
+                if (snap.owns_pages) reserver_.release_pages(snap.pages);
+                continue;
+            }
             const auto parent = page_idx > 0 ? std::optional<BlockHash>{req.chain.pages()[page_idx - 1]} : std::nullopt;
-            SlotPages published_pages(pages.begin(), pages.end());
-            auto published =
-                prefixes_.publish_and_pin(key, {g, (page_idx + 1) * page_size, std::move(published_pages)}, parent);
-            if (published.accepted) {
-                reserver_.acquire_pages(pages);
-                req.published_pins[g].emplace(page_idx, std::move(published.pin));
+            bool accepted = false;
+            if (snap.owns_pages) {
+                accepted = prefixes_.publish(req.chain, {g, snap.end, snap.pages});
+                if (!accepted) reserver_.release_pages(snap.pages);
+            } else if (auto published = prefixes_.publish_and_pin(key, {g, snap.end, snap.pages}, parent);
+                       published.accepted) {
+                accepted = true;
+                reserver_.acquire_pages(snap.pages);
+                if (!req.groups[g].restore_from().empty()) req.transient_pins[g] = std::move(published.pin);
+                else req.published_pins[g].emplace(page_idx, std::move(published.pin));
+            }
+            if (accepted && snap.replace_previous) {
+                if (auto& prev = req.replaced_snapshot_keys[g]; prev && *prev != key) {
+                    if (auto evicted = prefixes_.evict_key(*prev)) reserver_.release_pages(evicted->pages);
+                }
+                req.replaced_snapshot_keys[g] = key;
             }
         }
     }

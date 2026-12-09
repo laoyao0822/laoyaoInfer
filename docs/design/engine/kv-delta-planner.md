@@ -23,12 +23,12 @@ flowchart LR
 - `plan_step(draft)` / `on_finish(ids)`：接入 `StepPlanPipeline`（`PlannerPhase::Resource`），对本步参与的 `(rank, req)` 设置 `is_new` 并填入 `slots`；退场时清除全部 rank 游标。
 - `diff(rank, id, kv)` / `erase(ids)`：底层纯差量入口，首次返回全量初始槽位，后续仅返回发生变化的组，可脱离流水线独立单测。
 
-每个 rank 对每条请求的每个本地组记录 1 个游标 `{synced_base, synced_end, synced_restore_from}`，按组件类型分别产出类型安全的 `SlotDeltaPayload`：
+每个 rank 对每条请求的每个本地组记录 1 个游标 `{synced_base, synced_end, synced_working, synced_restore_from}`，按组件类型分别产出类型安全的 `SlotDeltaPayload`：
 
 | 缓存组 | 游标比对规则 | 产出增量类型 |
 | --- | --- | --- |
 | **Full** | 仅截取 `[max(base, synced_end), end)` 新领页；无新页则省略 | `FullSlotDelta{appended_pages}` |
 | **SWA** | 截取新增页并检查 `base != synced_base`（滑窗是否裁剪）；有新页或窗口起点前移即输出 | `SwaSlotDelta{slot_base, appended_pages}` |
-| **KDA** | 工作槽仅首次分配发一次 `working_slot`；只读初态新绑定发 `restore_from`，首步确认释放后发一次 `clear_restore_from = true` | `LinearStateDelta` |
+| **KDA** | 首次分配或 Decode COW 轮转（`working != synced_working`）发 `working_slot`；只读初态变更发 `restore_from`，确认释放后发 `clear_restore_from = true`；本步含 Prefill 顺路导出时附带一次性 `checkpoint_offset` / `checkpoint_slot`（[LinearState 前缀快照](../kv_manager/linear-state-snapshot.md)） | `LinearStateDelta` |
 
 [KvDeltaPlanner](../../../csrc/engine/planner/kv_delta_planner.h) · [缓存增量定义](../../../csrc/engine/types/kv_delta.h) · [StepPlanPipeline](step-plan-pipeline.md) · [执行计划协议](execution-plan.md)
