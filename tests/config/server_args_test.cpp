@@ -82,6 +82,7 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
                                    "--config", config_path});
     CHECK(overridden.listen_address == "[::1]:9001");
     CHECK(overridden.role == InstanceRole::Prefill);
+    CHECK(parse({"infer", "--role", "hybrid"}).role == InstanceRole::Hybrid);
     CHECK(overridden.scheduler.schedule_policy == SchedulePolicyKind::Fcfs);
     CHECK(overridden.scheduler.dp_balance_policy == DpBalancePolicy::RoundRobin);
     CHECK(overridden.scheduler.max_batch_size == 32);

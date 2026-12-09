@@ -18,6 +18,7 @@ struct RoleWeights {
 
 RoleWeights role_weights(InstanceRole role) {
     if (role == InstanceRole::Prefill) return {0.45, 0.15, 0.25, 0.15};
+    if (role == InstanceRole::Hybrid) return {0.35, 0.20, 0.30, 0.15};
     return {0.30, 0.20, 0.30, 0.20};
 }
 
@@ -75,7 +76,7 @@ std::vector<std::size_t> DpLoadBalancer::select_domains(std::span<const DomainLo
         result.push_back(working[idx].domain_id);
         const auto hit = clamped_prefix_hit(req, idx);
         const auto delta_tokens =
-            role_ == InstanceRole::Prefill ? (req.prompt_tokens - hit) : (req.prompt_tokens + 1);
+            role_ == InstanceRole::Decode ? (req.prompt_tokens + 1) : (req.prompt_tokens - hit);
         working[idx].active_requests += 1;
         working[idx].active_tokens += delta_tokens;
         working[idx].hbm_free_pages = working[idx].hbm_free_pages > req.estimated_new_pages
@@ -119,8 +120,8 @@ std::size_t DpLoadBalancer::pick_index(std::span<const DomainLoad> domains, cons
 
     const auto w = role_weights(role_);
     const double w_prefix = policy_ == DpBalancePolicy::PrefixAffinity
-                                ? (role_ == InstanceRole::Prefill ? config_.prefill_prefix_weight
-                                                                  : config_.decode_prefix_weight)
+                                ? (role_ == InstanceRole::Decode ? config_.decode_prefix_weight
+                                                                 : config_.prefill_prefix_weight)
                                 : 0.0;
 
     std::size_t best = 0;

@@ -75,6 +75,7 @@ public:
 | 角色 | `active_tokens` | `active_requests` | `hbm_used_ratio` | `ema_step_latency_us` | 设计意图 |
 | --- | --- | --- | --- | --- | --- |
 | **Prefill** | `0.45` | `0.15` | `0.25` | `0.15` | Prefill 算力与待算 token 长度最敏感，兼顾显存余量 |
+| **Hybrid** | `0.35` | `0.20` | `0.30` | `0.15` | 单机 P+D 混布：均衡 Prefill 待算长度与 Decode 显存/并发 |
 | **Decode** | `0.30` | `0.20` | `0.30` | `0.20` | Decode 受显存容量、上下文带宽与 MoE EP 锁步最慢域木桶效应约束 |
 
 ### 3. 三种策略行为
@@ -83,7 +84,7 @@ public:
 | --- | --- | --- |
 | **`round_robin`** | 忽略负载与前缀，按内部递增游标轮询返回 `domains[idx].domain_id` | 压测基线与对照实验 |
 | **`least_loaded`** | 经 HBM 高水位筛选后，在候选域中取 `load_score(d)` 最小者 | 无前缀复用或追求绝对负载均衡 |
-| **`prefix_affinity`（默认）** | 在 `least_loaded` 基础上叠加未命中计算代价 `uncached_ratio(d) = (prompt - hit[d]) / prompt`：`cost(d) = (1 - w) * load_score(d) + w * uncached_ratio(d)`（默认 Prefill `w = 0.50`，Decode `w = 0.15`） | 生产默认：负载接近时自动亲和复用本域前缀，命中域过载或触达 HBM 高水位时自动溢出到空闲域 |
+| **`prefix_affinity`（默认）** | 在 `least_loaded` 基础上叠加未命中计算代价 `uncached_ratio(d) = (prompt - hit[d]) / prompt`：`cost(d) = (1 - w) * load_score(d) + w * uncached_ratio(d)`（默认 Prefill/Hybrid `w = 0.50`，Decode `w = 0.15`） | 生产默认：负载接近时自动亲和复用本域前缀，命中域过载或触达 HBM 高水位时自动溢出到空闲域 |
 
 - **平手打破（Tie-breaking）**：候选域得分在浮点容差（`1e-9`）内相同时，按轮询游标起扫并推进游标，避免低并发且无前缀命中时流量永远压在 DP 0 而导致其他域长期空跑 `Dummy`。
 
@@ -94,7 +95,7 @@ public:
 `select_domains(domains, requests)` 在局部临时副本 `working` 上逐条选域并立刻叠加**虚拟负载**（不修改外部快照）：
 
 1. `working[idx].active_requests += 1`；
-2. `working[idx].active_tokens += delta_tokens`（Prefill 叠加本域实际待算 `uncached_tokens`；Decode 叠加 `prompt_tokens + 1` 反映上下文带宽增长）；
+2. `working[idx].active_tokens += delta_tokens`（Prefill/Hybrid 叠加本域实际待算 `uncached_tokens`；Decode 叠加 `prompt_tokens + 1` 反映上下文带宽增长）；
 3. `working[idx].hbm_free_pages` 饱和扣减 `estimated_new_pages`。
 
 下一条同批请求立即看到前一条带来的负载变化，确保同批突发流量均匀打散至各 DP 域。

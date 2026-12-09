@@ -627,7 +627,8 @@ def main() -> None:
     ngpu = torch.cuda.device_count()
     assert ngpu >= 1, "test_kimi_k3_cuda_graph.py requires >= 1 CUDA GPU"
 
-    cfg, weights = build_mini_k31p_checkpoint(seed=2026)
+    # seed=101（与 test_kimi_k3_e2e.py 一致）保证 PROMPT_A/B 首步 top-2 logits 间隔清晰，避免 BF16 归约序翻转。
+    cfg, weights = build_mini_k31p_checkpoint(seed=101)
     with tempfile.TemporaryDirectory(prefix="laoyao_k31p_cg_") as td:
         tmp = Path(td)
         ckpt_dir = tmp / "mini_k31p"
@@ -714,7 +715,7 @@ def main() -> None:
                 ]
                 subprocess.run(cmd, check=True)
                 print(
-                    f"[PASS] C++ InstanceRuntime(enable_cuda_graph=true) gRPC Decode E2E "
+                    f"[PASS] C++ InstanceRuntime(enable_cuda_graph=true) gRPC Decode+Hybrid E2E "
                     f"(DP={dp_s}, TP={tp_s}, EP={ep_s})"
                 )
 

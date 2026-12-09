@@ -619,8 +619,7 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
         const std::string inst =
             !args.kv_transfer.instance_id.empty()
                 ? args.kv_transfer.instance_id
-                : (std::string(args.role == InstanceRole::Decode ? "decode-" : "prefill-") +
-                   std::to_string(::getpid()));
+                : (std::string(role_name(args.role)) + "-" + std::to_string(::getpid()));
         cfg.env.emplace_back("LAOYAO_KV_TRANSFER_INSTANCE_ID", inst);
     }
     cfg.dram_hugepage_bytes = static_cast<std::size_t>(e.dram_kv_hugepage_size);

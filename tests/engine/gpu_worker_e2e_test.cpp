@@ -10,6 +10,9 @@
 
 #include <grpcpp/create_channel.h>
 #include <grpcpp/security/credentials.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <array>
 #include <chrono>
@@ -24,6 +27,21 @@ using namespace laoyao::infer;
 namespace {
 
 using namespace std::chrono_literals;
+
+int find_free_tcp_port() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    CHECK(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const int port = ntohs(addr.sin_port);
+    ::close(fd);
+    return port;
+}
 
 const std::vector<TokenId> kPromptA{3, 17, 42, 99, 7, 13, 55, 88, 12, 21};
 const std::vector<TokenId> kPromptB{3, 17, 42, 99, 61, 77};
@@ -364,6 +382,93 @@ void grpc_instance_runtime_decode_cuda_graph_e2e(const std::string& python_exe, 
     CHECK(runtime.engine()->healthy());
 }
 
+// 4. 真实 gRPC Hybrid(P+D 混布) + Full CUDA Graph 全链路：单实例内完成 Chunked Prefill -> 原地转 Full CUDA Graph Decode。
+void grpc_instance_runtime_hybrid_cuda_graph_e2e(const std::string& python_exe, const std::string& python_root,
+                                                 const std::string& model_path, ParallelArgs parallel,
+                                                 int master_port, const std::vector<TokenId>& expected_a,
+                                                 const std::vector<TokenId>& expected_b) {
+    namespace wire_pb = laoyao::infer::v1;
+
+    ServerArgs args;
+    args.listen_address = "127.0.0.1:0";
+    args.role = InstanceRole::Hybrid;
+    args.scheduler.max_batch_size = 16;
+    args.scheduler.chunked_prefill_size = 6;
+    args.scheduler.max_in_flight_steps = 2;
+    args.scheduler.dp_balance_policy = DpBalancePolicy::RoundRobin;
+    args.parallel = parallel;
+    args.engine.model_path = model_path;
+    args.engine.worker_python = python_exe;
+    args.engine.page_size = 4;
+    args.engine.max_model_len = 256;
+    args.engine.max_blocks = 64;
+    args.engine.master_addr = "127.0.0.1";
+    args.engine.master_port = master_port;
+    args.engine.handshake_timeout_ms = 90000;
+    args.engine.shutdown_timeout_ms = 10000;
+    args.engine.enable_cuda_graph = true;
+    args.engine.cuda_graph_capture_sizes = {1, 2, 4};
+
+    auto launch_cfg = build_worker_launch_config(args);
+    launch_cfg.env.emplace_back("PYTHONPATH", python_root);
+    auto channel = std::make_unique<IpcWorkerChannel>(std::move(launch_cfg));
+    InstanceRuntime runtime(args, std::move(channel), "gpu-grpc-cg-hybrid");
+    int bound_port = 0;
+    CHECK(runtime.start(&bound_port) && bound_port > 0);
+    std::thread loop([&] { runtime.run(); });
+
+    auto stub = wire_pb::RequestService::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(bound_port), grpc::InsecureChannelCredentials()));
+
+    auto run_hybrid = [&](const std::string& req_id, const std::vector<TokenId>& prompt,
+                          std::size_t max_new) -> std::vector<TokenId> {
+        grpc::ClientContext ctx;
+        auto stream = stub->Run(&ctx);
+        wire_pb::RequestCommand cmd;
+        auto* submit = cmd.mutable_submit();
+        submit->set_request_id(req_id);
+        for (TokenId t : prompt) submit->add_prompt_token_ids(t);
+        submit->set_max_new_tokens(static_cast<std::uint32_t>(max_new));
+        submit->set_entry_stage(wire_pb::STAGE_PREFILL);
+        CHECK(stream->Write(cmd));
+
+        std::vector<TokenId> tokens;
+        bool finished = false;
+        wire_pb::RequestEvent ev;
+        while (stream->Read(&ev)) {
+            CHECK(ev.request_id() == req_id);
+            CHECK(!ev.has_handoff_complete());
+            tokens.insert(tokens.end(), ev.new_token_ids().begin(), ev.new_token_ids().end());
+            if (ev.has_finish_reason()) {
+                CHECK(ev.finish_reason() == wire_pb::FINISH_LENGTH);
+                finished = true;
+            }
+        }
+        CHECK(stream->Finish().ok());
+        CHECK(finished && tokens.size() == max_new);
+        return tokens;
+    };
+
+    // 1) 单请求 Chunked Prefill (10 tok = 6+4) -> 原地转 Full CUDA Graph Decode 产完 6 token。
+    const auto got_a = run_hybrid("hyb-A", kPromptA, expected_a.size());
+    CHECK(got_a[0] == expected_a[0]);
+    for (TokenId t : got_a) CHECK(t >= 0 && t < 256);
+
+    // 2) 并发双请求：验证 Prefill 与 Full CUDA Graph Decode 自动交替合批，首 token 精确命中。
+    std::vector<TokenId> conc_a, conc_b;
+    std::thread ta([&] { conc_a = run_hybrid("hyb-conc-A", kPromptA, expected_a.size()); });
+    std::thread tb([&] { conc_b = run_hybrid("hyb-conc-B", kPromptB, expected_b.size()); });
+    ta.join();
+    tb.join();
+    CHECK(conc_a[0] == expected_a[0] && conc_b[0] == expected_b[0]);
+    for (TokenId t : conc_a) CHECK(t >= 0 && t < 256);
+    for (TokenId t : conc_b) CHECK(t >= 0 && t < 256);
+
+    runtime.stop();
+    loop.join();
+    CHECK(runtime.engine()->healthy());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -404,6 +509,8 @@ int main(int argc, char** argv) {
         grpc_instance_runtime_decode_cuda_graph_e2e(python_exe, python_root, model_path, parallel,
                                                     dp_size == 1 ? master_port + 1 : master_port, expected_a,
                                                     expected_b);
+        grpc_instance_runtime_hybrid_cuda_graph_e2e(python_exe, python_root, model_path, parallel,
+                                                    find_free_tcp_port(), expected_a, expected_b);
         return 0;
     }
     if (dp_size == 1) {

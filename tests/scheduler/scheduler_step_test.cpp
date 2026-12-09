@@ -263,6 +263,66 @@ void partial_confirmation_drains_resumes_and_failure_cleans_up() {
     CHECK(kv.find_request("A") == nullptr && kv.capacities()[0].free == 4);
 }
 
+void hybrid_role_prefill_first_transitions_to_decode_and_batches() {
+    KVManager kv({.page_size = 4, .cache_namespace = "hybrid", .groups = {CacheGroup::full()}, .pool_sizes = {8}});
+    RequestIO io;
+    SchedulerArgs args{.max_batch_size = 4, .max_batch_tokens = 8, .chunked_prefill_size = 4, .max_in_flight_steps = 2};
+    Scheduler scheduler(io, args, InstanceRole::Hybrid, &kv);
+
+    // 1. A(8 tok, max_new=4) 两块 Chunked Prefill 双步重叠提交；末块未回包前不重复排程或提前 Decode。
+    CHECK(io.try_submit(make_request("A", {1, 2, 3, 4, 5, 6, 7, 8}, 4, {99}, Stage::Prefill, 0)));
+    const auto p1 = scheduler.step();
+    const auto p2 = scheduler.step();
+    CHECK(p1 && p1->kind == StepKind::Prefill && p1->new_requests.size() == 1 &&
+          p1->items[0] == (ScheduledItem{"A", 0, 4, false}));
+    CHECK(p2 && p2->kind == StepKind::Prefill && p2->new_requests.empty() &&
+          p2->items[0] == (ScheduledItem{"A", 4, 8, true}));
+
+    scheduler.apply_result({p1->step_id, {{"A", 4, {}, false}}});
+    CHECK(!scheduler.step().has_value());  // 末块 p2 仍在途，等待首 token 与停止判定。
+
+    // 2. 末块回包产出首 token 10（无 handoff、无 finish_reason）；下一轮原地转 Decode，不进 new_requests。
+    scheduler.apply_result({p2->step_id, {{"A", 8, {10}, false}}});
+    const auto out_p2 = io.take_outputs();
+    CHECK(out_p2.size() == 1 && out_p2[0].request_id == "A" && out_p2[0].new_token_ids == std::vector<TokenId>{10} &&
+          !out_p2[0].handoff_complete && !out_p2[0].finish_reason);
+
+    const auto d1 = scheduler.step();
+    CHECK(d1 && d1->kind == StepKind::Decode && d1->new_requests.empty() &&
+          d1->items[0] == (ScheduledItem{"A", 8, 9, true}));
+
+    // 3. d1(Decode A) 在途时新请求 B(4 tok, max_new=2) 到达 -> Prefill-First 插队发 Prefill(B) 与 d1 重叠。
+    CHECK(io.try_submit(make_request("B", {11, 12, 13, 14}, 2, {99}, Stage::Prefill, 1)));
+    const auto p_b = scheduler.step();
+    CHECK(p_b && p_b->kind == StepKind::Prefill && p_b->new_requests.size() == 1 &&
+          p_b->items[0] == (ScheduledItem{"B", 0, 4, true}));
+
+    scheduler.apply_result({d1->step_id, {{"A", 9, {11}, false}}});
+    scheduler.apply_result({p_b->step_id, {{"B", 4, {20}, false}}});
+    const auto out_mid = io.take_outputs();
+    CHECK(out_mid.size() == 2 && out_mid[0].request_id == "A" && out_mid[1].request_id == "B" &&
+          !out_mid[1].handoff_complete);
+
+    // 4. B 原地转 Decode 与 A 合批（bs=2）；因 B max_new=2 且已产 1 token，下一步双步重叠不得多余预提交 B！
+    const auto d2 = scheduler.step();
+    CHECK(d2 && d2->kind == StepKind::Decode && d2->items.size() == 2 &&
+          d2->items[0] == (ScheduledItem{"A", 9, 10, true}) && d2->items[1] == (ScheduledItem{"B", 4, 5, true}));
+    const auto d3 = scheduler.step();
+    CHECK(d3 && d3->kind == StepKind::Decode && d3->items.size() == 1 &&
+          d3->items[0] == (ScheduledItem{"A", 10, 11, true}));
+
+    // 5. d2/d3 回包：B 满 2 token、A 满 4 token 均以 Length 结束；下一轮回收未满尾页，已满 3 页留前缀缓存。
+    scheduler.apply_result({d2->step_id, {{"A", 10, {12}, false}, {"B", 5, {21}, false}}});
+    scheduler.apply_result({d3->step_id, {{"A", 11, {13}, false}}});
+    const auto out_end = io.take_outputs();
+    CHECK(out_end.size() == 3);
+    CHECK(out_end[1].request_id == "B" && out_end[1].finish_reason == FinishReason::Length);
+    CHECK(out_end[2].request_id == "A" && out_end[2].finish_reason == FinishReason::Length);
+    CHECK(!scheduler.step().has_value());
+    CHECK(kv.find_request("A") == nullptr && kv.find_request("B") == nullptr && kv.capacities()[0].free == 5);
+    CHECK(scheduler.take_finished_request_ids() == (std::vector<std::string>{"A", "B"}));
+}
+
 }  // namespace
 
 int main() {
@@ -273,5 +333,6 @@ int main() {
     mid_flight_cancellation_waits_for_drain_before_releasing_kv();
     oom_stops_batching_in_fcfs_order();
     partial_confirmation_drains_resumes_and_failure_cleans_up();
+    hybrid_role_prefill_first_transitions_to_decode_and_batches();
     return 0;
 }

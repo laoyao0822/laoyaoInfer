@@ -134,6 +134,9 @@ if(BUILD_TESTING)
         target_link_libraries(kv_transfer_gpu_e2e_test PRIVATE laoyao_runtime laoyao_request_proto)
         add_dependencies(kv_transfer_gpu_e2e_test laoyao-infer)
 
+        add_executable(laoyao_grpc_client tests/runtime/grpc_client.cpp)
+        target_link_libraries(laoyao_grpc_client PRIVATE laoyao_request_proto)
+
         add_executable(main_binary_e2e_test tests/runtime/main_binary_e2e_test.cpp)
         target_link_libraries(main_binary_e2e_test PRIVATE laoyao_runtime laoyao_request_proto)
         add_dependencies(main_binary_e2e_test laoyao-infer)

@@ -148,8 +148,7 @@ void InstanceRuntime::start_engine() {
                                                                     : TransferDirection::RdmaRead;
             std::string inst_id = args_.kv_transfer.instance_id;
             if (inst_id.empty()) {
-                inst_id = std::string(args_.role == InstanceRole::Decode ? "decode-" : "prefill-") +
-                          std::to_string(::getpid());
+                inst_id = std::string(role_name(args_.role)) + "-" + std::to_string(::getpid());
             }
             auto transport = std::make_shared<IpcTransportBackend>(std::move(fds));
             auto peer_info = build_peer_transport_info(

@@ -14,6 +14,8 @@ struct convert<laoyao::infer::InstanceRole> {
             value = Role::Prefill;
         } else if (node.Scalar() == "decode") {
             value = Role::Decode;
+        } else if (node.Scalar() == "hybrid") {
+            value = Role::Hybrid;
         } else {
             return false;
         }

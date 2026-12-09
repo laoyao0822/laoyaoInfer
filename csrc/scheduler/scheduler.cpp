@@ -167,31 +167,37 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
             }
             continue;
         }
-        if (role_ == InstanceRole::Prefill && request.state() == RequestState::PromptLast) {
+        if (request.state() == RequestState::PromptLast) {
             if (in_flight_.has_in_flight(id)) continue;
-            if (!transfer_) {
-                request_io_.enqueue_output(RequestOutput{id, {}, std::nullopt, true});
-                if (request.finish_after_handoff()) {
-                    if (observer_) observer_->on_request_finished();
-                    released.push_back(id);
+            if (role_ == InstanceRole::Hybrid) {
+                (void)request.begin_decode();
+                continue;
+            }
+            if (role_ == InstanceRole::Prefill) {
+                if (!transfer_) {
+                    request_io_.enqueue_output(RequestOutput{id, {}, std::nullopt, true});
+                    if (request.finish_after_handoff()) {
+                        if (observer_) observer_->on_request_finished();
+                        released.push_back(id);
+                    }
+                    continue;
+                }
+                // D-Pull 两阶段防死锁：首轮冻结 RequestKV 并立刻回传 HandoffComplete(meta)，留守保页直至 ReleaseSource 或 TTL 到期。
+                if (!exported_handoffs_.contains(id)) {
+                    auto meta = transfer_->export_request(id, request.generated_tokens());
+                    exported_handoffs_.insert(id);
+                    request_io_.enqueue_output(RequestOutput{id, {}, std::nullopt, true, std::move(meta)});
+                    continue;
+                }
+                if (released_exports.contains(id)) {
+                    exported_handoffs_.erase(id);
+                    if (request.finish_after_handoff()) {
+                        if (observer_) observer_->on_request_finished();
+                        released.push_back(id);
+                    }
                 }
                 continue;
             }
-            // D-Pull 两阶段防死锁：首轮冻结 RequestKV 并立刻回传 HandoffComplete(meta)，留守保页直至 ReleaseSource 或 TTL 到期。
-            if (!exported_handoffs_.contains(id)) {
-                auto meta = transfer_->export_request(id, request.generated_tokens());
-                exported_handoffs_.insert(id);
-                request_io_.enqueue_output(RequestOutput{id, {}, std::nullopt, true, std::move(meta)});
-                continue;
-            }
-            if (released_exports.contains(id)) {
-                exported_handoffs_.erase(id);
-                if (request.finish_after_handoff()) {
-                    if (observer_) observer_->on_request_finished();
-                    released.push_back(id);
-                }
-            }
-            continue;
         }
         if (request.state() == RequestState::Waiting) {
             if (request.input().max_new_tokens == 0) {
@@ -245,7 +251,7 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
             auto* request = active_requests_.find(kv_requests[i].request_id);
             const auto prompt_size = request->input().prompt_token_ids.size();
             const auto matched = batch.grants[i].matched_tokens;
-            if (role_ == InstanceRole::Prefill) {
+            if (role_ != InstanceRole::Decode) {
                 pull_done_fallback_.erase(kv_requests[i].request_id);
                 // 全量命中时保留最后 1 个 token，确保 Prefill 末块能采样出首 token。
                 const auto ready = prompt_size == 0 ? 0 : std::min(matched, prompt_size - 1);
@@ -272,31 +278,41 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
 std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id,
                                                    std::vector<std::shared_ptr<const MigrationLease>> migrations) {
     const auto dp_size = router_.dp_size();
-    std::vector<std::vector<Candidate>> candidates_by_domain(dp_size);
+    std::vector<std::vector<Candidate>> prefill_by_domain(dp_size);
+    std::vector<std::vector<Candidate>> decode_by_domain(dp_size);
     const auto chunk_limit = std::min(args_.chunked_prefill_size, args_.max_batch_tokens);
-    bool any_candidate = false;
+    bool any_prefill = false;
+    bool any_decode = false;
     for (const auto& [id, request] : active_requests_) {
         if (request.stopping() || in_flight_.is_draining(id)) continue;
         const auto state = request.state();
         const auto prompt_size = request.input().prompt_token_ids.size();
         const auto begin = in_flight_.submitted_end(id, request.confirmed_kv_tokens());
         const auto dp = router_.domain_of(id).value_or(0);
-        if (role_ == InstanceRole::Prefill) {
-            if ((state != RequestState::Ready && state != RequestState::Prompt) || begin >= prompt_size) continue;
-            candidates_by_domain[dp].push_back({request, begin, std::min(prompt_size, begin + chunk_limit)});
-            any_candidate = true;
-        } else {
-            if (state != RequestState::Ready && state != RequestState::Decode) continue;
-            const auto max_end = prompt_size + request.input().max_new_tokens;
+        if (role_ != InstanceRole::Decode && (state == RequestState::Ready || state == RequestState::Prompt) &&
+            begin < prompt_size) {
+            prefill_by_domain[dp].push_back({request, begin, std::min(prompt_size, begin + chunk_limit)});
+            any_prefill = true;
+        } else if (role_ != InstanceRole::Prefill &&
+                   (state == RequestState::Decode || (state == RequestState::Ready && begin == prompt_size))) {
+            const auto remaining = request.input().max_new_tokens - request.generated_tokens().size();
+            const auto max_end = request.confirmed_kv_tokens() + remaining;
             if (begin >= max_end) continue;
-            candidates_by_domain[dp].push_back({request, begin, max_end});
-            any_candidate = true;
+            decode_by_domain[dp].push_back({request, begin, std::min(max_end, begin + 1)});
+            any_decode = true;
         }
     }
-    if (!any_candidate && migrations.empty()) return std::nullopt;
+    if (!any_prefill && !any_decode && migrations.empty()) return std::nullopt;
+
+    // Prefill-First：有待算 Prefill 时优先跑 Prefill 步，否则全部 Decode 合批以命中 Full CUDA Graph。
+    const auto step_kind =
+        any_prefill ? StepKind::Prefill
+                    : (any_decode ? StepKind::Decode
+                                  : (role_ == InstanceRole::Decode ? StepKind::Decode : StepKind::Prefill));
+    auto& candidates_by_domain = step_kind == StepKind::Prefill ? prefill_by_domain : decode_by_domain;
 
     std::vector<std::shared_ptr<const MigrationLease>> promotions;
-    StepPlan plan{step_id, role_ == InstanceRole::Prefill ? StepKind::Prefill : StepKind::Decode, {}};
+    StepPlan plan{step_id, step_kind, {}};
     for (std::size_t dp = 0; dp < dp_size; ++dp) {
         if (candidates_by_domain[dp].empty()) continue;
         const auto target_pools = router_.target_pools(dp);
@@ -305,7 +321,7 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id,
             const auto& req = item.request.get();
             const auto& id = req.input().request_id;
             if (!kv_manager_->prepare(id, item.end, target_pools, &promotions)) break;
-            const bool sample = role_ == InstanceRole::Decode || item.end == req.input().prompt_token_ids.size();
+            const bool sample = step_kind == StepKind::Decode || item.end == req.input().prompt_token_ids.size();
             plan.items.push_back({id, item.begin, item.end, sample, {dp}});
         }
     }
@@ -321,7 +337,7 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id,
             const auto& input = request->input();
             std::vector<TokenId> handoff;
             std::optional<TokenId> initial_decode_token;
-            if (role_ == InstanceRole::Decode) {
+            if (plan.kind == StepKind::Decode) {
                 if (auto it = pending_handoff_tokens_.find(input.request_id); it != pending_handoff_tokens_.end()) {
                     handoff = std::move(it->second);
                     pending_handoff_tokens_.erase(it);
@@ -331,7 +347,7 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id,
             plan.new_requests.push_back({input.request_id, input.prompt_token_ids, input.max_new_tokens,
                                          input.eos_token_ids, initial_decode_token});
             dispatched_requests_.insert(input.request_id);
-            if (role_ == InstanceRole::Prefill) {
+            if (plan.kind == StepKind::Prefill) {
                 (void)request->begin_prefill();
             } else {
                 (void)request->begin_decode(handoff);
@@ -364,7 +380,7 @@ SchedulerLoad Scheduler::load() const {
     for (const auto& [id, req] : active_requests_) {
         if (req.state() == RequestState::Waiting) {
             ++out.waiting_requests;
-        } else if (req.state() != RequestState::PromptLast) {
+        } else if (role_ != InstanceRole::Prefill || req.state() != RequestState::PromptLast) {
             const auto dp = router_.domain_of(id).value_or(0);
             ++out.domain_activity[dp].first;
             out.domain_activity[dp].second += req.input().prompt_token_ids.size() + req.generated_tokens().size();
