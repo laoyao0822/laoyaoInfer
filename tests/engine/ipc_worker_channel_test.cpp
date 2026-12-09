@@ -103,6 +103,15 @@ void wire_codec_round_trips_all_message_types() {
                 {2, 2, LinearStateDelta{40, 50, false}},
             },
             .initial_decode_token = 12345,
+            .sampling = SamplingParams{0.75f, 0.9f, 40, 424242LL},
+        }, {
+            .request_id = "r1b",
+            .prompt_token_ids = {4},
+            .max_new_tokens = 2,
+            .begin = 0,
+            .end = 1,
+            .sample = true,
+            .sampling = SamplingParams{0.0f, 1.0f, 0, std::nullopt},
         }},
         .cached_requests = {{
             .request_id = "r2",

@@ -345,7 +345,7 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id,
                 }
             }
             plan.new_requests.push_back({input.request_id, input.prompt_token_ids, input.max_new_tokens,
-                                         input.eos_token_ids, initial_decode_token});
+                                         input.eos_token_ids, initial_decode_token, input.sampling});
             dispatched_requests_.insert(input.request_id);
             if (plan.kind == StepKind::Prefill) {
                 (void)request->begin_prefill();

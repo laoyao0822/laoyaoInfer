@@ -34,6 +34,7 @@ struct NewRequestMeta {
     std::vector<TokenId> eos_token_ids;
     // P->D 交接进入 Decode 首步时，P 侧末块已采样的首 token（写入 Worker 侧 last_sampled_token）。
     std::optional<TokenId> initial_decode_token = std::nullopt;
+    SamplingParams sampling = {};
 
     bool operator==(const NewRequestMeta&) const = default;
 };

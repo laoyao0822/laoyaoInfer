@@ -620,7 +620,7 @@ def _runner_greedy_sequence(
         runner.attn_backends[1].apply_deltas(
             [(slot, True, GroupSlotDelta(1, 1, FullSlotDelta(list(range(num_pages)))))]
         )
-        batch, _ = runner._build_step_batch(
+        batch, _, _ = runner._build_step_batch(
             [(NewRequestExec("P", prompt, num_new, [], 0, len(prompt), True), slot)]
         )
         prefill_logits = runner.model.compute_logits(runner._run_forward(batch))

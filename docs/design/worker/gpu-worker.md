@@ -39,5 +39,6 @@ python/laoyao_infer/
 - [GPU / 共享 DRAM 物理 KV 池](kv-pool.md)：`kv_pool/` 模块、`memfd` + `SCM_RIGHTS` 分发、`SharedPinnedBuffer` 与统一 `Layer-First` 字节池布局。
 - [Attention 与显存自治](attention-cache.md)：按模型架构拆 `attention/`、槽 0 预留、零拷贝池视图、增量同步与共享前缀（含 KDA COW）。
 - [Plan 翻译与同步执行](plan-execution.md)：`RequestSlots`、5 扁平张量、`ForwardContext`、执行模式与显式同步点。
+- [采样参数与 GPU 采样执行](sampling.md)：`SamplingParams` 校验透传、槽位驻留、无状态 `(seed, pos)` 随机数与 `laoyaoOps` 四档采样。
 - [CUDA Graph 设计](cuda-graph.md)：控制面定 bucket、两域静态缓冲分离、`AttentionBackend` 3 钩子与捕获演进。
 - [Kimi K3.1 Pro 与 laoyaoOps 接入](kimi-k3.md)：SM103 AOT 算子映射、KDA/MLA+DSA 物理池打包、Latent MXFP4 MoE 与 Block AttnRes。

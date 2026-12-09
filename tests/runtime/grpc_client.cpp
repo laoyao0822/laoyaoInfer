@@ -1,7 +1,7 @@
 // Minimal bidirectional-streaming gRPC client for RequestService::Run E2E verification & benchmarking.
 //
-// Reads one request per line from stdin (TSV):
-//   <req_id>\t<stage:prefill|decode>\t<max_new>\t<eos_csv>\t<cancel_after>\t<prompt_csv>
+// Reads one request per line from stdin (TSV, 6 or 7 fields):
+//   <req_id>\t<stage:prefill|decode>\t<max_new>\t<eos_csv>\t<cancel_after>\t<prompt_csv>[\t<temp>,<top_p>,<top_k>,<seed>]
 // Launches all requests concurrently on one shared gRPC channel and writes one TSV result line per request:
 //   <req_id>\t<finish_reason>\t<handoff:0|1>\t<ttft_ms>\t<total_ms>\t<tokens_csv>
 
@@ -15,6 +15,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -25,6 +26,13 @@ namespace {
 namespace wire = laoyao::infer::v1;
 using Clock = std::chrono::steady_clock;
 
+struct SamplingSpec {
+    std::optional<float> temperature;
+    std::optional<float> top_p;
+    std::optional<std::int32_t> top_k;
+    std::optional<std::int64_t> seed;
+};
+
 struct RequestSpec {
     std::string id;
     wire::Stage stage = wire::STAGE_PREFILL;
@@ -32,6 +40,7 @@ struct RequestSpec {
     std::vector<std::int32_t> eos_ids;
     std::size_t cancel_after = 0;
     std::vector<std::int32_t> prompt_ids;
+    std::optional<SamplingSpec> sampling;
 };
 
 struct RequestResult {
@@ -55,11 +64,11 @@ std::vector<std::int32_t> parse_csv_i32(const std::string& csv) {
     return out;
 }
 
-std::vector<std::string> split_tabs(const std::string& line) {
+std::vector<std::string> split_char(const std::string& line, char delim) {
     std::vector<std::string> fields;
     std::size_t pos = 0;
     while (true) {
-        const auto next = line.find('\t', pos);
+        const auto next = line.find(delim, pos);
         if (next == std::string::npos) {
             fields.push_back(line.substr(pos));
             break;
@@ -95,6 +104,13 @@ RequestResult run_one(const std::shared_ptr<grpc::Channel>& channel, const Reque
     submit->set_max_new_tokens(spec.max_new);
     for (std::int32_t tok : spec.eos_ids) submit->add_eos_token_ids(tok);
     for (std::int32_t tok : spec.prompt_ids) submit->add_prompt_token_ids(tok);
+    if (spec.sampling) {
+        auto* sp = submit->mutable_sampling();
+        if (spec.sampling->temperature) sp->set_temperature(*spec.sampling->temperature);
+        if (spec.sampling->top_p) sp->set_top_p(*spec.sampling->top_p);
+        if (spec.sampling->top_k) sp->set_top_k(*spec.sampling->top_k);
+        if (spec.sampling->seed) sp->set_seed(*spec.sampling->seed);
+    }
 
     const auto t0 = Clock::now();
     if (!stream->Write(cmd)) {
@@ -144,9 +160,9 @@ int main(int argc, char** argv) {
     std::string line;
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
-        const auto f = split_tabs(line);
-        if (f.size() != 6) {
-            std::cerr << "invalid TSV line (expected 6 fields, got " << f.size() << ")\n";
+        const auto f = split_char(line, '\t');
+        if (f.size() != 6 && f.size() != 7) {
+            std::cerr << "invalid TSV line (expected 6 or 7 fields, got " << f.size() << ")\n";
             return 2;
         }
         RequestSpec s;
@@ -163,6 +179,19 @@ int main(int argc, char** argv) {
         s.eos_ids = parse_csv_i32(f[3]);
         s.cancel_after = std::stoull(f[4]);
         s.prompt_ids = parse_csv_i32(f[5]);
+        if (f.size() == 7 && !f[6].empty()) {
+            const auto sp = split_char(f[6], ',');
+            if (sp.size() != 4) {
+                std::cerr << "invalid sampling field (expected temp,top_p,top_k,seed)\n";
+                return 2;
+            }
+            SamplingSpec spec;
+            if (!sp[0].empty()) spec.temperature = std::stof(sp[0]);
+            if (!sp[1].empty()) spec.top_p = std::stof(sp[1]);
+            if (!sp[2].empty()) spec.top_k = std::stoi(sp[2]);
+            if (!sp[3].empty()) spec.seed = std::stoll(sp[3]);
+            s.sampling = spec;
+        }
         specs.push_back(std::move(s));
     }
 

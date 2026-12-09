@@ -43,6 +43,14 @@ bool decode_submit(const wire::SubmitRequest& src, GatewayRequest& dst) {
         if (mode == RemoteKVHint::Mode::RequestHandoff && rk.export_id().empty()) return false;
         dst.remote_kv = RemoteKVHint{rk.source_address(), rk.export_id(), mode};
     }
+    if (src.has_sampling()) {
+        const auto& sp = src.sampling();
+        if (sp.has_temperature()) dst.sampling.temperature = sp.temperature();
+        if (sp.has_top_p()) dst.sampling.top_p = sp.top_p();
+        if (sp.has_top_k()) dst.sampling.top_k = sp.top_k();
+        if (sp.has_seed()) dst.sampling.seed = sp.seed();
+    }
+    if (!is_valid_sampling_params(dst.sampling)) return false;
     return true;
 }
 

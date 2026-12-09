@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -31,6 +32,21 @@ struct HandoffMeta {
     std::string export_id;
 };
 
+struct SamplingParams {
+    float temperature = 0.0f;  // 0.0 表示 Greedy；须有限且 >= 0。
+    float top_p = 1.0f;        // 须有限且在 (0, 1]。
+    std::int32_t top_k = 0;    // 0 表示关闭；须 >= 0。
+    std::optional<std::int64_t> seed = std::nullopt;
+
+    bool operator==(const SamplingParams&) const = default;
+};
+
+[[nodiscard]] inline bool is_valid_sampling_params(const SamplingParams& p) noexcept {
+    return std::isfinite(p.temperature) && p.temperature >= 0.0f &&
+           std::isfinite(p.top_p) && p.top_p > 0.0f && p.top_p <= 1.0f &&
+           p.top_k >= 0;
+}
+
 struct GatewayRequest {
     enum class Stage { Prefill, Decode };
 
@@ -43,6 +59,7 @@ struct GatewayRequest {
     std::chrono::steady_clock::time_point received_at = std::chrono::steady_clock::time_point::min();
     // 可选跨实例 KV 源提示（未开启跨实例传输时为空）。
     std::optional<RemoteKVHint> remote_kv;
+    SamplingParams sampling = {};
 };
 
 struct CancelRequest {

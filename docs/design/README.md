@@ -39,6 +39,7 @@ flowchart TD
 | | [kv-pool.md](worker/kv-pool.md) | GPU/共享 DRAM 物理池、C++ `memfd` + `SCM_RIGHTS` 分发与统一 `Layer-First` 字节池布局 |
 | | [attention-cache.md](worker/attention-cache.md) | 按模型架构拆 `attention/`、零拷贝池视图、块表/状态表与共享前缀 |
 | | [plan-execution.md](worker/plan-execution.md) | `RequestSlots`、5 扁平张量、`ForwardContext` 与 `ExecutionPlan` 显式同步 |
+| | [sampling.md](worker/sampling.md) | `SamplingParams` 透传校验、槽位驻留、无状态 `(seed, pos)` 随机数与 `laoyaoOps` 四档采样 |
 | | [cuda-graph.md](worker/cuda-graph.md) | 控制面定 bucket、两域静态缓冲分离、`AttentionBackend` 3 钩子与降序捕获 |
 | | [kimi-k3.md](worker/kimi-k3.md) | Kimi K3.1 Pro 与 `laoyaoOps`（SM103 AOT）接入设计：KDA/MLA+DSA 池布局、Latent MXFP4 MoE 与 Block AttnRes |
 | **kv_manager** | [kv-cache.md](kv_manager/kv-cache.md) | 本地 KV Cache 总体分层、对外 6 个接口与主链路 |

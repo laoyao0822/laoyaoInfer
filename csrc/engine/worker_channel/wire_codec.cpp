@@ -1,5 +1,6 @@
 #include "engine/worker_channel/wire_codec.h"
 
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -29,12 +30,15 @@ public:
     }
 
     void i32(std::int32_t v) { u32(static_cast<std::uint32_t>(v)); }
+    void f32(float v) { u32(std::bit_cast<std::uint32_t>(v)); }
 
     void u64(std::uint64_t v) {
         const auto pos = buf_.size();
         buf_.resize(pos + 8);
         for (int i = 0; i < 8; ++i) buf_[pos + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu);
     }
+
+    void i64(std::int64_t v) { u64(static_cast<std::uint64_t>(v)); }
 
     void count(std::size_t n) {
         if (n > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("wire vector exceeds u32");
@@ -51,6 +55,11 @@ public:
     void opt_u64(const std::optional<std::uint64_t>& v) {
         flag(v.has_value());
         if (v) u64(*v);
+    }
+
+    void opt_i64(const std::optional<std::int64_t>& v) {
+        flag(v.has_value());
+        if (v) i64(*v);
     }
 
     void i32_vec(const std::vector<std::int32_t>& vec) {
@@ -104,6 +113,7 @@ public:
     }
 
     [[nodiscard]] std::int32_t i32() { return static_cast<std::int32_t>(u32()); }
+    [[nodiscard]] float f32() { return std::bit_cast<float>(u32()); }
 
     [[nodiscard]] std::uint64_t u64() {
         require(8);
@@ -114,6 +124,8 @@ public:
         pos_ += 8;
         return v;
     }
+
+    [[nodiscard]] std::int64_t i64() { return static_cast<std::int64_t>(u64()); }
 
     [[nodiscard]] std::string str() {
         const auto len = static_cast<std::size_t>(u32());
@@ -126,6 +138,11 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> opt_u64() {
         if (!flag()) return std::nullopt;
         return u64();
+    }
+
+    [[nodiscard]] std::optional<std::int64_t> opt_i64() {
+        if (!flag()) return std::nullopt;
+        return i64();
     }
 
     [[nodiscard]] std::vector<std::int32_t> i32_vec() {
@@ -298,6 +315,10 @@ std::vector<std::uint8_t> encode_execution_plan(const ExecutionPlan& plan) {
         write_slot_deltas(w, req.slots);
         w.flag(req.initial_decode_token.has_value());
         if (req.initial_decode_token) w.i32(*req.initial_decode_token);
+        w.f32(req.sampling.temperature);
+        w.f32(req.sampling.top_p);
+        w.i32(req.sampling.top_k);
+        w.opt_i64(req.sampling.seed);
     }
     w.count(plan.cached_requests.size());
     for (const auto& req : plan.cached_requests) {
@@ -503,6 +524,10 @@ ExecutionPlan decode_execution_plan(std::span<const std::uint8_t> payload) {
         req.sample = r.flag();
         req.slots = read_slot_deltas(r);
         if (r.flag()) req.initial_decode_token = r.i32();
+        req.sampling.temperature = r.f32();
+        req.sampling.top_p = r.f32();
+        req.sampling.top_k = r.i32();
+        req.sampling.seed = r.opt_i64();
         plan.new_requests.push_back(std::move(req));
     }
 

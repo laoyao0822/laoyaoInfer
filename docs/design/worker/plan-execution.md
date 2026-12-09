@@ -34,5 +34,5 @@
   - `pp_meta`：跨 stage P2P 收发 rank 与精确 `transfer_num_tokens`（省掉控制头握手）。
 - **单步内全部显式同步点**：
   1. **前向 GPU 异步入流**：按配置触发 TP `AllReduce`、CP 通信（仅 `active_cp_size > 1`）、MoE EP `All-to-All`（含 `Dummy` 卡）、PP P2P 收发；
-  2. **采样后跨 TP 写回（仅末 PP stage）**：`Sampler` 采出 `sampled_tokens` → `TP > 1` 时做 1 次微秒级 GPU NCCL `broadcast` → 全部 TP rank 原地写 `last_sampled_token[req_slot]`（天然支撑 `max_in_flight_steps = 2` 双步重叠）；
+  2. **采样后跨 TP 写回（仅末 PP stage）**：`Sampler` 仅在 `output_rank` 执行 `laoyaoOps` 四档采样（细节见 [采样参数与 GPU 采样执行](sampling.md)）→ `TP > 1` 时做 1 次微秒级 GPU NCCL `broadcast` → 全部 TP rank 原地写 `last_sampled_token[req_slot]`（天然支撑 `max_in_flight_steps = 2` 双步重叠）；
   3. **唯一一次 D2H 回包（仅 `output_rank`）**：拷回几十字节新 token 封装 `WorkerOutput` 发回 C++ `Engine`（后续可放独立 `copy_stream` 与下一步前向重叠）。[Python GPU Worker 总览](gpu-worker.md) · [CUDA Graph 设计](cuda-graph.md)

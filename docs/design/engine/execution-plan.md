@@ -18,7 +18,7 @@
 
 `KVManager` 仅在 `RequestKV` 中维护权威当前块表，不跟踪各 rank 同步进度；`StepPlanPipeline`（`csrc/engine/planner/`）按三阶段顺序调用已挂载的 `StepPlanner`，由 `KvDeltaPlanner` 提取 KV 增量、`KvTransferPlanner` 翻译本地池间搬运、可选 `CudaGraphPlanner` 决策执行形态，最终冻结为每 rank 的 `ExecutionPlan`：[StepPlanPipeline](step-plan-pipeline.md) · [KvDeltaPlanner](kv-delta-planner.md) · [KvTransferPlanner](kv-transfer-planner.md) · [CudaGraphPlanner](cuda-graph-planner.md) · [请求账本](../kv_manager/request-kv.md) · [StepPlan 与在途追踪](../scheduler/step-plan.md)
 
-1. **首次入场（`new_requests`）**：该 rank 尚未见过该 `request_id`，下发完整初态（`prompt_token_ids`、生成与采样参数、本 rank 所属池的完整初始本地页号列表及 `[begin, end)` / `sample`）。
+1. **首次入场（`new_requests`）**：该 rank 尚未见过该 `request_id`，下发完整初态（`prompt_token_ids`、生成与采样参数、本 rank 所属池的完整初始本地页号列表及 `[begin, end)` / `sample`，采样透传边界见 [采样参数与 GPU 采样执行](../worker/sampling.md)）。
 2. **续步增量（`cached_requests`）**：仅对比上次游标提取新增部分：
    - **Full**：仅追加新分配的本地页号 delta（`SlotDeltaPayload` 保持 `std::variant` 开放扩展，为未来 Decode Sparse Offload 混用 HBM/DRAM 页与原地迁址预留变体槽位，当前暂不实现）；
    - **SWA**：追加新页号 delta 并同步裁剪后的窗口起点 `slot_base`；

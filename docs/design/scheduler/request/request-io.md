@@ -3,7 +3,7 @@
 > **这篇文档讲什么**：Gateway 与单个推理实例之间如何通过 gRPC 双向流收发请求与流式输出，以及收发线程与调度线程的队列边界。  
 > **核心设计**：独立 `RequestServer` 线程负责 gRPC 异步网络 I/O，通过 `RequestIO` 的入站/出站双 FIFO 队列与控制线程解耦，并支持唤醒回调避免忙等。
 
-Gateway 在提交前完成 tokenize 并选定实例，通过明文 gRPC 双向流 `Run` 提交 `prompt_token_ids`、生成参数与 `entry_stage`（实例启动参数 `role` 决定 Prefill / Decode 身份）。[网络协议](../../../../csrc/scheduler/request/request_io/server/request_service.proto)
+Gateway 在提交前完成 tokenize 并选定实例，通过明文 gRPC 双向流 `Run` 提交 `prompt_token_ids`、生成与采样参数（校验规则见 [采样参数与 GPU 采样执行](../../worker/sampling.md)）与 `entry_stage`（实例启动参数 `role` 决定 Prefill / Decode / Hybrid 身份）。[网络协议](../../../../csrc/scheduler/request/request_io/server/request_service.proto)
 
 每个实例创建一个 `RequestServer`，各请求流共用监听端点，通过 `RequestIO` 两条按需增长的 FIFO 队列与控制线程通信（流量控制由 Gateway 负责）：
 

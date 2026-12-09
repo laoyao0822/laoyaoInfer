@@ -10,6 +10,7 @@
 #include <chrono>
 #include <deque>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <semaphore>
 #include <string>
@@ -175,10 +176,63 @@ void instance_shutdown_delivers_final_cancels() {
     CHECK(fresh_instance.io.take_for_step(0).empty());
 }
 
+void sampling_params_decode_defaults_and_reject_invalid() {
+    Instance instance;
+
+    auto send = [&](const std::string& id, auto configure) {
+        auto ctx = std::make_unique<grpc::ClientContext>();
+        ctx->set_deadline(std::chrono::system_clock::now() + 10s);
+        auto stream = instance.gateway->Run(ctx.get());
+        wire::RequestCommand cmd;
+        auto* req = cmd.mutable_submit();
+        req->set_request_id(id);
+        req->add_prompt_token_ids(1);
+        req->set_max_new_tokens(4);
+        req->set_entry_stage(wire::STAGE_PREFILL);
+        configure(*req);
+        CHECK(stream->Write(cmd));
+        return std::pair{std::move(ctx), std::move(stream)};
+    };
+    auto check_valid = [&](const std::string& id, const SamplingParams& expected, auto configure) {
+        auto [ctx, s] = send(id, configure);
+        CHECK(instance.next<GatewayRequest>().sampling == expected);
+        instance.io.enqueue_output({id, {7}, FinishReason::Length});
+        wire::RequestEvent ev;
+        CHECK(s->Read(&ev) && !s->Read(&ev) && s->Finish().ok());
+    };
+    auto check_invalid = [&](const std::string& id, auto configure) {
+        auto [ctx, s] = send(id, configure);
+        wire::RequestEvent ev;
+        CHECK(!s->Read(&ev) && s->Finish().error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    };
+
+    check_valid("sp-default", {0.0f, 1.0f, 0, std::nullopt}, [](wire::SubmitRequest&) {});
+    check_valid("sp-partial", {0.7f, 1.0f, 0, std::nullopt},
+                [](wire::SubmitRequest& r) { r.mutable_sampling()->set_temperature(0.7f); });
+    check_valid("sp-full", {0.8f, 0.9f, 40, -123456789LL}, [](wire::SubmitRequest& r) {
+        auto* sp = r.mutable_sampling();
+        sp->set_temperature(0.8f);
+        sp->set_top_p(0.9f);
+        sp->set_top_k(40);
+        sp->set_seed(-123456789LL);
+    });
+
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    const float inf_f = std::numeric_limits<float>::infinity();
+    check_invalid("bad-t-neg", [](wire::SubmitRequest& r) { r.mutable_sampling()->set_temperature(-0.1f); });
+    check_invalid("bad-t-nan", [&](wire::SubmitRequest& r) { r.mutable_sampling()->set_temperature(nan_f); });
+    check_invalid("bad-t-inf", [&](wire::SubmitRequest& r) { r.mutable_sampling()->set_temperature(inf_f); });
+    check_invalid("bad-p-zero", [](wire::SubmitRequest& r) { r.mutable_sampling()->set_top_p(0.0f); });
+    check_invalid("bad-p-hi", [](wire::SubmitRequest& r) { r.mutable_sampling()->set_top_p(1.01f); });
+    check_invalid("bad-p-nan", [&](wire::SubmitRequest& r) { r.mutable_sampling()->set_top_p(nan_f); });
+    check_invalid("bad-k-neg", [](wire::SubmitRequest& r) { r.mutable_sampling()->set_top_k(-1); });
+}
+
 }  // namespace
 
 int main() {
     routes_outputs_and_preserves_cancel_order();
     disconnect_keeps_id_until_terminal_output();
     instance_shutdown_delivers_final_cancels();
+    sampling_params_decode_defaults_and_reject_invalid();
 }

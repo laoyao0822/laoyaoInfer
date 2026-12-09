@@ -147,6 +147,14 @@ class GroupSlotDelta:
 
 
 @dataclass
+class SamplingParams:
+    temperature: float = 0.0
+    top_p: float = 1.0
+    top_k: int = 0
+    seed: Optional[int] = None
+
+
+@dataclass
 class NewRequestExec:
     request_id: str = ""
     prompt_token_ids: list[int] = field(default_factory=list)
@@ -157,6 +165,7 @@ class NewRequestExec:
     sample: bool = False
     slots: list[GroupSlotDelta] = field(default_factory=list)
     initial_decode_token: Optional[int] = None
+    sampling: SamplingParams = field(default_factory=SamplingParams)
 
 
 @dataclass
@@ -315,14 +324,29 @@ class _Reader:
         self._pos += 4
         return val
 
+    def f32(self) -> float:
+        self._require(4)
+        (val,) = struct.unpack_from("<f", self._buf, self._pos)
+        self._pos += 4
+        return val
+
     def u64(self) -> int:
         self._require(8)
         (val,) = struct.unpack_from("<Q", self._buf, self._pos)
         self._pos += 8
         return val
 
+    def i64(self) -> int:
+        self._require(8)
+        (val,) = struct.unpack_from("<q", self._buf, self._pos)
+        self._pos += 8
+        return val
+
     def opt_u64(self) -> Optional[int]:
         return self.u64() if self.flag() else None
+
+    def opt_i64(self) -> Optional[int]:
+        return self.i64() if self.flag() else None
 
     def b(self) -> bytes:
         n = self.u32()
@@ -463,6 +487,12 @@ def decode_execution_plan(payload: bytes | memoryview) -> ExecutionPlan:
                 sample=r.flag(),
                 slots=_read_slot_deltas(r),
                 initial_decode_token=r.i32() if r.flag() else None,
+                sampling=SamplingParams(
+                    temperature=r.f32(),
+                    top_p=r.f32(),
+                    top_k=r.i32(),
+                    seed=r.opt_i64(),
+                ),
             )
         )
 

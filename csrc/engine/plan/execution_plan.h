@@ -46,6 +46,7 @@ struct NewRequestExec {
     bool sample = false;
     std::vector<GroupSlotDelta> slots = {};
     std::optional<TokenId> initial_decode_token = std::nullopt;
+    SamplingParams sampling = {};
 
     bool operator==(const NewRequestExec&) const = default;
 };

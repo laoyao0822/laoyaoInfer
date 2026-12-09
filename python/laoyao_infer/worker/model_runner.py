@@ -26,7 +26,7 @@ from laoyao_infer.ipc.wire_codec import (
 )
 from laoyao_infer.kv_pool import GroupPoolSpec, KVPoolStore
 from laoyao_infer.layers.latent_moe import LatentMoE
-from laoyao_infer.layers.sampler import GreedySampler
+from laoyao_infer.layers.sampler import Sampler
 from laoyao_infer.models.registry import build_model, load_model_config, resolve_dtype
 from laoyao_infer.weights.weight_loader import iter_safetensors_weights
 from laoyao_infer.worker.cuda_graph_runner import (
@@ -97,7 +97,7 @@ class ModelRunner:
         self._ep_symm_buffers: list[Any] = []
         self._init_ep_buffers()
 
-        self.sampler = GreedySampler()
+        self.sampler = Sampler()
         self.request_slots = RequestSlots(config.max_reqs, self.device)
         self._dummy_batch = StepBatch(
             input_ids=torch.zeros((1,), dtype=torch.long, device=self.device),
@@ -328,13 +328,14 @@ class ModelRunner:
 
     def _build_step_batch(
         self, items: list[tuple[Union[NewRequestExec, CachedRequestExec], int]]
-    ) -> tuple[StepBatch, list[int]]:
+    ) -> tuple[StepBatch, list[int], list[int]]:
         req_slots_cpu: list[int] = []
         q_lens_cpu: list[int] = []
         seq_lens_cpu: list[int] = []
         cu_seqlens_cpu: list[int] = [0]
         logits_indices_cpu: list[int] = []
         sampled_req_slots: list[int] = []
+        sampled_positions: list[int] = []
 
         pure_decode = True
         for req, slot in items:
@@ -362,6 +363,7 @@ class ModelRunner:
             if req.sample:
                 logits_indices_cpu.append(cu_seqlens_cpu[-1] - 1)
                 sampled_req_slots.append(slot)
+                sampled_positions.append(req.end)
 
         req_slots_t = torch.tensor(req_slots_cpu, dtype=torch.int32, device=self.device)
         cu_seqlens_t = torch.tensor(cu_seqlens_cpu, dtype=torch.int32, device=self.device)
@@ -407,7 +409,7 @@ class ModelRunner:
             req_slots_cpu=req_slots_cpu,
             is_decode=pure_decode,
         )
-        return batch, sampled_req_slots
+        return batch, sampled_req_slots, sampled_positions
 
     @torch.inference_mode()
     def execute_plan(self, plan: ExecutionPlan) -> Optional[WorkerOutput]:
@@ -443,7 +445,10 @@ class ModelRunner:
 
         for req in plan.new_requests:
             slot = self.request_slots.add_request(
-                req.request_id, req.prompt_token_ids, initial_decode_token=req.initial_decode_token
+                req.request_id,
+                req.prompt_token_ids,
+                initial_decode_token=req.initial_decode_token,
+                sampling=req.sampling,
             )
             items.append((req, slot))
             for delta in req.slots:
@@ -465,7 +470,7 @@ class ModelRunner:
             return None
 
         # 4. 翻译为 5 个通用扁平张量，按控制面决策走 Full CUDA Graph 回放或 Eager 前向。
-        batch, sampled_req_slots = self._build_step_batch(items)
+        batch, sampled_req_slots, sampled_positions = self._build_step_batch(items)
         if use_graph:
             assert plan.graph_meta is not None and self.cuda_graph_runner is not None
             if not batch.is_decode:
@@ -481,7 +486,12 @@ class ModelRunner:
         if sampled_req_slots:
             sampled_hidden = hidden_states.index_select(0, batch.logits_indices)
             logits = self.model.compute_logits(sampled_hidden)
-            sampled_tokens_gpu = self.sampler(logits, output_rank=self.output_rank)
+            sampling_meta = (
+                self.request_slots.sampling_metadata(sampled_req_slots, sampled_positions)
+                if self.rank == self.output_rank
+                else None
+            )
+            sampled_tokens_gpu = self.sampler(logits, output_rank=self.output_rank, meta=sampling_meta)
             self.request_slots.update_sampled_tokens(sampled_req_slots, sampled_tokens_gpu)
 
         # 6. 跨实例 KV 传输启用时确保本卡写入的 KV 在前向返回前对 RDMA 可见（output_rank 有采样时由 tolist 隐式同步）。
