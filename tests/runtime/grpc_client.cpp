@@ -2,8 +2,9 @@
 //
 // Reads one request per line from stdin (TSV, 6 or 7 fields):
 //   <req_id>\t<stage:prefill|decode>\t<max_new>\t<eos_csv>\t<cancel_after>\t<prompt_csv>[\t<temp>,<top_p>,<top_k>,<seed>]
-// Launches all requests concurrently on one shared gRPC channel and writes one TSV result line per request:
-//   <req_id>\t<finish_reason>\t<handoff:0|1>\t<ttft_ms>\t<total_ms>\t<tokens_csv>
+// Launches all requests concurrently on one shared gRPC channel (optional 2nd CLI arg <decode_addr> enables P->D handoff)
+// and writes one TSV result line per request:
+//   <req_id>\t<finish_reason>\t<handoff:0|1>\t<ttft_ms>\t<total_ms>\t<tokens_csv>[\t<d_first_tok_ms>]
 
 #include "request_service.grpc.pb.h"
 
@@ -47,8 +48,11 @@ struct RequestResult {
     std::string id;
     std::string reason = "NONE";
     bool handoff = false;
+    std::string handoff_source;
+    std::string handoff_export_id;
     double ttft_ms = -1.0;
     double total_ms = 0.0;
+    double d_first_tok_ms = -1.0;
     std::vector<std::int32_t> tokens;
     std::string error;
 };
@@ -89,7 +93,8 @@ std::string reason_name(wire::FinishReason r) {
     }
 }
 
-RequestResult run_one(const std::shared_ptr<grpc::Channel>& channel, const RequestSpec& spec) {
+RequestResult run_one(const std::shared_ptr<grpc::Channel>& channel, const RequestSpec& spec,
+                      const std::string& remote_src = "", const std::string& remote_export = "") {
     RequestResult res;
     res.id = spec.id;
 
@@ -104,6 +109,12 @@ RequestResult run_one(const std::shared_ptr<grpc::Channel>& channel, const Reque
     submit->set_max_new_tokens(spec.max_new);
     for (std::int32_t tok : spec.eos_ids) submit->add_eos_token_ids(tok);
     for (std::int32_t tok : spec.prompt_ids) submit->add_prompt_token_ids(tok);
+    if (!remote_src.empty()) {
+        auto* rk = submit->mutable_remote_kv();
+        rk->set_source_address(remote_src);
+        rk->set_export_id(remote_export);
+        rk->set_mode(wire::RemoteKVHint::MODE_REQUEST_HANDOFF);
+    }
     if (spec.sampling) {
         auto* sp = submit->mutable_sampling();
         if (spec.sampling->temperature) sp->set_temperature(*spec.sampling->temperature);
@@ -137,7 +148,11 @@ RequestResult run_one(const std::shared_ptr<grpc::Channel>& channel, const Reque
             }
         }
         if (ev.has_finish_reason()) res.reason = reason_name(ev.finish_reason());
-        if (ev.has_handoff_complete()) res.handoff = true;
+        if (ev.has_handoff_complete()) {
+            res.handoff = true;
+            res.handoff_source = ev.handoff_complete().source_address();
+            res.handoff_export_id = ev.handoff_complete().export_id();
+        }
     }
 
     const auto status = stream->Finish();
@@ -151,10 +166,11 @@ RequestResult run_one(const std::shared_ptr<grpc::Channel>& channel, const Reque
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::cerr << "usage: " << argv[0] << " <host:port>\n";
+    if (argc != 2 && argc != 3) {
+        std::cerr << "usage: " << argv[0] << " <host:port> [<decode_host:port>]\n";
         return 2;
     }
+    const bool pd_mode = (argc == 3);
 
     std::vector<RequestSpec> specs;
     std::string line;
@@ -196,11 +212,35 @@ int main(int argc, char** argv) {
     }
 
     auto channel = grpc::CreateChannel(argv[1], grpc::InsecureChannelCredentials());
+    auto decode_channel = pd_mode ? grpc::CreateChannel(argv[2], grpc::InsecureChannelCredentials()) : nullptr;
     std::vector<RequestResult> results(specs.size());
     std::vector<std::thread> threads;
     threads.reserve(specs.size());
     for (std::size_t i = 0; i < specs.size(); ++i) {
-        threads.emplace_back([&, i] { results[i] = run_one(channel, specs[i]); });
+        threads.emplace_back([&, i] {
+            if (!pd_mode || specs[i].stage != wire::STAGE_PREFILL) {
+                results[i] = run_one(channel, specs[i]);
+                return;
+            }
+            const auto t0 = Clock::now();
+            RequestSpec p_spec = specs[i];
+            p_spec.cancel_after = 0;
+            auto p_res = run_one(channel, p_spec);
+            if (!p_res.error.empty() || !p_res.handoff) {
+                results[i] = std::move(p_res);
+                return;
+            }
+            RequestSpec d_spec = specs[i];
+            d_spec.stage = wire::STAGE_DECODE;
+            if (d_spec.cancel_after > p_res.tokens.size()) d_spec.cancel_after -= p_res.tokens.size();
+            auto d_res = run_one(decode_channel, d_spec, p_res.handoff_source, p_res.handoff_export_id);
+            p_res.d_first_tok_ms = d_res.ttft_ms;
+            p_res.tokens.insert(p_res.tokens.end(), d_res.tokens.begin(), d_res.tokens.end());
+            p_res.reason = d_res.reason;
+            p_res.error = d_res.error;
+            p_res.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            results[i] = std::move(p_res);
+        });
     }
     for (auto& t : threads) t.join();
 
@@ -218,6 +258,7 @@ int main(int argc, char** argv) {
             if (i > 0) std::cout << ',';
             std::cout << r.tokens[i];
         }
+        if (pd_mode) std::cout << '\t' << r.d_first_tok_ms;
         std::cout << '\n';
     }
     return failed ? 1 : 0;
