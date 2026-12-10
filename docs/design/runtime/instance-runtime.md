@@ -23,8 +23,8 @@ flowchart LR
 控制线程采用**先清标记、再推进、无活才睡**的循环顺序：
 
 1. 调用 `clear()` 清空上一轮的唤醒标记；
-2. 消费已返回的 `StepResult`（接入 `Engine` 后），再调用 `Scheduler::step()`；
-3. 若产出新的 `StepPlan` 则异步提交并直接进入下一轮；否则调用 `wait()` 挂起，直到任意外部事件触发 `notify()` 或 `stop()`。
+2. 消费已返回的 `StepResult`（`Engine::poll_result()` → `Scheduler::apply_result()`，统一承接计算步回包与 `step_id = nullopt` 的纯搬运收齐回执），再调用 `Scheduler::step()`；
+3. 若产出新的 `StepPlan` 则异步提交并直接进入下一轮；当无在途计算步但仍有待清理退场请求或残留跨步异步搬运（`in_flight_step_count() == 0 && in_flight_migration_count() > 0`）时，调用一次 `Engine::submit_cleanup()`（允许 `finished_ids` 为空）通知各 Worker 排空并回传 `WorkerOutput(step_id = nullopt, ...)`；均无活可干时调用 `wait()` 挂起，直到任意外部事件触发 `notify()` 或 `stop()`。
 
 只要外部线程在 `clear()` 之后调用 `notify()`，粘性标记会保证 `wait()` 立即返回，不会丢失唤醒；空闲期间控制线程挂起零空转。
 

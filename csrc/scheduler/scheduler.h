@@ -60,8 +60,7 @@ private:
                               std::vector<std::shared_ptr<const MigrationLease>>& promotions,
                               std::unordered_map<std::string, std::size_t>& admitted_waiting_ready);
     void commit_plan_requests(StepPlan& plan, const std::unordered_map<std::string, std::size_t>& admitted_waiting_ready);
-    void settle_migrations(std::vector<std::shared_ptr<const MigrationLease>> leases,
-                           std::span<const TransferResult> results);
+    void settle_migrations(std::span<const TransferResult> results);
     void confirm_kv(const ActiveRequest& request, std::size_t confirmed_end, bool is_terminal);
 
     RequestIO& request_io_;

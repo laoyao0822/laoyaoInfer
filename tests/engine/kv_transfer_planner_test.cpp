@@ -395,7 +395,14 @@ void scheduler_engine_cross_dp_demote_to_promote_closed_loop() {
     ch->set_dispatch_handler([&](std::span<const ExecutionPlan> plans) {
         for (const auto& p : plans) {
             captured[p.rank].insert(captured[p.rank].end(), p.transfers.begin(), p.transfers.end());
-            if (!topo.is_output_rank(p.rank)) continue;
+            if (!topo.is_output_rank(p.rank)) {
+                if (!p.transfers.empty()) {
+                    WorkerOutput ack{.step_id = std::nullopt, .rank = p.rank};
+                    for (const auto& x : p.transfers) ack.completed_transfers.push_back({x.transfer_id, true});
+                    ch->push_output(std::move(ack));
+                }
+                continue;
+            }
             WorkerOutput out{.step_id = p.step_id, .rank = p.rank};
             for (const auto& req : p.new_requests) out.items.push_back({req.request_id, req.end, {77}, false});
             for (const auto& x : p.transfers) out.completed_transfers.push_back({x.transfer_id, true});
@@ -464,6 +471,142 @@ void scheduler_engine_cross_dp_demote_to_promote_closed_loop() {
     CHECK(monitor.metrics_snapshot()->dram_promote_pages_total == 2);
 }
 
+// 6. 验证 TP=2 分片池跨步非阻塞 Demote、多 rank 计数收齐、Promote 请求先退场后异步回执保活，以及空闲崩溃排空。
+void async_cross_step_sharded_demote_and_late_promote_ack() {
+    const ParallelTopology topo({.tp_size = 2});
+    const std::vector<CacheGroupSpec> groups{{CacheGroupKind::Full}};
+    // tp_shared=false：每卡独立分片 DRAM，Demote 与 Promote 均需 rank 0 与 rank 1 全员确认归零。
+    const std::vector<WorkerSpec> specs{
+        {0, 4, groups, {{0, 4, {0}, PoolTier::DeviceHBM, false}, {1, 8, {0}, PoolTier::HostDRAM, false}}},
+        {1, 4, groups, {{0, 4, {0}, PoolTier::DeviceHBM, false}, {1, 8, {0}, PoolTier::HostDRAM, false}}},
+    };
+
+    std::vector<std::uint64_t> deferred_r0;
+    std::vector<std::uint64_t> deferred_r1;
+    bool defer_acks = false;
+    auto ch_ptr = std::make_unique<InProcessWorkerChannel>(specs);
+    auto* ch = ch_ptr.get();
+    ch->set_dispatch_handler([&](std::span<const ExecutionPlan> plans) {
+        for (const auto& p : plans) {
+            if (defer_acks) {
+                for (const auto& x : p.transfers) {
+                    (p.rank == 0 ? deferred_r0 : deferred_r1).push_back(x.transfer_id);
+                }
+            }
+            if (!topo.is_output_rank(p.rank)) {
+                if (!defer_acks && !p.transfers.empty()) {
+                    WorkerOutput ack{.step_id = std::nullopt, .rank = p.rank};
+                    for (const auto& x : p.transfers) ack.completed_transfers.push_back({x.transfer_id, true});
+                    ch->push_output(std::move(ack));
+                }
+                continue;
+            }
+            if (p.kind == ExecutionKind::Cleanup && p.transfers.empty()) continue;
+            WorkerOutput out{.step_id = p.step_id, .rank = p.rank};
+            for (const auto& req : p.new_requests) out.items.push_back({req.request_id, req.end, {42}, false});
+            if (!defer_acks) {
+                for (const auto& x : p.transfers) out.completed_transfers.push_back({x.transfer_id, true});
+            }
+            ch->push_output(std::move(out));
+        }
+    });
+
+    InstanceMonitor monitor(1, true);
+    Engine engine(topo, std::move(ch_ptr), "tp2-async-xfer", {}, &monitor);
+    auto layout = engine.start();
+    WatermarkConfig wm{.hbm_high_watermark = 0.25, .hbm_low_watermark = 0.0, .max_demote_per_step = 2};
+    layout.policy_factory = [wm] { return make_watermark_lru_policy(wm); };
+    KVManager kv(std::move(layout), &monitor);
+
+    RequestIO io;
+    Scheduler scheduler(io, {.max_in_flight_steps = 2}, InstanceRole::Prefill, &kv, &monitor, 1, true);
+
+    // 6a. 预热 2 页进 HBM。
+    const auto p8 = make_tokens(5000, 8);
+    CHECK(io.try_submit(GatewayRequest{"seed", p8, 4, {}}));
+    const auto s1 = scheduler.step();
+    CHECK(s1.has_value());
+    engine.submit(*s1, kv);
+    scheduler.apply_result(*engine.poll_result());
+    CHECK(kv.capacities()[0].used() == 2 && kv.capacities()[1].used() == 0);
+
+    // 6b. 触发跨步非阻塞 Demote：计算步立即返回（completed_transfers 为空），租约跨步留存。
+    defer_acks = true;
+    const auto s2 = scheduler.step();
+    CHECK(s2 && s2->items.empty() && s2->migrations.size() == 2);
+    engine.submit(*s2, kv);
+    const auto r2 = engine.poll_result();
+    CHECK(r2 && r2->step_id == s2->step_id && r2->completed_transfers.empty());
+    scheduler.apply_result(*r2);
+    CHECK(scheduler.in_flight_step_count() == 0 && scheduler.in_flight_migration_count() == 2);
+    CHECK(deferred_r0.size() == 2 && deferred_r1.size() == 2);
+
+    // 6c. 仅 rank 0 回报 -> 仍在等 rank 1，尚未结算；rank 1 发 step_id=nullopt 纯搬运回执 -> 立即归零结算！
+    WorkerOutput r0_ack{.step_id = std::nullopt, .rank = 0};
+    for (const auto id : deferred_r0) r0_ack.completed_transfers.push_back({id, true});
+    ch->push_output(std::move(r0_ack));
+    CHECK(!engine.poll_result().has_value());
+    CHECK(scheduler.in_flight_migration_count() == 2);
+
+    WorkerOutput r1_ack{.step_id = std::nullopt, .rank = 1};
+    for (const auto id : deferred_r1) r1_ack.completed_transfers.push_back({id, true});
+    ch->push_output(std::move(r1_ack));
+    const auto xfer_done = engine.poll_result();
+    CHECK(xfer_done && !xfer_done->step_id.has_value() && xfer_done->items.empty() &&
+          xfer_done->completed_transfers.size() == 2);
+    scheduler.apply_result(*xfer_done);
+    CHECK(scheduler.in_flight_migration_count() == 0);
+    // 2 页 HBM 已释放，2 页分片 DRAM 已落账（Pool 0 HBM = 0, Pool 1 DRAM = 2）。
+    CHECK(kv.capacities().size() == 2 && kv.capacities()[0].used() == 0 && kv.capacities()[1].used() == 2);
+
+    // 6d. 命中 DRAM Promote：请求在 rank 1 迟到回执前已算完并退场释放，验证 Promote 租约独立引用保活 dst_pages 不悬空！
+    deferred_r0.clear();
+    deferred_r1.clear();
+    const auto p12 = make_tokens(5000, 12);
+    CHECK(io.try_submit(GatewayRequest{"late-promote", p12, 4, {}}));
+    const auto s3 = scheduler.step();
+    CHECK(s3 && s3->items.size() == 1 && s3->items[0].begin == 8 && s3->migrations.size() == 2);
+    engine.submit(*s3, kv);
+    const auto r3 = engine.poll_result();
+    CHECK(r3 && r3->step_id == s3->step_id && r3->completed_transfers.empty());
+    scheduler.apply_result(*r3);
+    // 下一轮 step() 立即退场释放 "late-promote"（此时 Promote 尚未结算！）。
+    CHECK(!scheduler.step().has_value());
+    CHECK(scheduler.active_request_count() == 0 && scheduler.in_flight_migration_count() == 2);
+    CHECK(kv.capacities()[0].used() == 3);  // 2 页由 Promote 租约保活 + 1 页新发布页在 PrefixIndex。
+
+    // 迟到的 rank 0 + rank 1 Promote 回执到达 -> 成功 relocate 回 HBM 且释放 DRAM，零泄漏零崩溃！
+    WorkerOutput p_r0{.step_id = std::nullopt, .rank = 0};
+    WorkerOutput p_r1{.step_id = std::nullopt, .rank = 1};
+    for (const auto id : deferred_r0) p_r0.completed_transfers.push_back({id, true});
+    for (const auto id : deferred_r1) p_r1.completed_transfers.push_back({id, true});
+    ch->push_output(std::move(p_r0));
+    ch->push_output(std::move(p_r1));
+    const auto p_done = engine.poll_result();
+    CHECK(p_done && !p_done->step_id.has_value() && p_done->completed_transfers.size() == 2);
+    scheduler.apply_result(*p_done);
+    CHECK(scheduler.in_flight_migration_count() == 0);
+    CHECK(kv.capacities()[0].used() == 3 && kv.capacities()[1].used() == 0);
+
+    // 6e. 无在途计算步但仍有跨步 Demote 时发生 Worker 崩溃 -> poll_result() 排出 step_id=nullopt 全失败回执并回滚！
+    deferred_r0.clear();
+    deferred_r1.clear();
+    const auto s4 = scheduler.step();
+    CHECK(s4 && s4->items.empty() && s4->migrations.size() == 2);
+    engine.submit(*s4, kv);
+    scheduler.apply_result(*engine.poll_result());
+    CHECK(scheduler.in_flight_step_count() == 0 && scheduler.in_flight_migration_count() == 2);
+    CHECK(kv.capacities()[1].used() == 2);
+
+    ch->report_error("crash while cross-step demote pending");
+    const auto crash_xfer = engine.poll_result();
+    CHECK(crash_xfer && !crash_xfer->step_id.has_value() && crash_xfer->completed_transfers.size() == 2);
+    CHECK(!crash_xfer->completed_transfers[0].success && !crash_xfer->completed_transfers[1].success);
+    scheduler.apply_result(*crash_xfer);
+    CHECK(scheduler.in_flight_migration_count() == 0);
+    CHECK(kv.capacities()[0].used() == 3 && kv.capacities()[1].used() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -472,5 +615,6 @@ int main() {
     scheduler_engine_watermark_idle_draining_closed_loop();
     watermark_migration_rollback_on_failure_conflict_and_crash();
     scheduler_engine_cross_dp_demote_to_promote_closed_loop();
+    async_cross_step_sharded_demote_and_late_promote_ack();
     return 0;
 }

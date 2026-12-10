@@ -156,6 +156,7 @@ class KdaAttention(AttentionLayerBase):
         ctx = get_forward_context()
         if ctx.is_profile:
             return self.o_proj(torch.empty_like(o_gate))
+        ctx.wait_layer_ready(self.local_group_id, self.local_layer_idx)
 
         backend = ctx.attn_backends[self.local_group_id]
         meta = ctx.attn_metadata[self.local_group_id]

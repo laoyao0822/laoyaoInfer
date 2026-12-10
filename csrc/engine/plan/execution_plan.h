@@ -98,8 +98,9 @@ struct WorkerItemOutput {
     bool operator==(const WorkerItemOutput&) const = default;
 };
 
+// Worker 回报给 Engine 的回包：step_id 有值时为 output_rank 计算步回包；为空时为任意 rank 的纯搬运完成回执。
 struct WorkerOutput {
-    std::uint64_t step_id = 0;
+    std::optional<std::uint64_t> step_id = std::nullopt;
     std::size_t rank = 0;
     std::vector<WorkerItemOutput> items = {};
     std::vector<TransferResult> completed_transfers = {};

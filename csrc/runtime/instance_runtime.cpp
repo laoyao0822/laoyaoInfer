@@ -224,6 +224,7 @@ bool InstanceRuntime::drain_engine_results() {
         scheduler_->apply_result(std::move(*result));
         progressed = true;
     }
+    if (scheduler_->in_flight_migration_count() == 0) transfer_drain_dispatched_ = false;
     return progressed;
 }
 
@@ -245,12 +246,17 @@ bool InstanceRuntime::drive_once() {
 
     while (auto plan = scheduler_->step(monitor_.domains())) {
         engine_->submit(*plan, *kv_manager_);
+        transfer_drain_dispatched_ = false;
         progressed = true;
         if (stop_if_unhealthy()) return true;
     }
 
-    if (const auto finished = scheduler_->take_finished_request_ids(); !finished.empty()) {
+    const auto finished = scheduler_->take_finished_request_ids();
+    const bool need_transfer_drain = scheduler_->in_flight_step_count() == 0 &&
+                                     scheduler_->in_flight_migration_count() > 0 && !transfer_drain_dispatched_;
+    if (!finished.empty() || need_transfer_drain) {
         engine_->submit_cleanup(next_cleanup_step_id_++, finished);
+        if (need_transfer_drain) transfer_drain_dispatched_ = true;
         progressed = true;
     }
     return progressed;

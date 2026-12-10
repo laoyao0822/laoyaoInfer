@@ -82,6 +82,7 @@ private:
     bool transfer_service_registered_ = false;
     std::optional<Scheduler> scheduler_;
     std::uint64_t next_cleanup_step_id_ = 1;
+    bool transfer_drain_dispatched_ = false;
 };
 
 }  // namespace laoyao::infer

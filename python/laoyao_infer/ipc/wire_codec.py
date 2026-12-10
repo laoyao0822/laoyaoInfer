@@ -229,7 +229,7 @@ class TransferResult:
 
 @dataclass
 class WorkerOutput:
-    step_id: int = 0
+    step_id: Optional[int] = None
     rank: int = 0
     items: list[WorkerItemOutput] = field(default_factory=list)
     completed_transfers: list[TransferResult] = field(default_factory=list)
@@ -443,7 +443,9 @@ def encode_init_ack(ack: InitAck) -> bytes:
 
 def encode_worker_output(output: WorkerOutput) -> bytes:
     w = _Writer(MsgType.EXEC_OUTPUT)
-    w.u64(output.step_id)
+    w.flag(output.step_id is not None)
+    if output.step_id is not None:
+        w.u64(output.step_id)
     w.u32(output.rank)
     w.u32(len(output.items))
     for item in output.items:

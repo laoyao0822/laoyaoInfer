@@ -411,45 +411,41 @@ void IpcWorkerChannel::monitor_loop() {
             const short revents = pfds[r + 1].revents;
             if (revents == 0) continue;
 
-            if (config_.topology.is_output_rank(r)) {
-                wire::MsgType type{};
-                std::vector<std::uint8_t> payload;
-                const auto st = recv_frame(workers_[r].fd, stop_pipe_[0], std::nullopt, type, payload);
-                if (st == RecvStatus::Stopped) return;
-                if (st != RecvStatus::Ok) {
-                    set_error("output rank " + std::to_string(r) + " disconnected: " + describe_worker_exit(r));
+            wire::MsgType type{};
+            std::vector<std::uint8_t> payload;
+            const auto st = recv_frame(workers_[r].fd, stop_pipe_[0], std::nullopt, type, payload);
+            if (st == RecvStatus::Stopped) return;
+            if (st != RecvStatus::Ok) {
+                set_error("worker rank " + std::to_string(r) + " disconnected: " + describe_worker_exit(r));
+                return;
+            }
+            if (type != wire::MsgType::ExecOutput) {
+                set_error("unexpected message type from worker rank " + std::to_string(r));
+                return;
+            }
+            try {
+                auto out = wire::decode_worker_output(payload);
+                if (out.rank != r) {
+                    set_error("mismatched rank in WorkerOutput from rank " + std::to_string(r));
                     return;
                 }
-                if (type != wire::MsgType::ExecOutput) {
-                    set_error("unexpected message type from output rank " + std::to_string(r));
+                if (out.step_id.has_value() && !config_.topology.is_output_rank(r)) {
+                    set_error("unexpected step WorkerOutput from non-output rank " + std::to_string(r));
                     return;
                 }
-                try {
-                    auto out = wire::decode_worker_output(payload);
-                    if (out.rank != r) {
-                        set_error("mismatched rank in WorkerOutput from rank " + std::to_string(r));
-                        return;
-                    }
-                    WakeupCallback cb;
-                    {
-                        std::lock_guard lock(mutex_);
-                        outputs_.push_back(std::move(out));
-                        cb = wakeup_;
-                    }
-                    if (cb) cb();
-                } catch (const std::exception& err) {
-                    set_error(std::string("failed to decode WorkerOutput: ") + err.what());
+                if (!out.step_id.has_value() && (!out.items.empty() || out.completed_transfers.empty())) {
+                    set_error("invalid transfer-only WorkerOutput from rank " + std::to_string(r));
                     return;
                 }
-            } else {
-                // 非 output_rank 热路径不应发送数据，可读或 HUP 即表示进程退出或协议异常。
-                std::uint8_t probe = 0;
-                const ssize_t n = ::recv(workers_[r].fd, &probe, 1, MSG_DONTWAIT);
-                if (n > 0) {
-                    set_error("unexpected message from non-output rank " + std::to_string(r));
-                } else {
-                    set_error("worker rank " + std::to_string(r) + " disconnected: " + describe_worker_exit(r));
+                WakeupCallback cb;
+                {
+                    std::lock_guard lock(mutex_);
+                    outputs_.push_back(std::move(out));
+                    cb = wakeup_;
                 }
+                if (cb) cb();
+            } catch (const std::exception& err) {
+                set_error(std::string("failed to decode WorkerOutput: ") + err.what());
                 return;
             }
         }

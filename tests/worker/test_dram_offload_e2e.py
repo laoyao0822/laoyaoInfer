@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 
 import torch
 
@@ -30,9 +31,10 @@ for p in (str(PYTHON_ROOT), str(TESTS_WORKER_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from laoyao_infer.ipc.wire_codec import PoolTier
+from laoyao_infer.ipc.wire_codec import KVTransferOp, PoolTier
 from laoyao_infer.kernels import copy_kv_pages
-from laoyao_infer.kv_pool import PhysicalKVPool, SharedPinnedBuffer
+from laoyao_infer.kv_pool import KVPoolStore, PhysicalKVPool, SharedPinnedBuffer
+from laoyao_infer.worker.local_transfer_executor import LocalTransferExecutor
 from test_dspark_mtp_e2e import (
     _Server,
     _metric_value,
@@ -102,6 +104,92 @@ def test_copy_kv_pages_shared_pinned() -> None:
         hbm_pool.close()
 
 
+def _wait_metric(monitor_port: int, name: str, min_value: float, timeout_s: float = 3.0) -> float:
+    deadline = time.monotonic() + timeout_s
+    val = _metric_value(monitor_port, name)
+    while val < min_value and time.monotonic() < deadline:
+        time.sleep(0.01)
+        val = _metric_value(monitor_port, name)
+    return val
+
+
+def test_local_transfer_executor_dual_stream_per_layer() -> None:
+    """Verify dual-stream H2D+D2H overlap, interleaved KDA+MLA per-layer events, and non-blocking/drain acks."""
+    dev = torch.device("cuda:0")
+    specs = [(0, 3, 2048), (1, 1, 4096), (2, 2, 1024)]  # group 0 KDA(3L), group 1 MLA(1L), group 2 Draft SWA(2L)
+    hbm_blocks, dram_blocks = 8, 8
+    pools: dict[int, PhysicalKVPool] = {}
+    for gid, n_layers, p_bytes in specs:
+        hbm_t = torch.randint(0, 256, (n_layers, hbm_blocks + 1, p_bytes), dtype=torch.uint8, device=dev)
+        hbm_t[:, 0, :].zero_()
+        pools[gid] = PhysicalKVPool(gid, PoolTier.DEVICE_HBM, n_layers, hbm_blocks, p_bytes, hbm_t, page_offset=1)
+
+        total_bytes = n_layers * dram_blocks * p_bytes
+        fd = os.memfd_create(f"test_exec_dram_{gid}", os.MFD_CLOEXEC)
+        os.ftruncate(fd, total_bytes)
+        shared = SharedPinnedBuffer(fd, total_bytes, align_granularity=p_bytes, register_cuda=True)
+        pools[3 + gid] = PhysicalKVPool(
+            3 + gid,
+            PoolTier.HOST_DRAM,
+            n_layers,
+            dram_blocks,
+            p_bytes,
+            shared.tensor.view(n_layers, dram_blocks, p_bytes),
+            page_offset=0,
+            shared_buf=shared,
+        )
+
+    store = KVPoolStore(pools)
+    try:
+        # Interleaved forward order: KDA L0, L1, L2 -> MLA L0; Draft SWA (gid=2) trails at tail.
+        target_order = [(0, 0), (0, 1), (0, 2), (1, 0)]
+        executor = LocalTransferExecutor(dev, store, target_order, num_target_groups=2)
+
+        # 1. Async D2H (Demote) across all 3 pools -> drain_all() flushes all 3 transfer_ids.
+        d2h_ops = [
+            KVTransferOp(101, 0, 1, 3, 2),
+            KVTransferOp(102, 1, 2, 4, 3),
+            KVTransferOp(103, 2, 3, 5, 4),
+        ]
+        handles = executor.start(d2h_ops, per_layer_h2d=True)
+        assert handles is None  # D2H-only needs no H2D wait handles.
+        drained = executor.drain_all()
+        assert [r.transfer_id for r in drained] == [101, 102, 103] and all(r.success for r in drained)
+
+        # 2. Full-duplex simultaneous H2D (Promote with per-layer events) + D2H (Demote another page).
+        for gid, dst_p in ((0, 5), (1, 6), (2, 7)):
+            pools[gid].data[:, dst_p + 1].zero_()
+        mixed_ops = [
+            KVTransferOp(201, 3, 2, 0, 5),
+            KVTransferOp(202, 4, 3, 1, 6),
+            KVTransferOp(203, 5, 4, 2, 7),
+            KVTransferOp(204, 0, 2, 3, 6),
+        ]
+        handles = executor.start(mixed_ops, per_layer_h2d=True)
+        assert handles is not None and handles.layer_ready_events is not None and handles.h2d_done_event is not None
+        assert list(handles.layer_ready_events.keys()) == target_order
+
+        # Simulate Target per-layer GPU wait, then Draft tail wait on h2d_done_event.
+        cstream = torch.cuda.current_stream(dev)
+        for key in target_order:
+            cstream.wait_event(handles.layer_ready_events[key])
+        cstream.wait_event(handles.h2d_done_event)
+        cstream.synchronize()
+
+        assert torch.equal(pools[0].data[:, 2], pools[0].data[:, 6])
+        assert torch.equal(pools[1].data[:, 3], pools[1].data[:, 7])
+        assert torch.equal(pools[2].data[:, 4], pools[2].data[:, 8])
+        # Non-blocking poll_completed() picks up finished H2D immediately; drain_all() flushes remaining D2H.
+        polled = executor.poll_completed()
+        drained2 = executor.drain_all()
+        all_ids = sorted(r.transfer_id for r in (*polled, *drained2))
+        assert all_ids == [201, 202, 203, 204]
+        assert torch.equal(pools[0].data[:, 3].cpu(), pools[3].data[:, 6])
+        print("[PASS] LocalTransferExecutor dual-stream full-duplex + interleaved per-layer H2D + event.query()/drain")
+    finally:
+        store.close()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--server-bin", type=Path, default=REPO_ROOT / "build" / "laoyao-infer")
@@ -113,6 +201,7 @@ def main() -> None:
     ngpu = torch.cuda.device_count()
 
     test_copy_kv_pages_shared_pinned()
+    test_local_transfer_executor_dual_stream_per_layer()
 
     with tempfile.TemporaryDirectory(prefix="laoyao_dram_e2e_") as td:
         tmp = Path(td)
@@ -163,11 +252,11 @@ def main() -> None:
             _run_grpc(args.client_bin, s1.addr, [f"a1\tprefill\t6\t\t0\t{pa_csv}"])
             _run_grpc(args.client_bin, s1.addr, [f"b1\tprefill\t6\t\t0\t{pb_csv}"])
             _run_grpc(args.client_bin, s1.addr, [f"c1\tprefill\t6\t\t0\t{pc_csv}"])
-            demoted = _metric_value(s1.monitor_port, "laoyao_watermark_demote_pages_total")
+            demoted = _wait_metric(s1.monitor_port, "laoyao_watermark_demote_pages_total", 5)
             assert demoted >= 5, f"expected >=5 demoted pages (4 MLA + 1 KDA), got {demoted}"
 
             got_a2 = _run_grpc(args.client_bin, s1.addr, [f"a2\tprefill\t8\t\t0\t{pa2_csv}"])["a2"][1]
-            promoted = _metric_value(s1.monitor_port, "laoyao_dram_promote_pages_total")
+            promoted = _wait_metric(s1.monitor_port, "laoyao_dram_promote_pages_total", 5)
             hits = _metric_value(s1.monitor_port, "laoyao_prefix_hit_tokens_total")
             assert promoted >= 5, f"expected >=5 promoted pages from DRAM (4 MLA + 1 KDA), got {promoted}"
             assert hits >= 64, f"expected >=64 prefix hit tokens from DRAM, got {hits}"
@@ -194,9 +283,9 @@ def main() -> None:
                 _run_grpc(args.client_bin, tp2.addr, [f"a1\tprefill\t6\t\t0\t{pa_csv}"])
                 _run_grpc(args.client_bin, tp2.addr, [f"b1\tprefill\t6\t\t0\t{pb_csv}"])
                 _run_grpc(args.client_bin, tp2.addr, [f"c1\tprefill\t6\t\t0\t{pc_csv}"])
-                dem2 = _metric_value(tp2.monitor_port, "laoyao_watermark_demote_pages_total")
+                dem2 = _wait_metric(tp2.monitor_port, "laoyao_watermark_demote_pages_total", 5)
                 got_tp2 = _run_grpc(args.client_bin, tp2.addr, [f"a2\tprefill\t8\t\t0\t{pa2_csv}"])["a2"][1]
-                pro2 = _metric_value(tp2.monitor_port, "laoyao_dram_promote_pages_total")
+                pro2 = _wait_metric(tp2.monitor_port, "laoyao_dram_promote_pages_total", 5)
                 assert dem2 >= 5 and pro2 >= 5, f"TP=2 expected demote>=5 & promote>=5, got {dem2}, {pro2}"
                 assert got_tp2 == ref_tp2, f"TP=2 DRAM Promote parity mismatch:\n{got_tp2}\n{ref_tp2}"
                 print(f"[PASS] TP=2 Mixed tp_shared(MLA) + sharded(KDA) L2 DRAM Offload (demoted={int(dem2)}, promoted={int(pro2)})")
@@ -239,9 +328,9 @@ def main() -> None:
                 _run_grpc(args.client_bin, dp2.addr, [f"dp-a1\tprefill\t6\t\t0\t{pa_csv}"])
                 _run_grpc(args.client_bin, dp2.addr, [f"dp-b1\tprefill\t6\t\t0\t{pb_csv}"])
                 _run_grpc(args.client_bin, dp2.addr, [f"dp-c1\tprefill\t6\t\t0\t{pc_csv}"])
-                dem_dp = _metric_value(dp2.monitor_port, "laoyao_watermark_demote_pages_total")
+                dem_dp = _wait_metric(dp2.monitor_port, "laoyao_watermark_demote_pages_total", 5)
                 got_dp2 = _run_grpc(args.client_bin, dp2.addr, [f"dp-a2\tprefill\t8\t\t0\t{pa2_csv}"])["dp-a2"][1]
-                pro_dp = _metric_value(dp2.monitor_port, "laoyao_dram_promote_pages_total")
+                pro_dp = _wait_metric(dp2.monitor_port, "laoyao_dram_promote_pages_total", 5)
                 hits_dp = _metric_value(dp2.monitor_port, "laoyao_prefix_hit_tokens_total")
                 assert dem_dp >= 5 and pro_dp >= 5 and hits_dp >= 64, (
                     f"DP=2 cross-DP DRAM reuse failed: dem={dem_dp}, pro={pro_dp}, hits={hits_dp}"
@@ -286,9 +375,9 @@ def main() -> None:
             _run_grpc(args.client_bin, mtp_dram.addr, [f"ma1\tprefill\t12\t\t0\t{pa_csv}"])
             _run_grpc(args.client_bin, mtp_dram.addr, [f"mb1\tprefill\t12\t\t0\t{pb_csv}"])
             _run_grpc(args.client_bin, mtp_dram.addr, [f"mc1\tprefill\t12\t\t0\t{pc_csv}"])
-            dem_m = _metric_value(mtp_dram.monitor_port, "laoyao_watermark_demote_pages_total")
+            dem_m = _wait_metric(mtp_dram.monitor_port, "laoyao_watermark_demote_pages_total", 9)
             got_mtp = _run_grpc(args.client_bin, mtp_dram.addr, [f"ma2\tprefill\t12\t\t0\t{pa2_csv}"])["ma2"][1]
-            pro_m = _metric_value(mtp_dram.monitor_port, "laoyao_dram_promote_pages_total")
+            pro_m = _wait_metric(mtp_dram.monitor_port, "laoyao_dram_promote_pages_total", 9)
             assert dem_m >= 9 and pro_m >= 9, f"MTP DRAM expected >=9 pages (4 MLA + 4 SWA + 1 KDA), got {dem_m}, {pro_m}"
             assert got_mtp == ref_mtp, f"MTP K=7 DRAM Promote parity mismatch:\n{got_mtp}\n{ref_mtp}"
             print(f"[PASS] MTP DSpark (K=7) Full CG + KDA/MLA/SWA L2 DRAM Offload (demoted={int(dem_m)}, promoted={int(pro_m)})")

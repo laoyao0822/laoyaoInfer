@@ -24,8 +24,8 @@ void MigrationLease::abort() const noexcept {
     state_ = State::Aborted;
     auto bridge = rollback_.lock();
     rollback_.reset();
-    // Promote 的目标 HBM 页归 RequestKV 所有，仅 Demote 租约析构/回滚时归还预领目标页。
-    if (kind_ == Kind::Demote && bridge && bridge->release_pages && !dst_pages_.empty()) {
+    // Demote 与 Promote 租约均独立持有 dst_pages_ 引用，回滚/析构时统一归还并解锁源 pin。
+    if (bridge && bridge->release_pages && !dst_pages_.empty()) {
         bridge->release_pages(dst_pages_);
     }
     PrefixManager::unpin(src_pin_);

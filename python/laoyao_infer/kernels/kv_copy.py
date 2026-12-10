@@ -14,6 +14,7 @@ from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
 _CU_MEM_LOCATION_TYPE_DEVICE = 1
 _CU_MEM_LOCATION_TYPE_HOST = 2
 _CU_MEMCPY_SRC_ACCESS_ORDER_STREAM = 1
+_CU_MEMCPY_SRC_ACCESS_ORDER_ANY = 3
 _CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE = 1
 
 
@@ -139,9 +140,14 @@ def copy_kv_pages(
         loc_pair = (_pool_location(src_pool), _pool_location(dst_pool))
         if loc_pair != last_loc_pair:
             src_loc, dst_loc = loc_pair
+            src_access_order = (
+                _CU_MEMCPY_SRC_ACCESS_ORDER_ANY
+                if src_pool.tier == PoolTier.HOST_DRAM
+                else _CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+            )
             attrs.append(
                 _CUmemcpyAttributes(
-                    _CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+                    src_access_order,
                     _CUmemLocation(src_loc[0], src_loc[1]),
                     _CUmemLocation(dst_loc[0], dst_loc[1]),
                     _CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE,

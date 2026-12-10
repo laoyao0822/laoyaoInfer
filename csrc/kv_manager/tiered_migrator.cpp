@@ -81,6 +81,8 @@ void TieredMigrator::commit_promotions(RequestKV& req, std::span<const PromoteSl
         const auto& ps = slots[i];
         SlotPages dst_pages = reserver_.acquire_slot(per_group_pools[ps.group_id], reservation);
         std::vector<PhysicalPage> dst_copy(dst_pages.begin(), dst_pages.end());
+        // Promote 租约与 RequestKV 各自独立持有目标 HBM 页引用（零额外显存），保证跨步异步回执在请求提前退场时仍保活。
+        reserver_.acquire_pages(dst_copy);
         SlotPages old_src = ps.is_restore_from
                                 ? req.groups[ps.group_id].replace_restore_from(std::move(dst_pages))
                                 : req.groups[ps.group_id].replace_slot(ps.page_idx, std::move(dst_pages));
@@ -148,10 +150,10 @@ bool TieredMigrator::settle(const kv::MigrationCompletion& completion) {
     }
     if (lease->kind_ == MigrationLease::Kind::Promote) {
         if (auto old_dram = prefixes_.relocate(lease->src_pin_, lease->dst_pages_)) {
-            reserver_.acquire_pages(lease->dst_pages_);
             reserver_.release_pages(*old_dram);
         } else {
             PrefixManager::unpin(lease->src_pin_);
+            reserver_.release_pages(lease->dst_pages_);
         }
         lease->state_ = MigrationLease::State::Committed;
         lease->rollback_.reset();

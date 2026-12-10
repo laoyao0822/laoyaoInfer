@@ -153,6 +153,10 @@ void wire_codec_round_trips_all_message_types() {
     const auto out_frame = wire::encode_worker_output(output);
     CHECK(wire::decode_worker_output(std::span(out_frame).subspan(wire::kFrameHeaderBytes)) == output);
 
+    const WorkerOutput transfer_only{std::nullopt, 1, {}, {{91, true}}};
+    const auto xfer_only_frame = wire::encode_worker_output(transfer_only);
+    CHECK(wire::decode_worker_output(std::span(xfer_only_frame).subspan(wire::kFrameHeaderBytes)) == transfer_only);
+
     const auto shutdown_frame = wire::encode_shutdown();
     CHECK(shutdown_frame.size() == wire::kFrameHeaderBytes &&
           shutdown_frame[4] == static_cast<std::uint8_t>(wire::MsgType::Shutdown));

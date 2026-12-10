@@ -61,10 +61,11 @@ flowchart TD
 ## HBM ↔ 共享 Host DRAM 批量 DMA 搬运与 `laoyaoOps` 演进
 
 - 本层只负责物理池创建、视图暴露与资源释放，搬运执行由独立轻量模块 `python/laoyao_infer/kernels/kv_copy.py` 承载（未来 `laoyaoOps` 提供对应 AOT 算子后直接替换并移除）。
-- **`copy_kv_pages()` 0-SM 批量拷贝**：将同向离散页对按 `(src_pool, dst_pool)` 分组合并连续页段，单次调用 CUDA 13 驱动原语 `cuMemcpyBatchAsync_v2`（携带 `CU_MEMCPY_SRC_ACCESS_ORDER_STREAM | CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE`）提交全部层/页的 Copy Engine DMA 传输，支持全层一次提交或指定单层 `layer_idx`。
-- **与计算流的重叠与回执同步**（位于 `ModelRunner.execute_plan()`）：
-  - **Promote（H2D：DRAM → HBM）**：在独立 `transfer_stream` 发起后记录 GPU Event 并由计算流 `wait_event`，零 CPU 同步即保证本步前向立即可见热页；
-  - **Demote（D2H：HBM → DRAM）**：在计算流前序写入打点后由 `transfer_stream` 等待该点并与本步前向并行拷回共享 DRAM，步骤末尾同步 `transfer_stream`；涉及 `TP > 1` 且目标非 `tp_shared` 的分片池（如 KDA / GQA / SWA）时经 `tp_group` 轻同步后再由 `output_rank` 回传 `completed_transfers`。
+- **`copy_kv_pages()` 0-SM 批量拷贝**：将同向离散页对按 `(src_pool, dst_pool)` 分组合并连续页段，单次调用 CUDA 13 驱动原语 `cuMemcpyBatchAsync_v2` 提交全部层或指定单层 `layer_idx` 的 Copy Engine DMA 传输（均开启 `CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE`；D2H 使用 `CU_MEMCPY_SRC_ACCESS_ORDER_STREAM` 确保先写后读，H2D 使用 `CU_MEMCPY_SRC_ACCESS_ORDER_ANY` 允许驱动免流序串行化直读已落盘的 Host 钉页）。
+- **双流全双工与跨步非阻塞执行**（由高内聚模块 `python/laoyao_infer/worker/local_transfer_executor.py` 承载）：
+  - **双流分离**：独立持有 `_h2d_stream`（Promote）与 `_d2h_stream`（Demote），充分利用 PCIe 全双工带宽，避免长 D2H 队头阻塞新请求的 H2D；发射前先在计算流打点 `_ev_before_xfer` 并令对应搬运流 `wait_event`（防止 H2D 覆写前序在途读页、保证 D2H 读到前序已写完热页）；
+  - **Promote（H2D：DRAM → HBM）逐层重叠**：按模型前向扫描得到的交错层序表 `layer_order`（Target 各层按前向序，Speculator 后端层排末尾，如 Kimi K3.1 Pro 的 3 KDA + 1 MLA 交替后再接 Draft SWA）逐层提交 `copy_kv_pages(..., layer_idx=...)`，Target 每层末尾记录 `layer_ready_events[(local_group_id, local_layer_idx)]` 透传给 `ForwardContext`，各 Attention 层在 QKV 投影后、读 KV/State 前执行 1 行 GPU 侧 `wait_event`（无 Promote 时零开销）；整批 H2D 尾端从复用事件池记录 1 个 `h2d_done_event` 一物三用——既用于 Full CUDA Graph `replay()` 前等、又用于 Speculator 运行前等（Draft SWA H2D 全被 Target 计算隐藏）、还直接入队 `_pending_h2d` 供步尾 `event.query()` 确认落盘；
+  - **跨步非阻塞回执（零 `synchronize` / 零 `barrier`）**：每批 H2D / D2H 提交后均将复用事件池的流尾 `cudaEvent` 挂入 `_pending_h2d` / `_pending_d2h` FIFO。活跃计算步（`Prefill` / `Decode` / `Dummy`）结束时仅对队首做纳秒级非阻塞 `event.query()` 弹出已落盘批次，仅在空闲收尾 `Cleanup` 中对双流执行 `synchronize()` 刷空残留批次；回包遵循统一规则——需要汇报计算步的 `output_rank` 顺路搭车 `WorkerOutput(step_id=plan.step_id, ...)`，其余情况只要有完成项即单向异步发送 `WorkerOutput(step_id=None, items=[], completed_transfers=...)`，由 C++ `StepResultCollector` 按 `(transfer_id, remaining_ranks)` 归零收齐。
 
 ## Fail-Fast 与生命周期清理
 

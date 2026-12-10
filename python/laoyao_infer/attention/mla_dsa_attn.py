@@ -227,6 +227,7 @@ class MlaDsaAttention(AttentionLayerBase):
             if gate is not None:
                 out = laoyao_ops.mla_output_gate(out, gate)
             return self.o_proj(out)
+        ctx.wait_layer_ready(self.local_group_id, self.local_layer_idx)
 
         backend: MlaDsaBackend = ctx.attn_backends[self.local_group_id]  # type: ignore[assignment]
         meta = ctx.attn_metadata[self.local_group_id]

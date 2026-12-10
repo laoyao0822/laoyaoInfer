@@ -70,10 +70,10 @@ struct TransferResult {
     bool operator==(const TransferResult&) const = default;
 };
 
-// Engine 汇总各 rank 结果后交回 Scheduler 的单步执行回包。
+// Engine 汇总各 rank 结果后交回 Scheduler 的执行回包（step_id 为空表示无计算步就绪时的纯搬运完成回执）。
 struct StepResult {
-    std::uint64_t step_id = 0;
-    std::vector<ItemResult> items;
+    std::optional<std::uint64_t> step_id = std::nullopt;
+    std::vector<ItemResult> items = {};
     std::vector<TransferResult> completed_transfers = {};
 
     bool operator==(const StepResult&) const = default;

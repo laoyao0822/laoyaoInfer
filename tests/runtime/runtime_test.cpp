@@ -379,6 +379,67 @@ void runtime_auto_mounts_cuda_graph_planner_from_server_args() {
     CHECK(seen_metas[0] == (GraphStepMeta{GraphMode::Full, 4, 4}));
 }
 
+void runtime_drains_idle_cross_step_migrations_via_cleanup() {
+    const std::vector<CacheGroupSpec> groups{{CacheGroupKind::Full}};
+    const std::vector<WorkerSpec> specs{
+        {0, 4, groups, {{0, 4, {0}, PoolTier::DeviceHBM, false}, {1, 8, {0}, PoolTier::HostDRAM, true}}},
+    };
+    auto ch_ptr = std::make_unique<InProcessWorkerChannel>(specs);
+    auto* ch = ch_ptr.get();
+    std::mutex mu;
+    std::vector<std::uint64_t> pending_xfers;
+    std::size_t drain_cleanup_count = 0;
+
+    ch->set_dispatch_handler([&](std::span<const ExecutionPlan> plans) {
+        for (const auto& p : plans) {
+            if (p.kind == ExecutionKind::Cleanup && p.transfers.empty()) {
+                std::vector<std::uint64_t> drained;
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    ++drain_cleanup_count;
+                    drained.swap(pending_xfers);
+                }
+                if (!drained.empty()) {
+                    WorkerOutput ack{.step_id = std::nullopt, .rank = p.rank};
+                    for (const auto id : drained) ack.completed_transfers.push_back({id, true});
+                    ch->push_output(std::move(ack));
+                }
+                continue;
+            }
+            if (!p.transfers.empty()) {
+                std::lock_guard<std::mutex> lock(mu);
+                for (const auto& x : p.transfers) pending_xfers.push_back(x.transfer_id);
+            }
+            WorkerOutput out{.step_id = p.step_id, .rank = p.rank};
+            for (const auto& r : p.new_requests) out.items.push_back({r.request_id, r.end, {99}, false});
+            ch->push_output(std::move(out));  // 故意延迟搬运回执，等空闲 submit_cleanup 排空！
+        }
+    });
+
+    ServerArgs args;
+    args.listen_address = "127.0.0.1:0";
+    args.role = InstanceRole::Prefill;
+    args.parallel.tp_size = 1;
+    args.kv_manager.enable_watermark = true;
+    args.kv_manager.hbm_high_watermark = 0.25;
+    args.kv_manager.hbm_low_watermark = 0.0;
+    args.kv_manager.max_demote_per_step = 2;
+
+    InstanceRuntime runtime(args, std::move(ch_ptr), "rt-idle-drain");
+    runtime.start_engine();
+    CHECK(runtime.io().try_submit(make_request("r1", {1, 2, 3, 4, 5, 6, 7, 8}, 1, {99})));
+    std::thread loop([&] { runtime.run(); });
+
+    CHECK(wait_until([&] {
+        return runtime.kv_manager()->capacities()[0].used() == 0 &&
+               runtime.kv_manager()->capacities()[1].used() == 2 &&
+               runtime.scheduler().in_flight_migration_count() == 0;
+    }));
+    runtime.stop();
+    loop.join();
+    CHECK(drain_cleanup_count >= 1);
+}
+
 }  // namespace
 
 int main() {
@@ -390,5 +451,6 @@ int main() {
     runtime_exits_cleanly_and_fails_requests_on_worker_crash();
     runtime_with_engine_serves_real_grpc_stream();
     runtime_auto_mounts_cuda_graph_planner_from_server_args();
+    runtime_drains_idle_cross_step_migrations_via_cleanup();
     return 0;
 }

@@ -10,8 +10,8 @@ flowchart LR
     ML["StepPlan::migrations<br/>MigrationLease (src_pages / dst_pages)"] --> KVT["KvTransferPlanner<br/>(PlannerPhase::Resource)"]
     BIND["PoolBindingTable::find_local_pool()<br/>+ KVManager::pool_metas()"] --> KVT
     KVT -->|"按 DP 域过滤 + tp_shared 单写者"| EXEC["ExecutionPlan::transfers<br/>(KVTransferOp per rank)"]
-    EXEC --> W["Worker 执行 D2H / H2D 拷贝"]
-    W -->|"WorkerOutput::completed_transfers"| COL["StepResultCollector<br/>(StepResult::completed_transfers)"]
+    EXEC --> W["Worker 双流异步 DMA<br/>(_h2d_stream 逐层 / _d2h_stream 跨步)"]
+    W -->|"WorkerOutput<br/>(step_id 有值=步回包搭车 / nullopt=纯搬运回执)"| COL["StepResultCollector<br/>按 (transfer_id, remaining_ranks) 归零收齐"]
 ```
 
 - **零物理页泄漏到上游**：`StepPlan` 仅携带不透明 `std::shared_ptr<const MigrationLease>`，`Scheduler` 不拆内部页号；所有全局→本地 `PoolId` 翻译与 rank 选择全部收口在 `KvTransferPlanner`。
@@ -32,10 +32,13 @@ flowchart LR
    - 写入 `draft.ranks[rank].transfers`：`KVTransferOp{lease->migration_id(), *src_local, src.page_id, *dst_local, dst.page_id}`。
 3. **零匹配 Fail-Fast**：若某对 `(src, dst)` 在全实例没有任何 rank 同时绑定了源池与目标池，立即抛 `std::logic_error`，绝不静默丢弃导致上层永等回执。
 
-## 与 `StepResultCollector` 的回执协同
+## 与 `StepResultCollector` 的跨步计数收齐
 
-- `StepResultCollector::track_step()` 除 `Prefill` / `Decode` 外，也将携带 `!exec.transfers.empty()` 的 `output_rank` 纳入 `expected_output_ranks`。
-- 即使某 DP 域本步处于 `Dummy`（无计算请求但捎带了冷页降级搬运），其 `output_rank` 回报的 `completed_transfers` 仍会按步收齐并透传至 `StepResult::completed_transfers`，在 `Scheduler::apply_result()` 中与 `InFlightSteps` 弹出的本步 `MigrationLease` 列表配对并立即经 `KVManager::exchange()` 结算。
-- 同一步同时存在 Promote（H2D）与 Demote（D2H）时，Worker 严格按「H2D → Forward → D2H」顺序执行，确保本步前向立即可见已升迁的热页且不影响冷页降级回执。
+- **单一事实源登记参与 rank**：`StepResultCollector::track_step(plan, dispatched_plans)` 直接遍历 `dispatched_plans` 中每个 rank 的 `exec.transfers`，将 `transfer_id -> remaining_ranks` 登记入 `pending_transfers_`（`tp_shared = true` 自动仅含 `{tp_rank_0}`，`tp_shared = false` 自动包含全部参与分片的 TP rank），无需反查 `KVManager`；同时继续把携带 `!exec.transfers.empty()` 的 `output_rank` 纳入 `expected_output_ranks`（支持 `Dummy` / 纯迁址 `Cleanup` 步）。
+- **跨步非阻塞收齐**：搬运完成回执不再与发射该搬运的 `step_id` 强绑定。Worker 在活跃计算步内零 `synchronize()`、零 `tp_group` barrier，步尾经非阻塞 `event.query()` 弹出已落盘批次：需要回传计算步的 `output_rank` 顺路搭车 `WorkerOutput(step_id=plan.step_id, ...)`，其余 rank（及空轮收尾）在有完成项时单向异步发送 `WorkerOutput(step_id=nullopt, items={}, completed_transfers=...)`。`StepResultCollector::push_output()` 统一扣减对应 `remaining_ranks` 并与已有 `success` 做逻辑与（未知/重复 `transfer_id` 或非法 rank 立即记协议错误 fail-fast），归零后移入 `ready_transfers_`：
+  - 有计算步弹出时顺路附带于 `StepResult(step_id=id)`；
+  - 无计算步就绪时直接由 `Engine::poll_result()` 弹出 `StepResult(step_id=nullopt, items={}, completed_transfers=...)`，全程统一走 `Scheduler::apply_result()` 结算。
+- **空闲排空与故障回滚**：当全部计算步归零（`in_flight_step_count() == 0`）但仍有在途搬运（`in_flight_migration_count() > 0`）时，`InstanceRuntime` 触发一次 `Engine::submit_cleanup()`（允许 `finished_ids` 为空）通知各 rank 在 `Cleanup` 中同步刷空残留 DMA 并回传 `WorkerOutput(step_id=nullopt, ...)`，杜绝空闲悬挂；发生 Worker 崩溃或协议错误时，`StepResultCollector` 立刻将全部残余 `pending_transfers_` 排空为 `success = false`，驱动 `Scheduler` 经 RAII 自动回滚全部在途租约。
+- **双流并发顺序**：同一步同时存在 Promote（H2D）与 Demote（D2H）时，Worker 通过独立 `_h2d_stream`（按模型层序逐层发射并由层内 `wait_event` 同步）与 `_d2h_stream`（全双工并行写回）执行，既保证本步前向逐层可见热页，又不阻塞当前步与后续步推进。
 
 [KvTransferPlanner](../../../csrc/engine/planner/kv_transfer_planner.h) · [StepPlanPipeline](step-plan-pipeline.md) · [KvDeltaPlanner](kv-delta-planner.md) · [执行计划协议](execution-plan.md) · [迁址租约](../kv_manager/migration-lease.md) · [StepPlan](../scheduler/step-plan.md)

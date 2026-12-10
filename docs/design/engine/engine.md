@@ -39,7 +39,7 @@ flowchart TD
    - **L2 整机共享 `HostDRAM` 池**：跨全部 `(dp, pp, cp, tp)` 按相同全局缓存组集合合并为**整机唯一共享 `PoolId`**（`domain_id = 0`），校验同组各 rank 的 `bytes_per_block` 一致并规划共享内存段（`tp_shared = true` 全机 1 份，`tp_shared = false` 按 `tp_rank` 建 `tp_size` 份跨 DP 共享），同时自动把同组各 HBM 池的 `PoolMeta::demote_pool` 指向它。
 3. **下发分配与反建**：`IpcWorkerChannel::init_kv()` 按规划创建匿名共享内存（`SharedMemoryRegion`，Linux `memfd_create`），将核定的 `KVInitPlan` 连同各 rank 对应的共享内存 `fd`（经 `SCM_RIGHTS`）下发给 Worker 完成统一 `Layer-First` GPU/DRAM 池初始化与 warmup / CUDA Graph 捕获；同时将带完整 `pool_metas` 的实例级 `KVLayout` 交给 `InstanceRuntime` 构造全局 `KVManager`。[GPU / 共享 DRAM 物理 KV 池](../worker/kv-pool.md) · [容量预留与物理页分配](../kv_manager/kv-allocator.md)
 
-> **与 `KVManager` 的职责边界**：`Engine` **不感知也不管理** L2 DRAM 的容量分配、水位、冷热判断与淘汰（全部归 `KVManager`）；`Engine` 仅做两层纯协议透传——启动期帮 `KVManager` 探测建出多级 `KVLayout`，运行期将上层搬运指令翻译成 `ExecutionPlan.transfers` 发给 Worker 并把 `completed_transfers` 原样透传进 `StepResult`。
+> **与 `KVManager` 的职责边界**：`Engine` **不感知也不管理** L2 DRAM 的容量分配、水位、冷热判断与淘汰（全部归 `KVManager`）；`Engine` 仅做两层纯协议透传——启动期帮 `KVManager` 探测建出多级 `KVLayout`，运行期将上层搬运指令翻译成 `ExecutionPlan.transfers` 发给 Worker，并按参与 rank 收齐各卡 `WorkerOutput` 中的搬运回执经 `StepResult::completed_transfers` 统一交回上层结算。
 
 ## 并行拓扑分区
 
@@ -54,6 +54,6 @@ flowchart TD
 
 ## 回包、MTP 规整与容错
 
-- **异步回包与多 DP 聚合（`result/StepResultCollector`）**：各 DP 域的 `output_rank(dp)`（末 PP stage、CP=0、TP=0）完成 D2H 拷贝后经 `WorkerChannel` 回传 `WorkerOutput`，触发 `WakeupSignal::notify()` 唤醒 `InstanceRuntime`；`StepResultCollector` 为每个在途步记录本步实际参与计算的 `expected_output_ranks`，按 `(step_id, rank)` 暂存并在队首步的全部参与域回包齐备后，统一合并所有 `items`（保持 `StepPlan::items` 顺序）与 `completed_transfers`，完成协议校验后按提交顺序交回 `StepResult`。
+- **异步回包与多 DP 聚合（`result/StepResultCollector`）**：各 DP 域的 `output_rank(dp)`（末 PP stage、CP=0、TP=0）完成 D2H 拷贝后经 `WorkerChannel` 回传带 `step_id` 的 `WorkerOutput`（非 `output_rank` 及空闲收尾时异步发送 `step_id = nullopt` 的纯搬运 `WorkerOutput`），触发 `WakeupSignal::notify()` 唤醒 `InstanceRuntime`；`StepResultCollector` 为每个在途步记录本步实际参与计算的 `expected_output_ranks`，并独立维护跨步 `pending_transfers_`（按去程 `dispatched_plans` 登记每笔 `transfer_id` 的 `remaining_ranks` 归零收齐），在队首步的全部参与域回包齐备后合并所有 `items`（保持 `StepPlan::items` 顺序）并附带已收齐的 `completed_transfers` 交回 `StepResult`（无计算步就绪但已有搬运收齐时直接产出 `step_id = nullopt` 的纯搬运 `StepResult`）。
 - **MTP 与 Grammar 落点**：MTP 的 `1 + K` Verify 与 Draft 留在末 PP stage GPU 端完成，`Engine` 负责将实际接受的 token 列表与 `confirmed_end` 规整进标准 `StepResult`；后续结构化输出（Grammar）状态推进、MTP rollback 与 `vocab_bitmask` 生成亦下放在 `Engine`/末 stage 侧与 GPU 前向重叠执行。
 - **故障监控与执行事件上报**：任一 Worker 进程异常退出或通道断开时，`Engine` 将在途步标记失败并通知 `InstanceRuntime` 停机，不静默卡死；本身不保存任何累计计数器或步耗时 EMA，仅在步完成或下发 EP `Dummy` 时经可选纯接口 `EngineObserver`（默认 `nullptr`）将参与 DP 域、实测耗时与 MTP 接受数上报给 `InstanceMonitor` 统一记账，同时对外保留 `healthy()` / `in_flight_count()` 供步末热负载直读。[执行计划与通道协议](execution-plan.md) · [运行态观测](../monitor/instance-monitor.md) · [单步调度](../scheduler/scheduler-step.md)

@@ -224,7 +224,7 @@ void custom_planner_factory_mounts_extra_planner() {
     CHECK(last_plans[1].kind == ExecutionKind::Dummy && last_plans[1].new_requests.empty());
 }
 
-// 5. 验证 DP=2×TP=2 多输出域并行回包合并、单域独立推进、EP 锁步 Dummy 与 completed_transfers 透传。
+// 5. 验证 DP=2×TP=2 多输出域并行回包合并、单域独立推进与 EP 锁步 Dummy。
 void multi_dp_parallel_output_aggregation_ep_dummy_and_transfers() {
     const std::vector<CacheGroupSpec> full{{.kind = CacheGroupKind::Full}};
     const std::vector<WorkerSpec> specs{
@@ -258,19 +258,17 @@ void multi_dp_parallel_output_aggregation_ep_dummy_and_transfers() {
 
     ch->push_output({.step_id = 1,
                      .rank = 2,
-                     .items = {{"B", 4, {202}, false}},
-                     .completed_transfers = {{99, true}}});
+                     .items = {{"B", 4, {202}, false}}});
     CHECK(!engine.poll_result().has_value());  // 还在等 DP0 (rank 0)
 
     ch->push_output({.step_id = 1,
                      .rank = 0,
-                     .items = {{"A", 4, {101}, false}},
-                     .completed_transfers = {{88, false}}});
+                     .items = {{"A", 4, {101}, false}}});
     const auto r1 = engine.poll_result();
     CHECK(r1 && r1->step_id == 1 && r1->items.size() == 2);
     CHECK(r1->items[0] == (ItemResult{"A", 4, {101}, false}));
     CHECK(r1->items[1] == (ItemResult{"B", 4, {202}, false}));
-    CHECK(r1->completed_transfers == (std::vector<TransferResult>{{88, false}, {99, true}}));
+    CHECK(r1->completed_transfers.empty());
 
     // Step 2: 仅 DP1 运行 Decode -> 仅下发 ranks 2, 3，仅 rank 2 回包即完成。
     kv.confirm("B", pb);

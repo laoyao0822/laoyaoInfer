@@ -1,7 +1,7 @@
 # MigrationLease 原地迁址租约
 
 > **这篇文档讲什么**：实例内部 L1（HBM）与 L2（整机共享 DRAM）之间已发布前缀页双向异步迁址（Demote 降级与 Promote 升迁）时，如何通过显式 RAII 租约统一管理源页保护、目标页归属、原子切址与异常回滚。  
-> **核心设计**：`MigrationLease` 位于 `csrc/kv_manager/kv_lease/`，通过 `Kind::Demote` / `Kind::Promote` 统一表达双向本地迁址；`Demote` 在 `KVManager::exchange(..., plan_watermark=true)` 颁发并独占持有预领 DRAM 目标页，`Promote` 仅在启用 L2 且请求选批调用 `KVManager::prepare()` 命中 DRAM 前缀时按需颁发（目标 HBM 页直接归 `RequestKV` 所有），双向均在 `KVManager::exchange()` 边界统一结算、异常或析构由 RAII 安全回滚，**不在 `KVManager` 对外暴露散装 `commit_demote` / `commit_promote` 或裸页归还接口**。
+> **核心设计**：`MigrationLease` 位于 `csrc/kv_manager/kv_lease/`，通过 `Kind::Demote` / `Kind::Promote` 统一表达双向本地迁址；`Demote` 在 `KVManager::exchange(..., plan_watermark=true)` 颁发，`Promote` 仅在启用 L2 且请求选批调用 `KVManager::prepare()` 命中 DRAM 前缀时按需颁发；双向租约均独立持有源页 `src_pin_` 与目标页引用计数（`dst_pages_`），统一在 `KVManager::exchange()` 边界结算、异常或析构由 RAII 统一回滚（天然支持跨步异步回执，即使 Promote 所属请求已提前退场也不悬空），**不在 `KVManager` 对外暴露散装 `commit_demote` / `commit_promote` 或裸页归还接口**。
 
 ## 三类 KV 租约的职责边界
 
@@ -11,7 +11,7 @@
 | --- | --- | --- | --- | --- |
 | **`PrefixPin`** | 已发布槽位的共享读保护 | 槽位 `pins` 计数（可并发多份） | 无需结算，用完即放 | `pins--` |
 | **`PendingKV`** | 尚未发布槽位的新增生产（绑定用户 `Request`、依赖 DAG 与跨请求去重） | 唯一生产权 + 前置输入段 | `exchange()` 交回 → `publish_and_pin` | 标 `Failed` 并级联撤销下游等待方 |
-| **`MigrationLease`** | 已发布槽位的实例内池间双向迁址（`Demote`：HBM→DRAM 水位降级；`Promote`：DRAM→HBM 命中升迁） | `Demote`：不刷 LRU 的源 `PrefixPin` + 预领 DRAM 目标页；`Promote`：源 DRAM 共享读 `PrefixPin`（目标 HBM 页由 `RequestKV` 持有） | `exchange()` 交回 → `Demote` 独占 `relocate`；`Promote` 机会式 `relocate` 回 HBM（并发 pin 时保 DRAM 副本） | **RAII 自动回滚**：`Demote` 退回预领 DRAM 页 + 解锁源 pin；`Promote` 仅解锁源 DRAM pin（不误删 `RequestKV` HBM 页） |
+| **`MigrationLease`** | 已发布槽位的实例内池间双向迁址（`Demote`：HBM→DRAM 水位降级；`Promote`：DRAM→HBM 命中升迁） | `Demote`：不刷 LRU 的源 `PrefixPin` + 预领 DRAM 目标页引用；`Promote`：源 DRAM 共享读 `PrefixPin` + 目标 HBM 页独立引用（与 `RequestKV` 各自持一份引用，零额外显存） | `exchange()` 交回 → `Demote` 独占 `relocate` 移交目标页引用；`Promote` 机会式 `relocate` 回 HBM 移交目标页引用（并发 pin 时释放租约侧引用并保 DRAM 副本） | **RAII 统一回滚**：双向均退回租约持有的 `dst_pages_` 引用 + 解锁 `src_pin_`（不误删 `RequestKV` 自持的 HBM 引用，且请求提前退场时目标页仍保活） |
 
 - **与 `TransferManager` 的边界**：`MigrationLease` 仅服务**单共享域实例内部**的 L1（HBM）↔ L2（整机共享 DRAM）迁址，由控制面追踪在途带宽并经 `Engine` 下发 `ExecutionPlan.transfers` 交由本实例 GPU Worker 异步拷贝；**跨实例（P→D）与 L3（SSD / 分布式存储）** 搬运仍归 `TransferManager` 独立负责。
 
@@ -27,7 +27,7 @@
 | `key()` | 公开只读 | 被迁址槽位的 `PrefixKey{hash, group_id}` |
 | `src_pages()` / `dst_pages()` | 公开只读 | 源物理页列表与已预领的目标物理页列表；`Scheduler` 仅经 `StepPlan::migrations` 与 `InFlightSteps` 透传并保活不透明租约句柄（不读取物理页号），`Engine` 侧专门的 `KvTransferPlanner` 据此结合 `PoolBindingTable` 与 `tp_shared` 生成各 rank 物理 `KVTransferOp`。[KvTransferPlanner](../engine/kv-transfer-planner.md) · [StepPlan](../scheduler/step-plan.md) |
 | `src_pin_` | 私有 | `Demote` 经 `PrefixManager::pin_for_migration()` 取得（不刷 LRU，防止污染冷热顺序）；`Promote` 经 `PrefixManager::pin_ready()` 取得（支持多 DP 并发读保护并刷新热点时间戳） |
-| 回滚弱引用（`weak_ptr`） | 私有 | 仅 `Demote` 持有指向 `KVManager` 的目标页回收桥接；`Promote` 目标 HBM 页已写入 `RequestKV` 归请求管理，租约析构时不重复释放目标页 |
+| 回滚弱引用（`weak_ptr`） | 私有 | 双向租约统一持有指向 `KVManager` 的目标页回收桥接；未结算即析构或 `abort()` 时统一释放租约自持的 `dst_pages_` 引用并解锁 `src_pin_` |
 
 ### 多池槽位与 `tp_shared` 映射规则
 
@@ -59,7 +59,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | **1. Demote 正常成功** | Worker D2H 完成，`exchange()` 提交 `{lease, success=true}` | `PrefixManager::relocate(src_pin_, dst_pages_)` 校验 `slot.pins == 1` → 原地切址 `HBM → DRAM` 并原子释放 `src_pin_`；释放旧 `HBM` 索引引用；`state = Committed` | `DRAM` 页归入 `PrefixIndex`；旧 `HBM` 引用归零回空闲池；保留原冷 LRU 时间戳且父子链完好 |
 | **2. Demote 中途变热** | D2H 期间新请求命中该页（`pins >= 2`），随后提交 `{lease, success=true}` | `relocate(src_pin_, ...)` 检测到存在其他活跃读 pin → **拒绝迁址**；释放 `src_pin_` 并归还预领的 `DRAM` 页；`state = Aborted`，回执返回 `false` | 活跃请求的 `PrefixPin` 与热 `HBM` 页丝毫未动；预领 `DRAM` 立刻归还 |
-| **3. Promote 成功（无并发 Pin）** | Worker H2D 完成，`exchange()` 提交 `{lease, success=true}` 且 `slot.pins == 1` | `relocate(src_pin_, dst_pages_)` 原地切址 `DRAM → HBM` 并原子释放 `src_pin_`；为 `PrefixIndex` 增加 `dst_pages_` 物理引用并释放旧 `DRAM` 索引引用；`state = Committed` | 索引切回热 HBM（后续请求直接 L1 命中，零重复 H2D）；旧 DRAM 页释放；当前请求仍持自身 HBM 引用 |
-| **4. Promote 成功（多 DP / 并发 Pin）** | Worker H2D 完成，但此时其他请求或外层 `Grant.pin` 仍在读 Pin 该 DRAM 槽（`pins >= 2`） | `relocate` 返回空（保护其他并发读者视图）→ 直接释放 `src_pin_` 并置 `state = Committed`，回执返回 `true` | 共享 DRAM 副本完好供其他域继续读取；本请求正常使用已拷好的私有 HBM 页并在退场时归还 |
-| **5. 拷贝失败 / 提前析构** | 提交 `{lease, success=false}` 或 `Pending` 态析构 | `state = Aborted`；`Demote` 退回预领 `DRAM` 页并解锁源 pin；`Promote` 仅解锁源 `DRAM` pin（目标 HBM 页随失败请求退场由 `RequestKV` 统一释放） | 零物理页泄漏、零二次释放、零悬挂 pin |
+| **3. Promote 成功（无并发 Pin）** | Worker H2D 完成，`exchange()` 提交 `{lease, success=true}` 且 `slot.pins == 1` | `relocate(src_pin_, dst_pages_)` 原地切址 `DRAM → HBM` 并原子释放 `src_pin_`；将租约自持的 `dst_pages_` 引用直接移交 `PrefixIndex`，释放旧 `DRAM` 索引引用；`state = Committed` | 索引切回热 HBM（后续请求直接 L1 命中，零重复 H2D）；旧 DRAM 页释放；若请求仍在运行则继续持有其自身 HBM 引用 |
+| **4. Promote 成功（多 DP / 并发 Pin）** | Worker H2D 完成，但此时其他请求或外层 `Grant.pin` 仍在读 Pin 该 DRAM 槽（`pins >= 2`） | `relocate` 返回空（保护其他并发读者视图）→ 释放租约自持的 `dst_pages_` 引用与 `src_pin_` 并置 `state = Committed`，回执返回 `true` | 共享 DRAM 副本完好供其他域继续读取；本请求正常使用已拷好的私有 HBM 页并在退场时归还 |
+| **5. 拷贝失败 / 提前析构** | 提交 `{lease, success=false}` 或 `Pending` 态析构 | `state = Aborted`；双向统一归还租约自持的 `dst_pages_` 引用并解锁 `src_pin_`（`Promote` 请求自身的 HBM 引用仍随请求退场由 `RequestKV` 释放） | 零物理页泄漏、零二次释放、零悬挂 pin、跨步异步回执零悬空 |
 | **6. 重复提交或跨实例误交** | 已非 `Pending` 或非本实例颁发的租约再次提交 | 直接拒绝并返回 `false`，无任何副作用 | 幂等安全 |

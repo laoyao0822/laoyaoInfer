@@ -75,7 +75,7 @@ void Engine::submit(const StepPlan& plan, const KVManager& kv_manager) {
 
 void Engine::submit_cleanup(std::uint64_t step_id, std::span<const std::string> finished_ids) {
     if (!started_ || !pipeline_) throw std::logic_error("Engine must be started before submit_cleanup");
-    if (shutdown_ || finished_ids.empty()) return;
+    if (shutdown_) return;
 
     record_channel_error();
     if (!fatal_error_) dispatch_safe(pipeline_->plan_cleanup(step_id, finished_ids));

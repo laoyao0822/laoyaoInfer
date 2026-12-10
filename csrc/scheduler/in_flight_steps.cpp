@@ -1,7 +1,10 @@
 #include "scheduler/in_flight_steps.h"
 
+#include "kv_manager/kv_lease/migration_lease.h"
+
 #include <algorithm>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace laoyao::infer {
@@ -23,6 +26,13 @@ void InFlightSteps::submit(StepPlan plan) {
         }
     }
 
+    for (const auto& lease : plan.migrations) {
+        if (!lease) throw std::invalid_argument("MigrationLease in StepPlan must not be null");
+        if (pending_migrations_.contains(lease->migration_id())) {
+            throw std::invalid_argument("duplicate MigrationLease migration_id in InFlightSteps");
+        }
+    }
+
     last_submitted_step_ = plan.step_id;
     for (const auto& item : plan.items) {
         auto& tracking = by_request_[item.request_id];
@@ -30,13 +40,16 @@ void InFlightSteps::submit(StepPlan plan) {
         tracking.is_decode = is_decode;
         tracking.submitted_end = is_decode ? std::max(tracking.submitted_end, item.end) : item.end;
     }
-    in_flight_migrations_ += plan.migrations.size();
+    for (auto& lease : plan.migrations) {
+        const auto id = lease->migration_id();
+        pending_migrations_.emplace(id, std::move(lease));
+    }
+    plan.migrations.clear();
     pending_.push_back(std::move(plan));
 }
 
-StepResult InFlightSteps::complete(StepResult result,
-                                   std::vector<std::shared_ptr<const MigrationLease>>* completed_migrations) {
-    if (pending_.empty() || result.step_id != pending_.front().step_id ||
+StepResult InFlightSteps::complete(StepResult result) {
+    if (!result.step_id || pending_.empty() || *result.step_id != pending_.front().step_id ||
         result.items.size() != pending_.front().items.size()) {
         throw std::invalid_argument("StepResult does not match earliest in-flight StepPlan");
     }
@@ -50,8 +63,6 @@ StepResult InFlightSteps::complete(StepResult result,
 
     auto plan = std::move(pending_.front());
     pending_.pop_front();
-    in_flight_migrations_ -= plan.migrations.size();
-    if (completed_migrations) *completed_migrations = std::move(plan.migrations);
     StepResult accepted{.step_id = plan.step_id, .completed_transfers = std::move(result.completed_transfers)};
     accepted.items.reserve(plan.items.size());
 
@@ -69,6 +80,27 @@ StepResult InFlightSteps::complete(StepResult result,
         if (!discarded) accepted.items.push_back(std::move(res));
     }
     return accepted;
+}
+
+std::vector<std::pair<std::shared_ptr<const MigrationLease>, bool>> InFlightSteps::take_completed_migrations(
+    std::span<const TransferResult> results) {
+    std::unordered_set<std::uint64_t> seen;
+    seen.reserve(results.size());
+    for (const auto& done : results) {
+        if (!seen.insert(done.transfer_id).second) {
+            throw std::logic_error("duplicate transfer_id in StepResult");
+        }
+        if (!pending_migrations_.contains(done.transfer_id)) {
+            throw std::logic_error("unknown transfer_id in StepResult");
+        }
+    }
+    std::vector<std::pair<std::shared_ptr<const MigrationLease>, bool>> out;
+    out.reserve(results.size());
+    for (const auto& done : results) {
+        auto node = pending_migrations_.extract(done.transfer_id);
+        out.emplace_back(std::move(node.mapped()), done.success);
+    }
+    return out;
 }
 
 void InFlightSteps::mark_draining(const std::string& request_id) {

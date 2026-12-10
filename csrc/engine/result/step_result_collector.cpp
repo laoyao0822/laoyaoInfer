@@ -21,15 +21,21 @@ void StepResultCollector::track_step(const StepPlan& plan, std::span<const Execu
             primary_dp < topology_.dp_size() ? topology_.output_rank(primary_dp) : topology_.output_rank(0);
         pending.items.push_back({item.request_id, item.end, primary_rank});
     }
-    pending.expected_transfer_ids.reserve(plan.migrations.size());
-    for (const auto& lease : plan.migrations) {
-        if (lease) pending.expected_transfer_ids.push_back(lease->migration_id());
-    }
-
     for (const auto& exec : dispatched_plans) {
-        if (exec.rank < topology_.world_size() && topology_.is_output_rank(exec.rank) &&
-            (exec.kind == ExecutionKind::Prefill || exec.kind == ExecutionKind::Decode || !exec.transfers.empty())) {
-            pending.expected_output_ranks.push_back(exec.rank);
+        if (exec.rank < topology_.world_size()) {
+            if (topology_.is_output_rank(exec.rank) &&
+                (exec.kind == ExecutionKind::Prefill || exec.kind == ExecutionKind::Decode || !exec.transfers.empty())) {
+                pending.expected_output_ranks.push_back(exec.rank);
+            }
+            for (const auto& op : exec.transfers) {
+                pending_transfers_[op.transfer_id].remaining_ranks.insert(exec.rank);
+            }
+        }
+    }
+    // 若提交前通道已故障（dispatched_plans 为空），仍登记本步迁移 ID 供故障排空统一回报失败。
+    if (dispatched_plans.empty()) {
+        for (const auto& lease : plan.migrations) {
+            if (lease) (void)pending_transfers_.try_emplace(lease->migration_id());
         }
     }
     std::ranges::sort(pending.expected_output_ranks);
@@ -42,40 +48,79 @@ void StepResultCollector::track_step(const StepPlan& plan, std::span<const Execu
 }
 
 void StepResultCollector::push_output(WorkerOutput output) {
-    if (output.rank >= topology_.world_size() || !topology_.is_output_rank(output.rank)) {
-        record_protocol_error("received WorkerOutput from non-output rank");
+    if (output.rank >= topology_.world_size()) {
+        record_protocol_error("received WorkerOutput from out-of-range rank");
         return;
     }
-    auto& step_outputs = ready_outputs_[output.step_id];
+    if (output.step_id.has_value()) {
+        if (!topology_.is_output_rank(output.rank)) {
+            record_protocol_error("received step WorkerOutput from non-output rank");
+            return;
+        }
+    } else if (!output.items.empty() || output.completed_transfers.empty()) {
+        record_protocol_error("received invalid transfer-only WorkerOutput");
+        return;
+    }
+
+    for (const auto& done : output.completed_transfers) {
+        const auto it = pending_transfers_.find(done.transfer_id);
+        if (it == pending_transfers_.end() || it->second.remaining_ranks.erase(output.rank) == 0) {
+            record_protocol_error("received unexpected or duplicate transfer ack");
+            continue;
+        }
+        it->second.success = it->second.success && done.success;
+        if (it->second.remaining_ranks.empty()) {
+            ready_transfers_.push_back(TransferResult{done.transfer_id, it->second.success});
+            pending_transfers_.erase(it);
+        }
+    }
+    output.completed_transfers.clear();
+
+    if (!output.step_id) return;
+    auto& step_outputs = ready_outputs_[*output.step_id];
     if (!step_outputs.emplace(output.rank, std::move(output)).second) {
         record_protocol_error("duplicate WorkerOutput for step");
     }
 }
 
 std::optional<StepResult> StepResultCollector::try_pop_result(bool has_fatal_error) {
-    if (pending_steps_.empty()) return std::nullopt;
+    const bool fatal = has_fatal_error || protocol_error_.has_value();
+    if (fatal) flush_pending_transfers_as_failed();
 
-    const auto& front = pending_steps_.front();
-    if (const auto it = ready_outputs_.find(front.step_id); it != ready_outputs_.end()) {
-        const bool all_arrived = !front.expected_output_ranks.empty() &&
-                                 std::ranges::all_of(front.expected_output_ranks,
-                                                     [&](std::size_t rank) { return it->second.contains(rank); });
-        if (all_arrived) {
+    if (!pending_steps_.empty()) {
+        const auto& front = pending_steps_.front();
+        if (const auto it = ready_outputs_.find(front.step_id); it != ready_outputs_.end()) {
+            const bool all_arrived = !front.expected_output_ranks.empty() &&
+                                     std::ranges::all_of(front.expected_output_ranks,
+                                                         [&](std::size_t rank) { return it->second.contains(rank); });
+            if (all_arrived) {
+                auto pending = std::move(pending_steps_.front());
+                pending_steps_.pop_front();
+                in_flight_count_.store(pending_steps_.size(), std::memory_order_release);
+                auto outputs = std::move(it->second);
+                ready_outputs_.erase(it);
+                auto result = assemble(pending, std::move(outputs));
+                result.completed_transfers = std::exchange(ready_transfers_, {});
+                return result;
+            }
+        }
+        if (fatal) {
             auto pending = std::move(pending_steps_.front());
             pending_steps_.pop_front();
             in_flight_count_.store(pending_steps_.size(), std::memory_order_release);
-            auto outputs = std::move(it->second);
-            ready_outputs_.erase(it);
-            return assemble(pending, std::move(outputs));
+            ready_outputs_.erase(pending.step_id);
+            auto result = make_failed_result(pending);
+            result.completed_transfers = std::exchange(ready_transfers_, {});
+            return result;
         }
     }
 
-    if (has_fatal_error || protocol_error_.has_value()) {
-        auto pending = std::move(pending_steps_.front());
-        pending_steps_.pop_front();
-        in_flight_count_.store(pending_steps_.size(), std::memory_order_release);
-        ready_outputs_.erase(pending.step_id);
-        return make_failed_result(pending);
+    if (!ready_transfers_.empty()) {
+        return StepResult{
+            .step_id = std::nullopt,
+            .items = {},
+            .completed_transfers = std::exchange(ready_transfers_, {}),
+        };
     }
     return std::nullopt;
 }
@@ -90,8 +135,6 @@ StepResult StepResultCollector::assemble(const PendingStep& step,
     // 按 (rank, request_id) 建立索引：同 rank 内禁止重复 request_id；多域 CP 取主域输出并汇聚失败标记。
     std::unordered_map<std::size_t, std::unordered_map<std::string, WorkerItemOutput*>> by_rank_id;
     std::unordered_set<std::string> failed_anywhere;
-    std::vector<std::uint64_t> transfer_order;
-    std::unordered_map<std::uint64_t, bool> transfer_ok;
     StepResult result{.step_id = step.step_id};
 
     for (const auto rank : step.expected_output_ranks) {
@@ -104,21 +147,6 @@ StepResult StepResultCollector::assemble(const PendingStep& step,
                 return make_failed_result(step);
             }
             if (item.failed) failed_anywhere.insert(item.request_id);
-        }
-        for (const auto& done : out.completed_transfers) {
-            auto [it, inserted] = transfer_ok.emplace(done.transfer_id, done.success);
-            if (inserted) {
-                transfer_order.push_back(done.transfer_id);
-            } else {
-                it->second = it->second && done.success;
-            }
-        }
-    }
-    result.completed_transfers.reserve(transfer_order.size() + step.expected_transfer_ids.size());
-    for (const auto id : transfer_order) result.completed_transfers.push_back(TransferResult{id, transfer_ok.at(id)});
-    for (const auto expected_id : step.expected_transfer_ids) {
-        if (!transfer_ok.contains(expected_id)) {
-            result.completed_transfers.push_back(TransferResult{expected_id, /*success=*/false});
         }
     }
 
@@ -171,11 +199,17 @@ StepResult StepResultCollector::make_failed_result(const PendingStep& step) {
     for (const auto& expected : step.items) {
         result.items.push_back(ItemResult{expected.request_id, 0, {}, /*failed=*/true});
     }
-    result.completed_transfers.reserve(step.expected_transfer_ids.size());
-    for (const auto transfer_id : step.expected_transfer_ids) {
-        result.completed_transfers.push_back(TransferResult{transfer_id, /*success=*/false});
-    }
     return result;
+}
+
+void StepResultCollector::flush_pending_transfers_as_failed() {
+    if (pending_transfers_.empty()) return;
+    std::vector<std::uint64_t> ids;
+    ids.reserve(pending_transfers_.size());
+    for (const auto& [id, _] : pending_transfers_) ids.push_back(id);
+    std::ranges::sort(ids);
+    for (const auto id : ids) ready_transfers_.push_back(TransferResult{id, /*success=*/false});
+    pending_transfers_.clear();
 }
 
 void StepResultCollector::record_protocol_error(std::string message) {

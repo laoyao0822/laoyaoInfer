@@ -357,7 +357,8 @@ std::vector<std::uint8_t> encode_execution_plan(const ExecutionPlan& plan) {
 
 std::vector<std::uint8_t> encode_worker_output(const WorkerOutput& output) {
     Writer w(MsgType::ExecOutput);
-    w.u64(output.step_id);
+    w.flag(output.step_id.has_value());
+    if (output.step_id) w.u64(*output.step_id);
     w.u32(static_cast<std::uint32_t>(output.rank));
     w.count(output.items.size());
     for (const auto& item : output.items) {
@@ -583,7 +584,7 @@ ExecutionPlan decode_execution_plan(std::span<const std::uint8_t> payload) {
 WorkerOutput decode_worker_output(std::span<const std::uint8_t> payload) {
     Reader r(payload);
     WorkerOutput output;
-    output.step_id = r.u64();
+    if (r.flag()) output.step_id = r.u64();
     output.rank = r.u32();
     const auto num_items = static_cast<std::size_t>(r.u32());
     output.items.reserve(num_items);

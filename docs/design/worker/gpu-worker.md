@@ -15,7 +15,7 @@ python/laoyao_infer/
 ├── attention/           # 按模型架构拆分的 Attention 后端：消费 kv_pool 零拷贝视图，自治块表/状态表与算子元数据
 ├── layers/              # 模型无关基础层（Linear / Norm / RoPE / Sampler / MoE），预留对接独立算子库 laoyaoOps
 ├── models/              # 模型注册与纯 PyTorch 模型前向（只调 layers/ 与 attention/）
-└── worker/              # 顶层薄编排：worker_main / model_runner / request_slots / forward_context / cuda_graph_runner
+└── worker/              # 顶层薄编排：worker_main / model_runner / local_transfer_executor / request_slots / forward_context / cuda_graph_runner
 ```
 
 | 模块 | 职责边界 | 禁止侵入 |

@@ -42,6 +42,14 @@ class ForwardContext:
     cp_meta: Any = None
     pp_meta: Any = None
     aux_hidden_out: Optional[torch.Tensor] = None  # bf16 [T, num_aux * H], preallocated for MTP/DSpark tapping
+    layer_ready_events: Optional[dict[tuple[int, int], torch.cuda.Event]] = None
+
+    def wait_layer_ready(self, local_group_id: int, local_layer_idx: int) -> None:
+        """GPU-side wait for per-layer H2D Promote completion before accessing this layer's KV/State."""
+        if self.layer_ready_events is not None:
+            ev = self.layer_ready_events.get((local_group_id, local_layer_idx))
+            if ev is not None:
+                torch.cuda.current_stream().wait_event(ev)
 
 
 _CURRENT_CONTEXT: Optional[ForwardContext] = None

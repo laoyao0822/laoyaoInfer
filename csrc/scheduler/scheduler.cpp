@@ -54,10 +54,16 @@ std::optional<StepPlan> Scheduler::step(std::span<const DomainLoad> domain_loads
 }
 
 void Scheduler::apply_result(StepResult result) {
-    std::vector<std::shared_ptr<const MigrationLease>> leases;
-    const auto accepted = in_flight_.complete(std::move(result), &leases);
-    if (!leases.empty() || !accepted.completed_transfers.empty()) {
-        settle_migrations(std::move(leases), accepted.completed_transfers);
+    if (!result.step_id) {
+        if (!result.items.empty()) {
+            throw std::invalid_argument("transfer-only StepResult must have empty items");
+        }
+        if (!result.completed_transfers.empty()) settle_migrations(result.completed_transfers);
+        return;
+    }
+    const auto accepted = in_flight_.complete(std::move(result));
+    if (!accepted.completed_transfers.empty()) {
+        settle_migrations(accepted.completed_transfers);
     }
     for (const auto& item : accepted.items) {
         auto* request = active_requests_.find(item.request_id);
@@ -90,25 +96,15 @@ void Scheduler::take_inbound(std::uint64_t step_id) {
     }
 }
 
-void Scheduler::settle_migrations(std::vector<std::shared_ptr<const MigrationLease>> leases,
-                                  std::span<const TransferResult> results) {
-    std::unordered_map<std::uint64_t, bool> by_id;
-    by_id.reserve(results.size());
-    for (const auto& done : results) {
-        if (!by_id.emplace(done.transfer_id, done.success).second) {
-            throw std::logic_error("duplicate transfer_id in StepResult");
-        }
-    }
+void Scheduler::settle_migrations(std::span<const TransferResult> results) {
+    auto taken = in_flight_.take_completed_migrations(results);
+    if (taken.empty()) return;
     std::vector<KVManager::MigrationCompletion> completions;
-    completions.reserve(leases.size());
-    for (auto& lease : leases) {
-        const auto it = by_id.find(lease->migration_id());
-        if (it == by_id.end()) throw std::logic_error("missing transfer_id in StepResult");
-        completions.push_back({std::move(lease), it->second});
-        by_id.erase(it);
+    completions.reserve(taken.size());
+    for (auto& [lease, ok] : taken) {
+        completions.push_back({std::move(lease), ok});
     }
-    if (!by_id.empty()) throw std::logic_error("unknown transfer_id in StepResult");
-    if (!completions.empty()) (void)kv_manager_->exchange({}, {}, {}, completions);
+    (void)kv_manager_->exchange({}, {}, {}, completions);
 }
 
 std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(std::span<const DomainLoad> domain_loads,

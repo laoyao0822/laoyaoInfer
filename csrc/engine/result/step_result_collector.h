@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace laoyao::infer {
@@ -53,12 +54,17 @@ private:
         std::uint64_t step_id = 0;
         std::chrono::steady_clock::time_point submitted_at{};
         std::vector<ExpectedItem> items;
-        std::vector<std::uint64_t> expected_transfer_ids;
         std::vector<std::size_t> expected_output_ranks;
+    };
+
+    struct PendingTransfer {
+        std::unordered_set<std::size_t> remaining_ranks;
+        bool success = true;
     };
 
     StepResult assemble(const PendingStep& step, std::unordered_map<std::size_t, WorkerOutput> outputs);
     static StepResult make_failed_result(const PendingStep& step);
+    void flush_pending_transfers_as_failed();
     void record_protocol_error(std::string message);
 
     ParallelTopology topology_;
@@ -66,6 +72,8 @@ private:
     std::deque<PendingStep> pending_steps_;
     std::atomic<std::size_t> in_flight_count_{0};
     std::unordered_map<std::uint64_t, std::unordered_map<std::size_t, WorkerOutput>> ready_outputs_;
+    std::unordered_map<std::uint64_t, PendingTransfer> pending_transfers_;
+    std::vector<TransferResult> ready_transfers_;
     std::optional<std::string> protocol_error_;
 };
 
