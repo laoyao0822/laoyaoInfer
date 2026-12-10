@@ -8,6 +8,7 @@ from typing import Any, Optional, Sequence, Union
 
 import laoyao_ops
 import torch
+import torch.distributed as dist
 
 from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase
 from laoyao_infer.attention.kda_attn import KdaBackend
@@ -20,12 +21,16 @@ from laoyao_infer.ipc.wire_codec import (
     GraphMode,
     GroupSlotDelta,
     KVInitPlan,
+    KVTransferOp,
     NewRequestExec,
+    PoolTier,
+    TransferResult,
     WorkerItemOutput,
     WorkerOutput,
     WorkerSpec,
 )
-from laoyao_infer.kv_pool import GroupPoolSpec, KVPoolStore
+from laoyao_infer.kernels import copy_kv_pages
+from laoyao_infer.kv_pool import GroupPoolSpec, KVPoolStore, PhysicalKVPool
 from laoyao_infer.layers.latent_moe import LatentMoE
 from laoyao_infer.layers.sampler import Sampler
 from laoyao_infer.models.registry import build_model, load_model_config, resolve_dtype
@@ -60,6 +65,12 @@ class WorkerConfig:
     role: str = "hybrid"
     speculative_model_path: str = ""
     num_speculative_tokens: int = 0
+
+
+@dataclass(frozen=True)
+class _StepTransferState:
+    transfer_ids: list[int]
+    has_sharded_transfer: bool
 
 
 class ModelRunner:
@@ -180,6 +191,9 @@ class ModelRunner:
         self.cuda_graph_runner: Optional[CudaGraphRunner] = None
         self._kv_initialized = False
         self.kv_pool_store: Optional[KVPoolStore] = None
+        self._transfer_stream: Optional[torch.cuda.Stream] = None
+        self._ev_h2d_done: Optional[torch.cuda.Event] = None
+        self._ev_before_xfer: Optional[torch.cuda.Event] = None
 
     def _group_layers_into_backends(self) -> None:
         """Group model AttentionLayerBase modules by backend_key() into shared AttentionBackends."""
@@ -361,6 +375,11 @@ class ModelRunner:
 
     def close(self) -> None:
         """Destroy captured graphs first, then release EP buffers, KV pools, and pinned HostDRAM."""
+        if self._transfer_stream is not None:
+            self._transfer_stream.synchronize()
+            self._transfer_stream = None
+            self._ev_h2d_done = None
+            self._ev_before_xfer = None
         if self.speculator is not None:
             self.speculator.close()
         if self.cuda_graph_runner is not None:
@@ -491,6 +510,65 @@ class ModelRunner:
         )
         return batch, sampled_req_slots, sampled_positions
 
+    def _start_local_transfers(self, transfers: Sequence[KVTransferOp]) -> Optional[_StepTransferState]:
+        """Launch H2D (Promote) before Forward and overlap D2H (Demote) on the dedicated DMA stream."""
+        if not transfers:
+            return None
+        assert self.kv_pool_store is not None
+        if self._transfer_stream is None:
+            self._transfer_stream = torch.cuda.Stream(device=self.device)
+            self._ev_h2d_done = torch.cuda.Event()
+            self._ev_before_xfer = torch.cuda.Event()
+        assert self._ev_h2d_done is not None and self._ev_before_xfer is not None
+
+        h2d_by_pair: dict[tuple[int, int], tuple[PhysicalKVPool, PhysicalKVPool, list[tuple[int, int]]]] = {}
+        d2h_by_pair: dict[tuple[int, int], tuple[PhysicalKVPool, PhysicalKVPool, list[tuple[int, int]]]] = {}
+        seen_ids: set[int] = set()
+        transfer_ids: list[int] = []
+        has_sharded = False
+
+        for op in transfers:
+            if op.transfer_id not in seen_ids:
+                seen_ids.add(op.transfer_id)
+                transfer_ids.append(op.transfer_id)
+            src_pool = self.kv_pool_store.get(op.src_local_pool_id)
+            dst_pool = self.kv_pool_store.get(op.dst_local_pool_id)
+            if not dst_pool.tp_shared:
+                has_sharded = True
+            target = d2h_by_pair if dst_pool.tier == PoolTier.HOST_DRAM else h2d_by_pair
+            key = (op.src_local_pool_id, op.dst_local_pool_id)
+            entry = target.get(key)
+            if entry is None:
+                target[key] = (src_pool, dst_pool, [(op.src_page_id, op.dst_page_id)])
+            else:
+                entry[2].append((op.src_page_id, op.dst_page_id))
+
+        compute_stream = torch.cuda.current_stream(self.device)
+        # 在本步前向与 H2D wait 之前打点：保证 H2D 不覆写前序在途读页、D2H 读到前序写完的热页，且 D2H 与本步前向并行。
+        self._ev_before_xfer.record(compute_stream)
+        self._transfer_stream.wait_event(self._ev_before_xfer)
+        if h2d_by_pair:
+            copy_kv_pages(list(h2d_by_pair.values()), stream=self._transfer_stream)
+            self._ev_h2d_done.record(self._transfer_stream)
+            compute_stream.wait_event(self._ev_h2d_done)
+        if d2h_by_pair:
+            copy_kv_pages(list(d2h_by_pair.values()), stream=self._transfer_stream)
+
+        return _StepTransferState(transfer_ids=transfer_ids, has_sharded_transfer=has_sharded)
+
+    def _finish_local_transfers(self, state: Optional[_StepTransferState]) -> list[TransferResult]:
+        """Wait for DMA stream completion (and TP shard barrier when needed) before returning transfer acks."""
+        if state is None:
+            return []
+        assert self._transfer_stream is not None
+        self._transfer_stream.synchronize()
+        ps = get_parallel_state()
+        if ps.tp_size > 1 and state.has_sharded_transfer:
+            dist.barrier(group=ps.tp_group)
+        if self.rank != self.output_rank:
+            return []
+        return [TransferResult(transfer_id=tid, success=True) for tid in state.transfer_ids]
+
     @torch.inference_mode()
     def execute_plan(self, plan: ExecutionPlan) -> Optional[WorkerOutput]:
         """Execute one ExecutionPlan step and return WorkerOutput on output_rank (None for Cleanup/Dummy/non-output)."""
@@ -501,7 +579,7 @@ class ModelRunner:
         if self.speculator is not None:
             self.speculator.sync_before_target_step()
 
-        # 1. 先释放退场请求槽位（支持同步同名 request_id 重入），Cleanup 步直接返回。
+        # 1. 先释放退场请求槽位（支持同步同名 request_id 重入），随后启动本步本地 HBM<->DRAM 搬运。
         if plan.finished_request_ids:
             freed = self.request_slots.free_requests(plan.finished_request_ids)
             if freed:
@@ -509,20 +587,28 @@ class ModelRunner:
                     backend.free_slots(freed)
                 if self.speculator is not None:
                     self.speculator.free_requests(freed)
+
+        xfer_state = self._start_local_transfers(plan.transfers)
         if plan.kind == ExecutionKind.CLEANUP:
+            done_xfers = self._finish_local_transfers(xfer_state)
+            if done_xfers:
+                return WorkerOutput(step_id=plan.step_id, rank=self.rank, items=[], completed_transfers=done_xfers)
             return None
 
         use_graph = plan.graph_meta is not None and plan.graph_meta.mode == GraphMode.FULL
         if use_graph and self.cuda_graph_runner is None:
             raise RuntimeError("ExecutionPlan requested GraphMode.FULL but ModelRunner has CUDA Graph disabled")
 
-        # 2. Dummy 步走完模型前向以配合多卡集合通信（Graph 锁步下直接回放对应 bucket 且全行 is_padding=True），不采样、不回包。
+        # 2. Dummy 步走完模型前向以配合多卡集合通信（Graph 锁步下直接回放对应 bucket 且全行 is_padding=True），仅携带搬运时回包。
         if plan.kind == ExecutionKind.DUMMY:
             if use_graph:
                 assert plan.graph_meta is not None and self.cuda_graph_runner is not None
                 _ = self.cuda_graph_runner.replay(plan.graph_meta.padded_bs, 0, None, ep_meta=plan.ep_meta)
             else:
                 _ = self._run_forward(self._dummy_batch, ep_meta=plan.ep_meta, is_dummy=True)
+            done_xfers = self._finish_local_transfers(xfer_state)
+            if done_xfers:
+                return WorkerOutput(step_id=plan.step_id, rank=self.rank, items=[], completed_transfers=done_xfers)
             return None
 
         # 3. 登记入场请求、查找驻留槽位并向各 AttentionBackend 应用 KV/State 增量。
@@ -553,8 +639,9 @@ class ModelRunner:
                 backend.apply_deltas(deltas_by_group[gid])
 
         if not items:
+            done_xfers = self._finish_local_transfers(xfer_state)
             if self.rank == self.output_rank:
-                return WorkerOutput(step_id=plan.step_id, rank=self.rank, items=[])
+                return WorkerOutput(step_id=plan.step_id, rank=self.rank, items=[], completed_transfers=done_xfers)
             return None
 
         # 4a. 启用 MTP 的 Decode 步：GPU 自治统一 Q=1+K Target Verify -> 拒绝采样 -> 副流状态提交 ∥ Draft。
@@ -611,6 +698,7 @@ class ModelRunner:
                 self.speculator.sync_before_target_step()
                 if self.rank != self.output_rank:
                     torch.cuda.current_stream(self.device).synchronize()
+            done_xfers = self._finish_local_transfers(xfer_state)
             if self.rank != self.output_rank:
                 return None
 
@@ -631,7 +719,9 @@ class ModelRunner:
                 )
                 for (req, _slot), row in zip(items, packed_out)
             ]
-            return WorkerOutput(step_id=plan.step_id, rank=self.rank, items=out_items)
+            return WorkerOutput(
+                step_id=plan.step_id, rank=self.rank, items=out_items, completed_transfers=done_xfers
+            )
 
         # 4b. 常规路径（非 MTP 全流程 & MTP 的 Prefill 步）：按控制面决策走 Full CUDA Graph 回放或 Eager 前向。
         batch, sampled_req_slots, sampled_positions = self._build_step_batch(items)
@@ -681,6 +771,8 @@ class ModelRunner:
         if self._sync_after_step and (self.rank != self.output_rank or sampled_tokens_gpu is None):
             torch.cuda.current_stream(self.device).synchronize()
 
+        done_xfers = self._finish_local_transfers(xfer_state)
+
         # 7. 仅 output_rank 执行唯一一次小张量 D2H 并封装 WorkerOutput 回包。
         if self.rank != self.output_rank:
             return None
@@ -702,4 +794,6 @@ class ModelRunner:
                     failed=False,
                 )
             )
-        return WorkerOutput(step_id=plan.step_id, rank=self.rank, items=out_items)
+        return WorkerOutput(
+            step_id=plan.step_id, rank=self.rank, items=out_items, completed_transfers=done_xfers
+        )

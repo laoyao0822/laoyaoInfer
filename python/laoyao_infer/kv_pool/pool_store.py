@@ -38,6 +38,7 @@ class PoolLayoutSpec:
     local_pool_id: int
     num_layers: int
     page_bytes_per_layer: int
+    tp_shared: bool = False
 
     @property
     def bytes_per_block(self) -> int:
@@ -61,6 +62,7 @@ class PhysicalKVPool:
         data: torch.Tensor,
         *,
         page_offset: int,
+        tp_shared: bool = False,
         shared_buf: Optional[SharedPinnedBuffer] = None,
     ) -> None:
         self.local_pool_id = local_pool_id
@@ -69,6 +71,7 @@ class PhysicalKVPool:
         self.num_blocks = num_blocks
         self.page_bytes_per_layer = page_bytes_per_layer
         self.page_offset = page_offset
+        self.tp_shared = tp_shared
         self._data: Optional[torch.Tensor] = data
         self._shared_buf = shared_buf
 
@@ -125,8 +128,10 @@ class KVPoolStore:
         num_groups = len(group_specs)
         specs: dict[int, PoolLayoutSpec] = {}
         for gid, g in enumerate(group_specs):
-            specs[gid] = PoolLayoutSpec(gid, g.num_layers, g.page_bytes_per_layer)
-            specs[num_groups + gid] = PoolLayoutSpec(num_groups + gid, g.num_layers, g.page_bytes_per_layer)
+            specs[gid] = PoolLayoutSpec(gid, g.num_layers, g.page_bytes_per_layer, tp_shared=False)
+            specs[num_groups + gid] = PoolLayoutSpec(
+                num_groups + gid, g.num_layers, g.page_bytes_per_layer, tp_shared=g.tp_shared_dram
+            )
         return specs
 
     @classmethod
@@ -376,6 +381,7 @@ class KVPoolStore:
                         page_bytes_per_layer=spec.page_bytes_per_layer,
                         data=data,
                         page_offset=0,
+                        tp_shared=spec.tp_shared,
                         shared_buf=shared_buf,
                     )
                 else:

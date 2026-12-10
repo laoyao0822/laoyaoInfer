@@ -9,6 +9,7 @@
 python/laoyao_infer/
 ├── ipc/                 # [已有] wire_codec.py：与 C++ IpcWorkerChannel 字节对齐的二进制帧与 IpcSocket（含 SCM_RIGHTS 收 fd）
 ├── kv_pool/             # 物理 KV 池生命周期与共享内存管理：SharedPinnedBuffer / PhysicalKVPool / KVPoolStore
+├── kernels/             # 轻量/临时框架内算子（零编译链，如 0-SM cuMemcpyBatchAsync_v2 批量页搬运；沉淀进 laoyaoOps 后移除）
 ├── distributed/         # NCCL 进程组（TP / PP / CP / EP）与集合通信原语
 ├── weights/             # safetensors 分片流式读取与按 TP/EP 切分（对应 coredesign #14 WeightManager）
 ├── attention/           # 按模型架构拆分的 Attention 后端：消费 kv_pool 零拷贝视图，自治块表/状态表与算子元数据
@@ -21,6 +22,7 @@ python/laoyao_infer/
 | --- | --- | --- |
 | **`ipc/`** | 二进制帧编解码与 `IpcSocket` 收发（含启动期 `SCM_RIGHTS` 收 `fd`） | 不碰 PyTorch、CUDA、模型 |
 | **`kv_pool/`** | 统一 `Layer-First` HBM/DRAM 物理页池分配、`memfd` `mmap` 与 `cudaHostRegister` 生命周期管理 | 不碰 `attention/`、`models/`、`distributed/`、`worker/` |
+| **`kernels/`** | 轻量/临时算子孵化区（仅纯 Triton 或 `ctypes` 调系统库，如 `kv_copy.py` 0-SM 批量 DMA 搬运） | 不放重计算核、不引入构建链、不留 fallback 双分支 |
 | **`distributed/`** | TP/PP/CP/EP 通信组与集合原语 | 不碰 IPC、调度、块表 |
 | **`weights/`** | 权重流式加载、量化读取与按并行度切分 | 不碰 IPC、KV 池、前向执行 |
 | **`attention/`** | 按模型架构消费 `kv_pool/` 零拷贝视图，自治块表/状态表与算子元数据 | 不碰 IPC、共享内存，**不认 `request_id`**（只认 `req_slot` 与 `local_group_id`） |

@@ -58,9 +58,13 @@ flowchart TD
   2. **原生支撑逐层异步重叠（Per-Layer Overlap）**：H2D 升迁可按层 `l = 0..L-1` 依次拷入并记录 per-layer CUDA Event，前向算到第 `l` 层时 GPU 侧等待第 `l` 层 Event，实现后层 H2D 与前层计算完全重叠；
   3. **HBM 与 DRAM 零转置同构**：无需 GPU staging 转置缓冲，全架构（Full / SWA / MLA / KDA 及 `laoyaoOps` 打包量化格式 `FP8_DS_MLA`、`MXFP4`）均以统一字节页槽表达。
 
-## 与 `laoyaoOps` 搬运算子的边界预留
+## HBM ↔ 共享 Host DRAM 批量 DMA 搬运与 `laoyaoOps` 演进
 
-本层**只负责物理池创建、视图暴露与资源释放，不内置搬运算子实现**；后续接入 D2H / H2D 数据面时，直接将 `PhysicalKVPool.data`（`uint8`）与页号索引（含 `page_offset` 偏移）喂给独立算子库 `laoyaoOps` 提供的模型无关批量搬运原语（单层 `transfer_kv_layer` / 全层 `transfer_kv_all_layers`，底层按尺寸走 `cuMemcpyBatchAsync` 或 CuTe/Triton UVA kernel）。
+- 本层只负责物理池创建、视图暴露与资源释放，搬运执行由独立轻量模块 `python/laoyao_infer/kernels/kv_copy.py` 承载（未来 `laoyaoOps` 提供对应 AOT 算子后直接替换并移除）。
+- **`copy_kv_pages()` 0-SM 批量拷贝**：将同向离散页对按 `(src_pool, dst_pool)` 分组合并连续页段，单次调用 CUDA 13 驱动原语 `cuMemcpyBatchAsync_v2`（携带 `CU_MEMCPY_SRC_ACCESS_ORDER_STREAM | CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE`）提交全部层/页的 Copy Engine DMA 传输，支持全层一次提交或指定单层 `layer_idx`。
+- **与计算流的重叠与回执同步**（位于 `ModelRunner.execute_plan()`）：
+  - **Promote（H2D：DRAM → HBM）**：在独立 `transfer_stream` 发起后记录 GPU Event 并由计算流 `wait_event`，零 CPU 同步即保证本步前向立即可见热页；
+  - **Demote（D2H：HBM → DRAM）**：在计算流前序写入打点后由 `transfer_stream` 等待该点并与本步前向并行拷回共享 DRAM，步骤末尾同步 `transfer_stream`；涉及 `TP > 1` 且目标非 `tp_shared` 的分片池（如 KDA / GQA / SWA）时经 `tp_group` 轻同步后再由 `output_rank` 回传 `completed_transfers`。
 
 ## Fail-Fast 与生命周期清理
 
