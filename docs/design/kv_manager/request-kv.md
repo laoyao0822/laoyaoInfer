@@ -10,8 +10,8 @@
 | 缓存组 | 槽位推进方式 | 命中前缀复用 | 确认推进后的发布与回收 |
 | --- | --- | --- | --- |
 | **Full** | 按逻辑页持续向后扩展（含未满尾页） | 直接共享命中页（零拷贝） | 新写满整页自动发布进 `PrefixManager`；请求结束前不裁剪 |
-| **SWA** | 按逻辑页向后扩展，只保留滑动窗口内存活页 | 直接共享窗口内命中页；忽略已过窗的迟到页 | 先将新写满整页发布进 `PrefixManager`，再裁剪滑出窗口的老页并归还物理引用 |
-| **KDA** | 持有 1 份运行期独占可写状态槽，不随长度增页 | 不占可写槽，只读快照作首步初态输入，kernel 直读写出（零额外拷贝）；忽略落后于已确认进度的旧快照 | Prefill 算子内顺路导出快照、Decode 跨边界零拷贝双槽 COW 轮转并在确认后发布（满池 best-effort 跳过）；首步确认跨过快照位置后释放 `restore_from` 引用（[LinearState 前缀快照](linear-state-snapshot.md)） |
+| **SWA** | 按逻辑页向后扩展，只保留滑动窗口内存活页；可选 `extra_query_tokens`（如 MTP Draft）仅作用于备槽上界 `target_tokens + extra_query_tokens` 预留 scratch 槽 | 直接共享窗口内命中页；忽略已过窗的迟到页 | 仅按 `confirmed_tokens` 发布满页（绝不发布 scratch 页），再裁剪滑出窗口的老页并归还物理引用 |
+| **KDA** | 持有 1 份运行期独占可写状态槽，不随长度增页 | 不占可写槽，只读快照作首步初态输入，kernel 直读写出（零额外拷贝）；忽略落后于已确认进度的旧快照 | Prefill 算子内顺路导出、非 MTP Decode 双槽 COW 轮转、MTP Decode 持久单挂钩顺路导出，均按满池 best-effort 跳过并在确认后发布；首步确认跨过快照位置后释放 `restore_from` 引用（[LinearState 前缀快照](linear-state-snapshot.md)） |
 
 ## 核心原则
 

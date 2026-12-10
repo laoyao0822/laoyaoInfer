@@ -12,6 +12,8 @@ namespace laoyao::infer {
 struct CudaGraphPlannerConfig {
     // 严格递增的正整数 Decode Full CUDA Graph 捕获档位（如 {1, 2, 4, 8, 12, 16, 24, 32, ...}）。
     std::vector<std::size_t> decode_capture_sizes = {};
+    // 单请求 Decode 静态图每步固定 token 宽度（常规为 1，MTP 为 1 + K）。
+    std::size_t decode_tokens_per_req = 1;
 
     bool operator==(const CudaGraphPlannerConfig&) const = default;
 };

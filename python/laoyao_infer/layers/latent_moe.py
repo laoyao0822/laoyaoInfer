@@ -143,15 +143,10 @@ class LatentMoE(nn.Module):
         )
         self.routed_expert_up_proj = ReplicatedLinear(latent_size, hidden_size, dtype, device, bias=False)
 
-        # Unified non-interleaved [gate; up] MXFP4 weights shared by Prefill and Decode AOT kernels.
+        # EP (`mxfp4_mega_moe`) 使用 8 行交错 `[gate:8, up:8]` + UTCCP MN-major int32 SF；非 EP 使用 `[gate; up]` + SWIZZLE_32_4_4 uint8 SF。
         self.register_buffer(
             "w13_q",
             torch.empty((self.num_local_experts, 2 * moe_intermediate_size, latent_size // 2), dtype=torch.uint8, device=device),
-            persistent=False,
-        )
-        self.register_buffer(
-            "w13_sf",
-            torch.empty((self.num_local_experts, 2 * moe_intermediate_size, latent_size // 32), dtype=torch.uint8, device=device),
             persistent=False,
         )
         self.register_buffer(
@@ -159,11 +154,44 @@ class LatentMoE(nn.Module):
             torch.empty((self.num_local_experts, latent_size, moe_intermediate_size // 2), dtype=torch.uint8, device=device),
             persistent=False,
         )
-        self.register_buffer(
-            "w2_sf",
-            torch.empty((self.num_local_experts, latent_size, moe_intermediate_size // 32), dtype=torch.uint8, device=device),
-            persistent=False,
-        )
+        if self.use_ep:
+            self.register_buffer(
+                "w13_sf",
+                torch.empty(
+                    (self.num_local_experts, latent_size // 128, 2 * moe_intermediate_size),
+                    dtype=torch.int32,
+                    device=device,
+                ).transpose(1, 2),
+                persistent=False,
+            )
+            self.register_buffer(
+                "w2_sf",
+                torch.empty(
+                    (self.num_local_experts, moe_intermediate_size // 128, latent_size),
+                    dtype=torch.int32,
+                    device=device,
+                ).transpose(1, 2),
+                persistent=False,
+            )
+        else:
+            self.register_buffer(
+                "w13_sf",
+                torch.empty(
+                    (self.num_local_experts, 2 * moe_intermediate_size, latent_size // 32),
+                    dtype=torch.uint8,
+                    device=device,
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "w2_sf",
+                torch.empty(
+                    (self.num_local_experts, latent_size, moe_intermediate_size // 32),
+                    dtype=torch.uint8,
+                    device=device,
+                ),
+                persistent=False,
+            )
 
         self.shared_experts: Optional[DenseMLP] = None
         if num_shared_experts > 0:
@@ -201,40 +229,62 @@ class LatentMoE(nn.Module):
             return
         local_id = global_expert_id - self.expert_offset
         inter = self.moe_intermediate_size
-        if part == "w1":
-            dst = self.w13_q[local_id, :inter]
-        elif part == "w3":
-            dst = self.w13_q[local_id, inter:]
-        elif part == "w2":
+        if part == "w2":
             dst = self.w2_q[local_id]
+            expected_shape = tuple(dst.shape)
+        elif part in ("w1", "w3"):
+            expected_shape = (inter, self.latent_size // 2)
         else:
             raise ValueError(f"unknown MXFP4 expert part: {part!r}")
-        if loaded.shape != dst.shape or loaded.dtype != torch.uint8:
+        if tuple(loaded.shape) != expected_shape or loaded.dtype != torch.uint8:
             raise ValueError(
                 f"expert {global_expert_id} {part}.weight_packed mismatch: "
-                f"expected uint8 {tuple(dst.shape)}, got {loaded.dtype} {tuple(loaded.shape)}"
+                f"expected uint8 {expected_shape}, got {loaded.dtype} {tuple(loaded.shape)}"
             )
-        dst.copy_(loaded.to(device=dst.device))
+        src = loaded.to(device=self.w13_q.device)
+        if part == "w2":
+            self.w2_q[local_id].copy_(src)
+        elif self.use_ep:
+            half = 0 if part == "w1" else 1
+            self.w13_q[local_id].view(inter // 8, 2, 8, -1)[:, half].copy_(src.view(inter // 8, 8, -1))
+        else:
+            dst = self.w13_q[local_id, :inter] if part == "w1" else self.w13_q[local_id, inter:]
+            dst.copy_(src)
 
     def load_expert_scale(self, global_expert_id: int, part: str, loaded: torch.Tensor) -> None:
         if not self.owns_expert(global_expert_id):
             return
         local_id = global_expert_id - self.expert_offset
         inter = self.moe_intermediate_size
-        if part == "w1":
-            dst = self.w13_sf[local_id, :inter]
-        elif part == "w3":
-            dst = self.w13_sf[local_id, inter:]
-        elif part == "w2":
-            dst = self.w2_sf[local_id]
+        if part == "w2":
+            expected_shape = (self.latent_size, inter // 32)
+        elif part in ("w1", "w3"):
+            expected_shape = (inter, self.latent_size // 32)
         else:
             raise ValueError(f"unknown MXFP4 expert part: {part!r}")
-        if loaded.shape != dst.shape or loaded.dtype != torch.uint8:
+        if tuple(loaded.shape) != expected_shape or loaded.dtype != torch.uint8:
             raise ValueError(
                 f"expert {global_expert_id} {part}.weight_scale mismatch: "
-                f"expected uint8 {tuple(dst.shape)}, got {loaded.dtype} {tuple(loaded.shape)}"
+                f"expected uint8 {expected_shape}, got {loaded.dtype} {tuple(loaded.shape)}"
             )
-        dst.copy_(swizzle_mxfp4_scales(loaded.to(device=dst.device)))
+        src = loaded.to(device=self.w13_sf.device)
+        if self.use_ep:
+            src_i32 = src.contiguous().view(torch.int32)
+            if part == "w2":
+                kp = inter // 128
+                utccp = src_i32.view(self.latent_size // 128, 4, 32, kp).transpose(1, 2).reshape(self.latent_size, kp)
+                self.w2_sf[local_id].copy_(utccp)
+            else:
+                kp = self.latent_size // 128
+                half = 0 if part == "w1" else 1
+                dst_t = self.w13_sf[local_id].transpose(0, 1).view(kp, inter // 64, 2, 2, 8, 4)
+                dst_t[:, :, :, half].copy_(src_i32.view(inter // 64, 4, 2, 8, kp).permute(4, 0, 2, 3, 1))
+        else:
+            if part == "w2":
+                dst = self.w2_sf[local_id]
+            else:
+                dst = self.w13_sf[local_id, :inter] if part == "w1" else self.w13_sf[local_id, inter:]
+            dst.copy_(swizzle_mxfp4_scales(src))
 
     def load_unquantized_experts(self, w1: torch.Tensor, w3: torch.Tensor, w2: torch.Tensor) -> None:
         """Quantize & pack full `[E, ...]` or local `[E_local, ...]` BF16/FP32 expert weights."""
@@ -244,7 +294,11 @@ class LatentMoE(nn.Module):
             w1, w3, w2 = w1[lo:hi], w3[lo:hi], w2[lo:hi]
         dev = self.w13_q.device
         w13_q, w13_sf, w2_q, w2_sf = laoyao_ops.pack_mxfp4_moe_weights(
-            w1.to(dev), w3.to(dev), w2.to(dev), swizzled=True
+            w1.to(dev),
+            w3.to(dev),
+            w2.to(dev),
+            swizzled=True,
+            layout="mega_moe" if self.use_ep else "swizzle_32_4_4",
         )
         self.w13_q.copy_(w13_q)
         self.w13_sf.copy_(w13_sf)

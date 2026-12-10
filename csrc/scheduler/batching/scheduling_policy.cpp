@@ -25,31 +25,33 @@ std::span<const Candidate> in_arrival_order(std::span<const Candidate> candidate
 
 }  // namespace
 
-std::vector<BatchItem> SchedulingPolicy::select_batch(std::span<const Candidate> candidates,
-                                                      BatchBudget budget) const {
+std::vector<BatchItem> SchedulingPolicy::select_batch(std::span<const Candidate> candidates, BatchBudget budget,
+                                                      bool allow_truncate) const {
     if (candidates.empty() || budget.request_slots == 0 || budget.tokens == 0) return {};
     std::vector<Candidate> scratch;
     candidates = in_arrival_order(candidates, scratch);
     switch (kind_) {
     case SchedulePolicyKind::Fcfs:
-        return select_fcfs(candidates, budget);
+        return select_fcfs(candidates, budget, allow_truncate);
     }
     throw std::logic_error("unhandled scheduling policy");
 }
 
-std::vector<BatchItem> SchedulingPolicy::select_fcfs(std::span<const Candidate> candidates, BatchBudget budget) const {
+std::vector<BatchItem> SchedulingPolicy::select_fcfs(std::span<const Candidate> candidates, BatchBudget budget,
+                                                     bool allow_truncate) const {
     auto batch = make_batch(candidates.size(), budget);
     for (const auto& candidate : candidates.first(std::min(candidates.size(), budget.request_slots))) {
-        if (!try_append(candidate, budget.tokens, batch)) break;
+        if (!try_append(candidate, budget.tokens, batch, allow_truncate)) break;
     }
     return batch;
 }
 
 bool SchedulingPolicy::try_append(const Candidate& candidate, std::size_t& remaining_tokens,
-                                  std::vector<BatchItem>& batch) const {
+                                  std::vector<BatchItem>& batch, bool allow_truncate) const {
     if (candidate.begin >= candidate.limit || remaining_tokens == 0) return false;
-    const auto max_step = role_ == InstanceRole::Decode ? std::size_t{1} : (candidate.limit - candidate.begin);
-    const auto tokens = std::min(max_step, remaining_tokens);
+    const auto needed = candidate.limit - candidate.begin;
+    if (!allow_truncate && remaining_tokens < needed) return false;
+    const auto tokens = std::min(needed, remaining_tokens);
 
     batch.push_back({candidate.request, candidate.begin, candidate.begin + tokens});
     remaining_tokens -= tokens;

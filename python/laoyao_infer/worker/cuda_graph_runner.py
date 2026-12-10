@@ -55,7 +55,7 @@ def validate_capture_sizes(capture_sizes: Sequence[int], max_reqs: int) -> tuple
 
 
 @contextmanager
-def _freeze_gc() -> Iterator[None]:
+def freeze_gc() -> Iterator[None]:
     gc.collect()
     was_enabled = gc.isenabled()
     gc.disable()
@@ -82,26 +82,47 @@ class CudaGraphRunner:
         hidden_size: int,
         dtype: torch.dtype,
         device: torch.device,
+        *,
+        q_per_req: int = 1,
+        aux_hidden_size: int = 0,
     ) -> None:
+        if q_per_req <= 0:
+            raise ValueError(f"q_per_req must be positive, got {q_per_req}")
         self.model = model
         self.attn_backends = attn_backends
         self.capture_sizes = _check_increasing_sizes(capture_sizes)
         self.max_bs = self.capture_sizes[-1]
+        self.q_per_req = q_per_req
+        self.max_tokens = self.max_bs * q_per_req
         self.device = device
 
-        # 通用静态输入/输出缓冲（按最大 bucket 分配 1 份，小 bucket 复用前缀切片 [:bs]）。
-        self.input_ids = torch.zeros((self.max_bs,), dtype=torch.long, device=device)
-        self.positions = torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
+        # 通用静态输入/输出缓冲（按最大 bucket 分配 1 份，小 bucket 复用前缀切片）。
+        self.input_ids = torch.zeros((self.max_tokens,), dtype=torch.long, device=device)
+        self.positions = torch.zeros((self.max_tokens,), dtype=torch.int32, device=device)
         self.req_slots = torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
         self.seq_lens = torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
-        self.cu_seqlens_q = torch.arange(self.max_bs + 1, dtype=torch.int32, device=device)
-        self.is_padding = torch.zeros((self.max_bs,), dtype=torch.bool, device=device)
-        self.hidden_states = torch.empty((self.max_bs, hidden_size), dtype=dtype, device=device)
+        self.cu_seqlens_q = torch.arange(0, (self.max_bs + 1) * q_per_req, q_per_req, dtype=torch.int32, device=device)
+        self.is_padding = torch.zeros((self.max_tokens,), dtype=torch.bool, device=device)
+        self.hidden_states = torch.empty((self.max_tokens, hidden_size), dtype=dtype, device=device)
+        self.aux_hidden_states: Optional[torch.Tensor] = (
+            torch.empty((self.max_tokens, aux_hidden_size), dtype=dtype, device=device)
+            if aux_hidden_size > 0
+            else None
+        )
         self._empty_logits_idx = torch.empty((0,), dtype=torch.long, device=device)
 
         self._graph_pool = torch.cuda.graph_pool_handle()
         self._stream = torch.cuda.Stream(device=device)
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
+
+    @property
+    def graph_pool(self):
+        return self._graph_pool
+
+    def last_aux_hidden(self, raw_bs: int) -> Optional[torch.Tensor]:
+        if self.aux_hidden_states is None:
+            return None
+        return self.aux_hidden_states[: raw_bs * self.q_per_req]
 
     @torch.inference_mode()
     def capture(self) -> None:
@@ -111,21 +132,22 @@ class CudaGraphRunner:
 
         ps = get_parallel_state()
         for backend in self.attn_backends:
-            backend.init_cuda_graph_state(self.max_bs)
+            backend.init_cuda_graph_state(self.max_bs, q_per_req=self.q_per_req)
 
         torch.cuda.synchronize(self.device)
-        with _freeze_gc():
+        with freeze_gc():
             # 降序捕获 + 共享 graph_pool：大 bucket 先占峰值显存，小 bucket 全部复用。
             for bs in reversed(self.capture_sizes):
-                self.input_ids[:bs].zero_()
-                self.positions[:bs].zero_()
+                n_tok = bs * self.q_per_req
+                self.input_ids[:n_tok].zero_()
+                self.positions[:n_tok].zero_()
                 self.req_slots[:bs].zero_()
                 self.seq_lens[:bs].zero_()
-                self.is_padding[:bs].fill_(False)
+                self.is_padding[:n_tok].fill_(False)
 
                 static_batch = StepBatch(
-                    input_ids=self.input_ids[:bs],
-                    positions=self.positions[:bs],
+                    input_ids=self.input_ids[:n_tok],
+                    positions=self.positions[:n_tok],
                     req_slots=self.req_slots[:bs],
                     cu_seqlens_q=self.cu_seqlens_q[: bs + 1],
                     seq_lens=self.seq_lens[:bs],
@@ -134,20 +156,23 @@ class CudaGraphRunner:
                     seq_lens_cpu=[],
                     req_slots_cpu=[],
                     is_decode=True,
+                    q_per_req=self.q_per_req,
                 )
                 attn_meta = [b.prepare_metadata_for_capture(bs, static_batch) for b in self.attn_backends]
                 ep_meta = (
-                    EpStepMeta(padded_tokens=(bs + ps.tp_size - 1) // ps.tp_size)
+                    EpStepMeta(padded_tokens=(n_tok + ps.tp_size - 1) // ps.tp_size)
                     if ps.ep_size > 1
                     else None
                 )
+                aux_slice = self.aux_hidden_states[:n_tok] if self.aux_hidden_states is not None else None
                 ctx = ForwardContext(
                     attn_backends=self.attn_backends,
                     attn_metadata=attn_meta,
                     is_profile=False,
                     is_dummy=False,
-                    is_padding=self.is_padding[:bs],
+                    is_padding=self.is_padding[:n_tok],
                     ep_meta=ep_meta,
+                    aux_hidden_out=aux_slice,
                 )
 
                 # 在专用 graph_stream 上做 2 次 warmup（初始化 cuBLAS/NCCL/AOT 状态，各 backend 哨兵确保不碰真实槽）。
@@ -156,7 +181,7 @@ class CudaGraphRunner:
                     for _ in range(2):
                         with set_forward_context(ctx):
                             out = self.model(static_batch.input_ids, static_batch.positions)
-                            self.hidden_states[:bs].copy_(out)
+                            self.hidden_states[:n_tok].copy_(out)
                 self._stream.synchronize()
                 if ps.is_distributed:
                     dist.barrier()
@@ -166,7 +191,7 @@ class CudaGraphRunner:
                 with torch.cuda.graph(graph, pool=self._graph_pool, stream=self._stream):
                     with set_forward_context(ctx):
                         out = self.model(static_batch.input_ids, static_batch.positions)
-                        self.hidden_states[:bs].copy_(out)
+                        self.hidden_states[:n_tok].copy_(out)
                 self._stream.synchronize()
                 self._graphs[bs] = graph
 
@@ -185,33 +210,36 @@ class CudaGraphRunner:
         if raw_bs < 0 or raw_bs > bs:
             raise ValueError(f"invalid raw_bs ({raw_bs}) for bucket bs ({bs})")
 
+        n_tok = bs * self.q_per_req
+        raw_tok = raw_bs * self.q_per_req
         ps = get_parallel_state()
         if ps.ep_size > 1:
-            expected_ep = (bs + ps.tp_size - 1) // ps.tp_size
+            expected_ep = (n_tok + ps.tp_size - 1) // ps.tp_size
             if ep_meta is None or ep_meta.padded_tokens != expected_ep:
                 raise ValueError(
-                    f"CUDA Graph bucket bs={bs} requires ep_meta.padded_tokens=={expected_ep}, got {ep_meta}"
+                    f"CUDA Graph bucket bs={bs} (tokens={n_tok}) requires ep_meta.padded_tokens=={expected_ep}, "
+                    f"got {ep_meta}"
                 )
 
         if raw_bs > 0:
             assert step_batch is not None
-            self.input_ids[:raw_bs].copy_(step_batch.input_ids)
-            self.positions[:raw_bs].copy_(step_batch.positions)
+            self.input_ids[:raw_tok].copy_(step_batch.input_ids)
+            self.positions[:raw_tok].copy_(step_batch.positions)
             self.req_slots[:raw_bs].copy_(step_batch.req_slots)
             self.seq_lens[:raw_bs].copy_(step_batch.seq_lens)
-            self.is_padding[:raw_bs].fill_(False)
+            self.is_padding[:raw_tok].fill_(False)
         if raw_bs < bs:
-            self.input_ids[raw_bs:bs].zero_()
-            self.positions[raw_bs:bs].zero_()
+            self.input_ids[raw_tok:n_tok].zero_()
+            self.positions[raw_tok:n_tok].zero_()
             self.req_slots[raw_bs:bs].zero_()
             self.seq_lens[raw_bs:bs].zero_()
-            self.is_padding[raw_bs:bs].fill_(True)
+            self.is_padding[raw_tok:n_tok].fill_(True)
 
         for backend in self.attn_backends:
             backend.prepare_metadata_for_replay(bs, raw_bs, step_batch)
 
         graph.replay()
-        return self.hidden_states[:raw_bs]
+        return self.hidden_states[:raw_tok]
 
     def close(self) -> None:
         """Destroy all captured graphs before releasing KV pools, EP buffers, or NCCL groups."""

@@ -571,7 +571,15 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
         util.str(),
         "--max-reqs",
         std::to_string(args.scheduler.max_batch_size),
+        "--role",
+        std::string(role_name(args.role)),
     };
+    if (!e.speculative_model_path.empty()) {
+        cfg.command.push_back("--speculative-model-path");
+        cfg.command.push_back(e.speculative_model_path);
+        cfg.command.push_back("--num-speculative-tokens");
+        cfg.command.push_back(std::to_string(e.num_speculative_tokens));
+    }
     if (e.max_model_len > 0) {
         cfg.command.push_back("--max-model-len");
         cfg.command.push_back(std::to_string(e.max_model_len));

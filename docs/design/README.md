@@ -41,6 +41,8 @@ flowchart TD
 | | [plan-execution.md](worker/plan-execution.md) | `RequestSlots`、5 扁平张量、`ForwardContext` 与 `ExecutionPlan` 显式同步 |
 | | [sampling.md](worker/sampling.md) | `SamplingParams` 透传校验、槽位驻留、无状态 `(seed, pos)` 随机数与 `laoyaoOps` 四档采样 |
 | | [cuda-graph.md](worker/cuda-graph.md) | 控制面定 bucket、两域静态缓冲分离、`AttentionBackend` 3 钩子与降序捕获 |
+| | [mtp.md](worker/mtp.md) | 通用 MTP / 投机解码全链路设计：上界预留、有界双步重叠、`Q = 1 + K` 验证与 `Speculator` 插件边界 |
+| | [dspark.md](worker/dspark.md) | Kimi K3.1 Pro DSpark 专有设计：5 层 Aux 隐态、KDA 副流 RecoverSSM 提交与 SWA+Markov Draft 流水线 |
 | | [kimi-k3.md](worker/kimi-k3.md) | Kimi K3.1 Pro 与 `laoyaoOps`（SM103 AOT）接入设计：KDA/MLA+DSA 池布局、Latent MXFP4 MoE 与 Block AttnRes |
 | **kv_manager** | [kv-cache.md](kv_manager/kv-cache.md) | 本地 KV Cache 总体分层、对外 6 个接口与主链路 |
 | | [request-kv.md](kv_manager/request-kv.md) | 每条请求的 `RequestKV` 账本与 Full/SWA/KDA 组件规则 |

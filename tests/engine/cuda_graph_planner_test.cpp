@@ -168,11 +168,40 @@ void engine_planner_factory_integration() {
     for (const auto& p : last_plans) CHECK(p.graph_meta == (GraphStepMeta{GraphMode::Full, 1, 1}));
 }
 
+void mtp_decode_tokens_per_req_and_ep_meta() {
+    const ParallelTopology topo({.tp_size = 1, .dp_size = 2, .ep_size = 2});
+    std::vector<std::unique_ptr<StepPlanner>> planners;
+    planners.push_back(std::make_unique<CudaGraphPlanner>(CudaGraphPlannerConfig{{1, 2, 4}, /*decode_tokens_per_req=*/8}));
+    planners.push_back(std::make_unique<EpMetaPlanner>(/*decode_tokens_per_req=*/8));
+    StepPlanPipeline pipe(topo, std::move(planners));
+    KVManager kv({.page_size = 16, .cache_namespace = "mtp-cg", .groups = {CacheGroup::full()}, .pool_sizes = {16}});
+
+    // DP0 2 条请求（其中 B 末步被 max_end 截短到 3 <= 8），DP1 空闲转 Dummy -> 统一命中 Full(padded_bs=2, padded_tokens=16)。
+    const StepPlan plan{
+        .step_id = 1,
+        .kind = StepKind::Decode,
+        .items = {{"A", 16, 24, true, {0}}, {"B", 16, 19, true, {0}}},
+    };
+    const auto execs = pipe.plan_step(plan, kv);
+    CHECK(execs.size() == 2);
+    CHECK(execs[0].graph_meta == (GraphStepMeta{GraphMode::Full, 16, 2}));
+    CHECK(execs[1].kind == ExecutionKind::Dummy && execs[1].graph_meta == (GraphStepMeta{GraphMode::Full, 16, 2}));
+    CHECK(execs[0].ep_meta == (EpStepMeta{16}) && execs[1].ep_meta == (EpStepMeta{16}));
+
+    // Eager Decode + EP > 1：末步截短时 EpMetaPlanner 仍按 requests.size() * 8 对齐，防 MoE 越界。
+    std::vector<std::unique_ptr<StepPlanner>> eager_planners;
+    eager_planners.push_back(std::make_unique<EpMetaPlanner>(/*decode_tokens_per_req=*/8));
+    StepPlanPipeline eager_pipe(topo, std::move(eager_planners));
+    const auto eager_execs = eager_pipe.plan_step(plan, kv);
+    CHECK(eager_execs[0].ep_meta == (EpStepMeta{16}) && eager_execs[1].ep_meta == (EpStepMeta{16}));
+}
+
 }  // namespace
 
 int main() {
     config_and_bucket_resolution();
     single_dp_and_ep_lockstep_planning();
     engine_planner_factory_integration();
+    mtp_decode_tokens_per_req_and_ep_meta();
     return 0;
 }

@@ -29,7 +29,7 @@ public:
     explicit Scheduler(RequestIO& request_io, SchedulerArgs args = {}, InstanceRole role = InstanceRole::Prefill,
                        KVManager* kv_manager = nullptr, SchedulerObserver* observer = nullptr,
                        std::size_t dp_size = 1, bool enable_watermark = false,
-                       KVTransferCoordinator* transfer = nullptr);
+                       KVTransferCoordinator* transfer = nullptr, std::size_t num_speculative_tokens = 0);
     void set_transfer_coordinator(KVTransferCoordinator* transfer) { transfer_ = transfer; }
     // 执行一轮调度：取件、收尾释放、多 DP 路由准入与前缀匹配，并在未满在途上限时分域选批备齐 KV 产出全局 StepPlan。
     // dp_size > 1 时必须传入与 dp_size 等长的实时 DomainLoad 快照（通常来自 InstanceMonitor::domains()）。
@@ -75,6 +75,7 @@ private:
     ActiveRequestTable active_requests_;
     InFlightSteps in_flight_;
     bool enable_watermark_ = false;
+    std::size_t decode_step_tokens_ = 1;
     std::unordered_set<std::string> dispatched_requests_;
     std::unordered_set<std::string> exported_handoffs_;
     std::unordered_set<std::string> pulling_requests_;

@@ -17,8 +17,11 @@ public:
     // 状态快照按固定 token 间隔保存，当前用于 KDA；checkpoint_interval == 0 表示关闭快照发布。
     explicit LinearStateGroup(std::size_t checkpoint_interval,
                               DecodeSnapshotMode decode_mode = DecodeSnapshotMode::LatestOnly,
-                              std::size_t export_align = 1)
-        : checkpoint_interval_(checkpoint_interval), decode_mode_(decode_mode), export_align_(export_align) {
+                              std::size_t export_align = 1, bool use_mtp_decode = false)
+        : checkpoint_interval_(checkpoint_interval),
+          decode_mode_(decode_mode),
+          export_align_(export_align),
+          use_mtp_decode_(use_mtp_decode) {
         if (export_align_ == 0) throw std::invalid_argument("KDA export_align must be positive");
     }
 
@@ -29,10 +32,11 @@ public:
     std::size_t checkpoint_interval() const { return checkpoint_interval_; }
     DecodeSnapshotMode decode_snapshot_mode() const { return decode_mode_; }
     std::size_t export_align() const { return export_align_; }
+    bool use_mtp_decode() const { return use_mtp_decode_; }
 
-    // 启动期按 KVManagerArgs 覆写快照间隔与 Decode 保留策略，并校验对齐约束（fail-fast）。
-    void configure_snapshot_policy(std::size_t checkpoint_interval, DecodeSnapshotMode decode_mode,
-                                   std::size_t export_align, std::size_t page_size) {
+    // 启动期按 KVManagerArgs / EngineArgs 覆写快照间隔、Decode 策略与 MTP 模式，并校验对齐约束（fail-fast）。
+    void configure_runtime(std::size_t checkpoint_interval, DecodeSnapshotMode decode_mode, std::size_t export_align,
+                           std::size_t page_size, std::size_t, bool use_mtp_decode) {
         if (export_align == 0 || page_size == 0) {
             throw std::invalid_argument("KDA export_align and page_size must be positive");
         }
@@ -45,6 +49,7 @@ public:
         checkpoint_interval_ = checkpoint_interval;
         decode_mode_ = decode_mode;
         export_align_ = export_align;
+        use_mtp_decode_ = use_mtp_decode;
     }
 
     // 页末对齐快照间隔且开启快照发布时允许发布。
@@ -60,16 +65,20 @@ private:
     std::size_t checkpoint_interval_;
     DecodeSnapshotMode decode_mode_;
     std::size_t export_align_;
+    bool use_mtp_decode_ = false;
 };
 
 // 线性状态组（如 KDA）在单条请求上的状态槽：持有一份可写工作槽、可选只读初态源及在途快照/轮转账本。
-// Prefill 经算子内顺路导出写快照槽；Decode 跨边界经零拷贝双槽 COW 轮转冻结旧工作槽并在确认后发布。
+// Prefill 经算子内顺路导出写快照槽；非 MTP Decode 走双槽 COW 轮转；MTP Decode 挂持久待触发边界快照槽由 GPU 自治顺路导出。
 class LinearStateRequestKV {
 public:
     explicit LinearStateRequestKV(std::size_t checkpoint_interval = 0,
                                   DecodeSnapshotMode decode_mode = DecodeSnapshotMode::LatestOnly,
-                                  std::size_t export_align = 1)
-        : checkpoint_interval_(checkpoint_interval), decode_mode_(decode_mode), export_align_(export_align) {}
+                                  std::size_t export_align = 1, bool use_mtp_decode = false)
+        : checkpoint_interval_(checkpoint_interval),
+          decode_mode_(decode_mode),
+          export_align_(export_align),
+          use_mtp_decode_(use_mtp_decode) {}
 
     // 记录只读前缀快照作为首步初态输入源；忽略不超过已确认进度的旧快照，更新到更长前缀时返回旧快照供归还引用。
     PrefixApplyResult apply_prefix(std::size_t end, std::span<const PhysicalPage> pages, std::size_t page_size) {
@@ -98,19 +107,23 @@ public:
         slot_ = std::move(allocated[0]);
     }
 
-    // 规划本步 [begin, end) 的可选快照导出（Prefill）或双槽 COW 轮转（Decode）；满池由调用方跳过，不阻断主路径。
+    // 规划本步 [begin, end) 的可选快照导出（Prefill / MTP Decode）或双槽 COW 轮转（非 MTP Decode）；满池由调用方跳过。
     StepExtraPlan plan_step_extra(std::size_t begin, std::size_t end, std::size_t page_size, bool is_prefill) const {
         if (checkpoint_interval_ == 0 || slot_.empty() || end <= begin || page_size == 0) return {};
 
         if (!is_prefill) {
-            // Decode 路径：跨对齐边界（begin % checkpoint_interval == 0）时做双槽 COW 轮转。
-            if (decode_mode_ == DecodeSnapshotMode::Off || begin == 0 || begin % checkpoint_interval_ != 0 ||
-                begin % page_size != 0) {
-                return {};
+            if (decode_mode_ == DecodeSnapshotMode::Off) return {};
+            if (use_mtp_decode_) {
+                if (!pending_decode_ckpt_.pages.empty()) return {};
+                const auto next_ckpt = ((confirmed_end_ / checkpoint_interval_) + 1) * checkpoint_interval_;
+                if (end < next_ckpt || next_ckpt <= last_published_end_ || next_ckpt % page_size != 0) return {};
+                return {StepExtraPlan::Kind::DecodeExport, next_ckpt};
             }
+            // 非 MTP Decode：跨对齐边界（begin % checkpoint_interval == 0）时做双槽 COW 轮转。
+            if (begin == 0 || begin % checkpoint_interval_ != 0 || begin % page_size != 0) return {};
             if (!restore_from_.empty()) return {};
             if (begin <= last_published_end_ || has_pending_snapshot(begin)) return {};
-            return {StepExtraPlan::Kind::WorkingRotate, begin, 0};
+            return {StepExtraPlan::Kind::WorkingRotate, begin};
         }
 
         // Prefill 路径：算子内顺路导出（chunk 覆盖对齐边界且 chunk 内偏移满足 export_align）。
@@ -118,15 +131,19 @@ public:
         if (ckpt_end <= begin || ckpt_end <= last_published_end_ || ckpt_end % page_size != 0) return {};
         const auto offset = ckpt_end - begin;
         if (offset % export_align_ != 0 || has_pending_snapshot(ckpt_end)) return {};
-        return {StepExtraPlan::Kind::PrefillExport, ckpt_end, offset};
+        return {StepExtraPlan::Kind::PrefillExport, ckpt_end};
     }
 
-    // 提交已预留的可选快照槽：Prefill 记入在途导出表；Decode 轮转 working->restore_from 并登记待发布旧工作槽。
+    // 提交已预留的可选快照槽：Prefill 记入在途导出表；MTP Decode 挂持久边界槽；非 MTP Decode 轮转 working->restore_from。
     void commit_step_extra(std::size_t begin, std::size_t end, const StepExtraPlan& plan, SlotPages allocated) {
         if (plan.kind == StepExtraPlan::Kind::None) return;
         if (allocated.empty()) throw std::invalid_argument("allocated extra slot cannot be empty");
         if (plan.kind == StepExtraPlan::Kind::PrefillExport) {
-            pending_exports_.push_back({begin, end, plan.snapshot_end, plan.export_offset, std::move(allocated)});
+            pending_exports_.push_back({begin, end, plan.snapshot_end, std::move(allocated)});
+            return;
+        }
+        if (plan.kind == StepExtraPlan::Kind::DecodeExport) {
+            pending_decode_ckpt_ = {plan.snapshot_end, std::move(allocated)};
             return;
         }
         if (plan.kind == StepExtraPlan::Kind::WorkingRotate) {
@@ -136,12 +153,15 @@ public:
         }
     }
 
-    // 供 KvDeltaPlanner 按当前步区间 (begin, end) 提取一次性 Prefill 顺路导出指令。
+    // 供 KvDeltaPlanner 按当前步区间 (begin, end) 提取快照导出指令（绝对位置 checkpoint_pos）。
     StepExport step_export(std::size_t begin, std::size_t end) const {
         for (const auto& item : pending_exports_) {
             if (item.begin == begin && item.end == end) {
-                return {item.offset, item.pages};
+                return {item.snapshot_end, item.pages};
             }
+        }
+        if (!pending_decode_ckpt_.pages.empty()) {
+            return {pending_decode_ckpt_.target_pos, pending_decode_ckpt_.pages};
         }
         return {};
     }
@@ -164,6 +184,13 @@ public:
         }
 
         const bool replace_prev = decode_mode_ == DecodeSnapshotMode::LatestOnly;
+        if (!pending_decode_ckpt_.pages.empty() && pending_decode_ckpt_.target_pos <= confirmed_tokens) {
+            last_published_end_ = std::max(last_published_end_, pending_decode_ckpt_.target_pos);
+            ready.push_back(
+                {pending_decode_ckpt_.target_pos, std::move(pending_decode_ckpt_.pages), replace_prev, true});
+            pending_decode_ckpt_ = {};
+        }
+
         if (pending_rotation_publish_ && !restore_from_.empty() && restore_end_ <= confirmed_tokens) {
             pending_rotation_publish_ = false;
             last_published_end_ = std::max(last_published_end_, restore_end_);
@@ -190,16 +217,18 @@ public:
         return freed;
     }
 
-    // 交出可写工作槽、尚未释放的只读初态源及未确认的 Prefill 导出槽并清空自身。
+    // 交出可写工作槽、尚未释放的只读初态源及未确认导出槽并清空自身。
     SlotPages take_all_pages() {
         SlotPages out = std::move(slot_);
         out.insert(out.end(), restore_from_.begin(), restore_from_.end());
         for (auto& exp : pending_exports_) {
             out.insert(out.end(), exp.pages.begin(), exp.pages.end());
         }
+        out.insert(out.end(), pending_decode_ckpt_.pages.begin(), pending_decode_ckpt_.pages.end());
         slot_.clear();
         restore_from_.clear();
         pending_exports_.clear();
+        pending_decode_ckpt_ = {};
         restore_end_ = 0;
         pending_rotation_publish_ = false;
         return out;
@@ -226,6 +255,10 @@ public:
             restore_from_.clear();
             restore_end_ = 0;
         }
+        if (!pending_decode_ckpt_.pages.empty()) {
+            replaced.insert(replaced.end(), pending_decode_ckpt_.pages.begin(), pending_decode_ckpt_.pages.end());
+            pending_decode_ckpt_ = {};
+        }
         pending_rotation_publish_ = false;
         return replaced;
     }
@@ -241,12 +274,16 @@ private:
         std::size_t begin = 0;
         std::size_t end = 0;
         std::size_t snapshot_end = 0;
-        std::size_t offset = 0;
+        SlotPages pages;
+    };
+    struct PendingDecodeCheckpoint {
+        std::size_t target_pos = 0;
         SlotPages pages;
     };
 
     bool has_pending_snapshot(std::size_t snapshot_end) const {
         if (pending_rotation_publish_ && restore_end_ == snapshot_end) return true;
+        if (!pending_decode_ckpt_.pages.empty() && pending_decode_ckpt_.target_pos == snapshot_end) return true;
         return std::ranges::any_of(pending_exports_,
                                    [snapshot_end](const auto& item) { return item.snapshot_end == snapshot_end; });
     }
@@ -254,6 +291,7 @@ private:
     std::size_t checkpoint_interval_ = 0;
     DecodeSnapshotMode decode_mode_ = DecodeSnapshotMode::LatestOnly;
     std::size_t export_align_ = 1;
+    bool use_mtp_decode_ = false;
     SlotPages slot_;
     SlotPages restore_from_;
     std::size_t restore_end_ = 0;
@@ -261,6 +299,7 @@ private:
     std::size_t last_published_end_ = 0;
     bool pending_rotation_publish_ = false;
     std::vector<PendingExport> pending_exports_;
+    PendingDecodeCheckpoint pending_decode_ckpt_;
 };
 
 }  // namespace laoyao::infer::detail

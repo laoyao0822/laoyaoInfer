@@ -22,7 +22,7 @@ struct FullGroup {
     std::size_t required_pages(std::size_t prefix_pages, std::size_t) const { return prefix_pages; }
     // Full 页仅在未被 pin 且没有在缓存子页时具备淘汰资格。
     bool can_evict(std::size_t pins, std::size_t children) const { return pins == 0 && children == 0; }
-    void configure_snapshot_policy(std::size_t, DecodeSnapshotMode, std::size_t, std::size_t) {}
+    void configure_runtime(std::size_t, DecodeSnapshotMode, std::size_t, std::size_t, std::size_t, bool) {}
 };
 
 // Full Attention 组在单条请求上的逻辑块表。

@@ -25,15 +25,23 @@ void validate_runtime_parallel(const ParallelArgs& parallel) {
 
 Engine::PlannerFactory resolve_planner_factory(const ServerArgs& args, Engine::PlannerFactory custom) {
     validate_cuda_graph_args(args.engine, args.scheduler.max_batch_size);
-    if (custom || !args.engine.enable_cuda_graph) return custom;
-    const auto sizes = resolve_decode_capture_sizes(args.engine, args.scheduler.max_batch_size);
-    return [sizes](const ParallelTopology& topo, PoolBindingTable bindings) {
+    const auto decode_tokens_per_req = 1 + args.engine.num_speculative_tokens;
+    if (custom || (!args.engine.enable_cuda_graph && decode_tokens_per_req == 1)) return custom;
+    std::vector<std::size_t> sizes;
+    if (args.engine.enable_cuda_graph) {
+        sizes = resolve_decode_capture_sizes(args.engine, args.scheduler.max_batch_size);
+    }
+    const bool enable_cg = args.engine.enable_cuda_graph;
+    return [enable_cg, sizes = std::move(sizes), decode_tokens_per_req](const ParallelTopology& topo,
+                                                                        PoolBindingTable bindings) {
         std::vector<std::unique_ptr<StepPlanner>> planners;
         planners.push_back(std::make_unique<KvDeltaPlanner>(bindings));
         planners.push_back(std::make_unique<KvTransferPlanner>(std::move(bindings)));
-        planners.push_back(std::make_unique<CudaGraphPlanner>(CudaGraphPlannerConfig{sizes}));
+        if (enable_cg) {
+            planners.push_back(std::make_unique<CudaGraphPlanner>(CudaGraphPlannerConfig{sizes, decode_tokens_per_req}));
+        }
         if (topo.args().ep_size > 1) {
-            planners.push_back(std::make_unique<EpMetaPlanner>());
+            planners.push_back(std::make_unique<EpMetaPlanner>(decode_tokens_per_req));
         }
         return planners;
     };
@@ -60,7 +68,7 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, KVManager* kv_manager)
     validate_kv_transfer_args(args_.kv_transfer);
     SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
     scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size,
-                       args_.kv_manager.enable_watermark);
+                       args_.kv_manager.enable_watermark, nullptr, args_.engine.num_speculative_tokens);
     sync_monitor();
 }
 
@@ -113,10 +121,12 @@ void InstanceRuntime::attach_transfer_manager(std::unique_ptr<TransferManager> t
 void InstanceRuntime::start_engine() {
     if (engine_ && !engine_->started()) {
         auto layout = engine_->start();
+        const std::size_t swa_extra =
+            args_.role == InstanceRole::Prefill ? std::size_t{0} : args_.engine.num_speculative_tokens;
+        const bool use_mtp_decode = args_.engine.num_speculative_tokens > 0;
         for (auto& group : layout.groups) {
-            group.configure_snapshot_policy(args_.kv_manager.kda_checkpoint_interval,
-                                            args_.kv_manager.kda_decode_snapshot_mode, /*export_align=*/16,
-                                            layout.page_size);
+            group.configure_runtime(args_.kv_manager.kda_checkpoint_interval, args_.kv_manager.kda_decode_snapshot_mode,
+                                    /*export_align=*/16, layout.page_size, swa_extra, use_mtp_decode);
         }
         if (args_.kv_manager.enable_watermark) {
             const WatermarkConfig wm{
@@ -172,7 +182,8 @@ void InstanceRuntime::start_engine() {
 #endif
         }
         scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size,
-                           args_.kv_manager.enable_watermark, transfer_manager_.get());
+                           args_.kv_manager.enable_watermark, transfer_manager_.get(),
+                           args_.engine.num_speculative_tokens);
         sync_monitor();
     }
 }

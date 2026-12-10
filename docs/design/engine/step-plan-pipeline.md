@@ -25,7 +25,7 @@ flowchart TD
 | **`ExecutionMeta`** | 集合通信对齐与执行形态元信息（`graph_meta`、`ep_meta`） | [CudaGraphPlanner](cuda-graph-planner.md)、[EpMetaPlanner](../../../csrc/engine/planner/ep_meta_planner.h) | 只能 padding 或回退 Eager，**绝不踢出请求** |
 
 - **调度与执行分离**：决定“某条请求本步算不算、显存够不够”100% 在 `Scheduler` 敲定；`StepPlanPipeline` 只负责把确定好的 `StepPlan` 翻译成各 rank 可执行的物理计划。
-- **GPU 前向动态值边界**：MoE 每层 Router 选专家、MTP 实际接受长度与 EOS 命中无法在控制面提前决定，留在 GPU Worker 内部执行并随 `WorkerOutput` 回报，经 `InFlightSteps::Draining` 收口。
+- **GPU 前向动态值边界**：MoE 每层 Router 选专家、MTP 实际接受长度与 EOS 命中无法在控制面提前决定，留在 GPU Worker 内部执行并随 `WorkerOutput` 回报；MTP 正常部分接受由 GPU 自治续算不排空，仅终态（EOS / Length / Fail）经 `InFlightSteps::Draining` 收口（[MTP 通用设计](../worker/mtp.md)）。
 - **空域处理**：`StepPlanPipeline` 初始化草稿后，当全实例存在计算任务且 `ep_size > 1` 时，本步无计算请求的空闲 DP 域自动切为 `Dummy` 配合 EP 锁步；非 EP 或全实例无计算的纯搬运步中，仅对携带退场清理或搬运指令的 rank 下发 `Cleanup`，其余全空 rank 跳过不下发。
 
 [流水线实现](../../../csrc/engine/planner/step_plan_pipeline.h) · [规划器基类](../../../csrc/engine/planner/step_planner.h) · [草稿定义](../../../csrc/engine/plan/step_plan_draft.h) · [KvDeltaPlanner](kv-delta-planner.md) · [KvTransferPlanner](kv-transfer-planner.md) · [CudaGraphPlanner](cuda-graph-planner.md) · [执行计划协议](execution-plan.md)

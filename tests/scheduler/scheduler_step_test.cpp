@@ -377,7 +377,7 @@ void waiting_delayed_admission_and_hybrid_full_pool_runs_decode() {
     CHECK(io.try_submit(make_request("D", pc, 1, {}, Stage::Prefill, 3)));
     const auto pd = scheduler.step();
     CHECK(pd && pd->items.size() == 1 && pd->items[0] == (ScheduledItem{"D", 0, 10, true}));
-    CHECK(kv.find_request("D")->groups[1].step_export(0, 10).offset == 8);
+    CHECK(kv.find_request("D")->groups[1].step_export(0, 10).checkpoint_pos == 8);
     scheduler.apply_result({pd->step_id, {{"D", 10, {72}, false}}});
     CHECK(!scheduler.step().has_value());
 
@@ -395,6 +395,63 @@ void waiting_delayed_admission_and_hybrid_full_pool_runs_decode() {
     CHECK(!kv.find_request("F_hit8")->groups[1].restore_from().empty());
 }
 
+void mtp_decode_bounded_overlap_swa_lookahead_and_kda_checkpoint() {
+    // K=3（单步 Decode 上界 Q=4）、page_size=4、KDA interval=8（MTP 模式）、SWA window=8 + extra=3。
+    KVManager kv({
+        .page_size = 4,
+        .cache_namespace = "mtp-overlap",
+        .groups = {CacheGroup::full(), CacheGroup::kda(8, DecodeSnapshotMode::LatestOnly, 4, true),
+                   CacheGroup::swa(8, /*extra_query_tokens=*/3)},
+        .pool_sizes = {32, 8, 32},
+        .group_pools = {{0}, {1}, {2}},
+    });
+    RequestIO io;
+    SchedulerArgs args{.max_batch_size = 2, .max_batch_tokens = 6, .chunked_prefill_size = 6, .max_in_flight_steps = 2};
+    Scheduler scheduler(io, args, InstanceRole::Hybrid, &kv, nullptr, 1, false, nullptr, /*num_speculative_tokens=*/3);
+
+    // 1) A(prompt=4, max_new=16, eos=99) Prefill -> 输出首 token 10，进入 Decode（max_end = 4 + 15 = 19）。
+    CHECK(io.try_submit(make_request("A", {1, 2, 3, 4}, 16, {99}, Stage::Prefill, 0)));
+    const auto p0 = scheduler.step();
+    CHECK(p0 && p0->kind == StepKind::Prefill && p0->items[0] == (ScheduledItem{"A", 0, 4, true}));
+    scheduler.apply_result({p0->step_id, {{"A", 4, {10}, false}}});
+    (void)io.take_outputs();
+
+    // 2) 双步重叠 Decode：Step 1 [4, 8) 触达 KDA 边界 8（挂持久 pending_decode_ckpt@8），Step 2 [8, 12) 不重复配槽。
+    //    SWA 备槽上界为 target + 3 = 11 -> 3 页（0..2），Step 2 target + 3 = 15 -> 4 页（0..3）。
+    const auto d1 = scheduler.step();
+    CHECK(d1 && d1->kind == StepKind::Decode && d1->items[0] == (ScheduledItem{"A", 4, 8, true}));
+    CHECK(kv.find_request("A")->groups[1].step_export(4, 8).checkpoint_pos == 8);
+    CHECK(kv.find_request("A")->groups[2].slot_count() == 3);
+
+    const auto d2 = scheduler.step();
+    CHECK(d2 && d2->kind == StepKind::Decode && d2->items[0] == (ScheduledItem{"A", 8, 12, true}));
+    CHECK(kv.find_request("A")->groups[2].slot_count() == 4);
+
+    // 3) Step 1 仅部分接受 2 token（4->6，未达 8）：不触发 draining，Step 3 有界起点收回为 6 + 1*4 = 10 -> [10, 14)！
+    scheduler.apply_result({d1->step_id, {{"A", 6, {11, 12}, false}}});
+    CHECK(kv.find_request("A")->groups[1].step_export(8, 12).checkpoint_pos == 8);  // 仍等待 Step 2 跨过 8
+    const auto d3 = scheduler.step();
+    CHECK(d3 && d3->kind == StepKind::Decode && d3->items[0] == (ScheduledItem{"A", 10, 14, true}));
+
+    // 4) Step 2 接受 3 token（6->9，跨过 8）：未被丢弃！发布精确的 KDA@8 快照，并清空 pending；
+    //    同时验证 max_batch_tokens=6 时不半截截断 Decode 候选（只放 1 条 4-token 请求）。
+    scheduler.apply_result({d2->step_id, {{"A", 9, {13, 14, 15}, false}}});
+    CHECK(kv.find_request("A")->groups[1].step_export(10, 14).checkpoint_pos == 0);
+    const std::vector<TokenId> prefix8{1, 2, 3, 4, 10, 11, 12, 13};
+    CHECK(kv.search(std::array{KVManager::Request{"q8", prefix8}})[0].ready_tokens == 8);
+
+    // 5) Step 3 接受 4 token（9->13），其中第 2 个 token 是 EOS 99：ActiveRequest 截断到 EOS 并标记 draining，
+    //    后续退场释放全部物理页零泄漏。
+    scheduler.apply_result({d3->step_id, {{"A", 13, {16, 99, 17, 18}, false}}});
+    const auto outs = io.take_outputs();
+    CHECK(!outs.empty() && outs.back().finish_reason == FinishReason::Eos &&
+          outs.back().new_token_ids == (std::vector<TokenId>{16, 99}));
+    CHECK(!scheduler.step().has_value());
+    const auto caps = kv.capacities(/*include_reclaimable=*/true);
+    CHECK(kv.find_request("A") == nullptr && caps[0].free == 32 && caps[1].free == 8 && caps[2].free == 32);
+    CHECK(kv.capacities()[1].free == 7);  // KDA@8 快照以 pins==0 留存缓存，无任何泄漏
+}
+
 }  // namespace
 
 int main() {
@@ -407,5 +464,6 @@ int main() {
     partial_confirmation_drains_resumes_and_failure_cleans_up();
     hybrid_role_prefill_first_transitions_to_decode_and_batches();
     waiting_delayed_admission_and_hybrid_full_pool_runs_decode();
+    mtp_decode_bounded_overlap_swa_lookahead_and_kda_checkpoint();
     return 0;
 }

@@ -134,7 +134,7 @@ class LinearStateDelta:
     working_slot: Optional[int] = None
     restore_from: Optional[int] = None
     clear_restore_from: bool = False
-    checkpoint_offset: int = 0
+    checkpoint_pos: int = 0
     checkpoint_slot: Optional[int] = None
 
 

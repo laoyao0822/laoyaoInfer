@@ -403,7 +403,7 @@ void multi_dp_compute_domains_routing_ep_dummy_and_dram_binding() {
     CHECK(exec_ep[3].kind == ExecutionKind::Dummy && exec_ep[3].new_requests.empty());
 }
 
-// 验证 KvDeltaPlanner 对 KDA 一次性 Prefill 顺路导出（checkpoint_offset/slot）及 Decode 双槽 COW 轮转（synced_working）的增量同步。
+// 验证 KvDeltaPlanner 对 KDA 一次性 Prefill 顺路导出（checkpoint_pos/slot）及 Decode 双槽 COW 轮转（synced_working）的增量同步。
 void kda_checkpoint_export_and_working_slot_rotation_deltas() {
     const ParallelTopology topo({.tp_size = 1});
     const std::vector<CacheGroupSpec> groups{
@@ -419,14 +419,14 @@ void kda_checkpoint_export_and_working_slot_rotation_deltas() {
     CHECK(kv.prepare(std::array{KVManager::StepRequest{"R", 0, 6, prompt, {}, true}}).admitted == 1);
     const auto* rkv = kv.find_request("R");
     const auto exp = rkv->groups[1].step_export(0, 6);
-    CHECK(exp.offset == 4 && exp.pages.size() == 1);
+    CHECK(exp.checkpoint_pos == 4 && exp.pages.size() == 1);
 
-    // Prefill [0, 6)：首次下发 working_slot + 一次性 checkpoint_offset/slot。
+    // Prefill [0, 6)：首次下发 working_slot + 一次性 checkpoint_pos/slot。
     const auto d0 = planner.diff(0, "R", *rkv, 0, 6);
     CHECK(d0.size() == 2);
     const auto& kda0 = std::get<LinearStateDelta>(d0[1].payload);
     CHECK(kda0.working_slot == rkv->groups[1].slot(0)[0].page_id && !kda0.restore_from && !kda0.clear_restore_from);
-    CHECK(kda0.checkpoint_offset == 4 && kda0.checkpoint_slot == exp.pages[0].page_id);
+    CHECK(kda0.checkpoint_pos == 4 && kda0.checkpoint_slot == exp.pages[0].page_id);
 
     // 确认 Prefill 后进入 Decode [6, 7) -> [7, 8) -> 跨边界 [8, 9) 触发工作槽轮转。
     kv.confirm("R", prompt);
@@ -449,7 +449,7 @@ void kda_checkpoint_export_and_working_slot_rotation_deltas() {
     CHECK(it_kda != d_rot.end());
     const auto& kda_rot = std::get<LinearStateDelta>(it_kda->payload);
     CHECK(kda_rot.working_slot == new_work && kda_rot.restore_from == old_work && !kda_rot.clear_restore_from &&
-          kda_rot.checkpoint_offset == 0 && !kda_rot.checkpoint_slot);
+          kda_rot.checkpoint_pos == 0 && !kda_rot.checkpoint_slot);
 
     // 双步重叠：尚未 confirm(9)（C++ 仍保活 restore_from 供 GPU 读完）即排下一步 [9, 10) -> 必须立即发 clear_restore_from = true！
     CHECK(kv.prepare(std::array{KVManager::StepRequest{"R", 9, 10}}).admitted == 1);

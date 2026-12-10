@@ -7,7 +7,7 @@ IPC, block-table, or CUDA Graph coupling.
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -17,6 +17,7 @@ from laoyao_infer.attention.mla_dsa_attn import MlaDsaAttention
 from laoyao_infer.layers.latent_moe import DenseMLP, LatentMoE
 from laoyao_infer.layers.linear import ColumnParallelLinear, VocabParallelEmbedding
 from laoyao_infer.layers.norm import AttnResidual, RMSNorm
+from laoyao_infer.worker.forward_context import get_forward_context
 
 _IGNORED_MM_PREFIXES = ("vision_tower.", "mm_projector.")
 
@@ -211,6 +212,11 @@ class KimiLinearForCausalLM(nn.Module):
         first_moe = next((layer.mlp for layer in self.layers if isinstance(layer.mlp, LatentMoE)), None)
         self._expert_lo = first_moe.expert_offset if first_moe is not None else 0
         self._expert_hi = (first_moe.expert_offset + first_moe.num_local_experts) if first_moe is not None else 0
+        # 1-indexed 目标层号 -> aux_hidden_out 拼接槽位（供 DSpark / EAGLE 零拷贝采集）。
+        self._aux_layer_slot: dict[int, int] = {}
+
+    def set_aux_hidden_layer_ids(self, layer_ids: Sequence[int]) -> None:
+        self._aux_layer_slot = {int(lid): slot for slot, lid in enumerate(layer_ids)}
 
     def should_load_weight(self, name: str) -> bool:
         """Skip vision weights and non-local EP experts before reading them from safetensors shards."""
@@ -227,25 +233,38 @@ class KimiLinearForCausalLM(nn.Module):
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         hidden = self.embed_tokens(input_ids)
+        aux_out = get_forward_context().aux_hidden_out if self._aux_layer_slot else None
+        h_dim = self.hidden_size
+
         if not self.use_attn_res:
-            for layer in self.layers:
+            for layer_idx, layer in enumerate(self.layers):
                 assert isinstance(layer, KimiLinearDecoderLayer)
                 hidden = layer.forward_standard(hidden, positions)
+                if aux_out is not None:
+                    slot = self._aux_layer_slot.get(layer_idx + 1)
+                    if slot is not None:
+                        aux_out[:, slot * h_dim : (slot + 1) * h_dim].copy_(hidden)
             return self.norm(hidden)
 
         assert self.output_attn_res is not None
         prefix_sum = hidden
         bank = torch.empty(
-            (prefix_sum.shape[0], self.num_attn_res_blocks, self.hidden_size),
+            (prefix_sum.shape[0], self.num_attn_res_blocks, h_dim),
             dtype=prefix_sum.dtype,
             device=prefix_sum.device,
         )
         delta: Optional[torch.Tensor] = None
-        for layer in self.layers:
+        for layer_idx, layer in enumerate(self.layers):
             assert isinstance(layer, KimiLinearDecoderLayer)
             delta, prefix_sum = layer.forward_attn_res(positions, delta, prefix_sum, bank)
-        assert delta is not None
-        prefix_sum = prefix_sum + delta
+            if aux_out is not None:
+                slot = self._aux_layer_slot.get(layer_idx + 1)
+                if slot is not None:
+                    prefix_sum = prefix_sum + delta
+                    delta = None
+                    aux_out[:, slot * h_dim : (slot + 1) * h_dim].copy_(prefix_sum)
+        if delta is not None:
+            prefix_sum = prefix_sum + delta
         return self.output_attn_res(
             prefix_sum,
             bank,

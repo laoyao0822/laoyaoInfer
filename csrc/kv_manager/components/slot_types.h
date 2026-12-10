@@ -20,16 +20,15 @@ struct PrefixApplyResult {
 
 // 单步可选扩展规划结果（由组件内部决策，KVManager 用剩余余量做 best-effort 预留）。
 struct StepExtraPlan {
-    enum class Kind { None, PrefillExport, WorkingRotate };
+    enum class Kind { None, PrefillExport, WorkingRotate, DecodeExport };
     Kind kind = Kind::None;
-    std::size_t snapshot_end = 0;   // 本步将产出或冻结的快照 token 终点。
-    std::size_t export_offset = 0;  // PrefillExport 专用：chunk 内 1-based 导出偏移量。
+    std::size_t snapshot_end = 0;  // 本步将产出或冻结的快照绝对 token 终点。
     bool operator==(const StepExtraPlan&) const = default;
 };
 
-// 单步 Prefill 顺路导出指令（供 KvDeltaPlanner 按 (begin, end) 提取）。
+// 单步快照导出指令（供 KvDeltaPlanner 按 (begin, end) 提取，统一用绝对位置 checkpoint_pos 表达）。
 struct StepExport {
-    std::size_t offset = 0;
+    std::size_t checkpoint_pos = 0;
     std::span<const PhysicalPage> pages{};
 };
 

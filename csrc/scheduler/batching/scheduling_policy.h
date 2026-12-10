@@ -32,16 +32,17 @@ struct BatchItem {
 
 class SchedulingPolicy {
 public:
-    SchedulingPolicy(InstanceRole role, SchedulePolicyKind kind) : role_(role), kind_(kind) {}
+    explicit SchedulingPolicy(SchedulePolicyKind kind) : kind_(kind) {}
 
-    [[nodiscard]] std::vector<BatchItem> select_batch(std::span<const Candidate> candidates,
-                                                      BatchBudget budget) const;
+    [[nodiscard]] std::vector<BatchItem> select_batch(std::span<const Candidate> candidates, BatchBudget budget,
+                                                      bool allow_truncate = true) const;
 
 private:
-    std::vector<BatchItem> select_fcfs(std::span<const Candidate> candidates, BatchBudget budget) const;
-    bool try_append(const Candidate& candidate, std::size_t& remaining_tokens, std::vector<BatchItem>& batch) const;
+    std::vector<BatchItem> select_fcfs(std::span<const Candidate> candidates, BatchBudget budget,
+                                       bool allow_truncate) const;
+    bool try_append(const Candidate& candidate, std::size_t& remaining_tokens, std::vector<BatchItem>& batch,
+                    bool allow_truncate) const;
 
-    InstanceRole role_;
     SchedulePolicyKind kind_;
 };
 

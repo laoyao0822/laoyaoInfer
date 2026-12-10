@@ -41,6 +41,7 @@ private:
         std::size_t synced_end = 0;
         std::optional<PageId> synced_working;
         std::optional<PageId> synced_restore_from;
+        std::size_t synced_ckpt_pos = 0;
     };
 
     static std::optional<GroupSlotDelta> diff_group(const RankGroupBinding& binding, const GroupKV& group_kv,

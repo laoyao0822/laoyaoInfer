@@ -7,6 +7,10 @@
 
 namespace laoyao::infer {
 
+EpMetaPlanner::EpMetaPlanner(std::size_t decode_tokens_per_req) : decode_tokens_per_req_(decode_tokens_per_req) {
+    if (decode_tokens_per_req_ == 0) throw std::invalid_argument("EpMetaPlanner requires positive decode_tokens_per_req");
+}
+
 void EpMetaPlanner::plan_step(StepPlanDraft& draft) {
     if (!draft.topology) throw std::invalid_argument("StepPlanDraft requires non-null ParallelTopology");
     const auto& topo = *draft.topology;
@@ -28,6 +32,8 @@ void EpMetaPlanner::plan_step(StepPlanDraft& draft) {
                         local_tokens = rd.graph_meta->padded_tokens;
                     } else if (rd.kind == ExecutionKind::Dummy) {
                         local_tokens = 1;
+                    } else if (rd.kind == ExecutionKind::Decode) {
+                        local_tokens = rd.requests.size() * decode_tokens_per_req_;
                     } else {
                         for (const auto& req : rd.requests) local_tokens += (req.end - req.begin);
                     }

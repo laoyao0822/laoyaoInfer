@@ -39,6 +39,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--enable-cuda-graph", action="store_true")
     parser.add_argument("--cuda-graph-capture-sizes", type=str, default=None)
     parser.add_argument("--dtype", type=str, default=None)
+    parser.add_argument("--role", choices=("hybrid", "prefill", "decode"), default="hybrid")
+    parser.add_argument("--speculative-model-path", type=str, default="")
+    parser.add_argument("--num-speculative-tokens", type=int, default=0)
     parser.add_argument("--kv-transfer-backend", type=str, default="")
     return parser.parse_args(argv)
 
@@ -95,6 +98,9 @@ def main(argv: list[str] | None = None) -> int:
             enable_cuda_graph=args.enable_cuda_graph,
             cuda_graph_capture_sizes=cg_sizes,
             dtype=args.dtype,
+            role=args.role,
+            speculative_model_path=args.speculative_model_path,
+            num_speculative_tokens=args.num_speculative_tokens,
         )
         runner = ModelRunner(cfg, output_rank=output_rank, sync_after_step=bool(args.kv_transfer_backend))
 

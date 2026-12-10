@@ -36,6 +36,8 @@ void register_engine_args(Options& options, EngineArgs& args) {
     options.add_arg("engine", "cuda_graph_max_bs", args.cuda_graph_max_bs);
     options.add_arg("engine", "cuda_graph_capture_sizes", args.cuda_graph_capture_sizes);
     options.add_arg("engine", "dtype", args.dtype);
+    options.add_arg("engine", "speculative_model_path", args.speculative_model_path);
+    options.add_arg("engine", "num_speculative_tokens", args.num_speculative_tokens);
     options.add_arg("engine", "cache_namespace", args.cache_namespace);
     options.add_arg("engine", "worker_python", args.worker_python);
     options.add_env("LAOYAO_WORKER_MODULE", args.worker_module);

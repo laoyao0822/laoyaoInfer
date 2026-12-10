@@ -66,4 +66,4 @@ python/laoyao_infer/
 2. **Phase K2（KDA 与 SM103 AOT MLA+DSA 后端，已完成）**：落地 `LinearStateTableMixin`、`kda_attn.py`、权重吸收 `mla_dsa_attn.py`（完整 SM103 AOT DSA Indexer + Sparse/Dense MLA + `mla_value_gate`）与混合池预算，覆盖全格式/全分支数值等价验证。
 3. **Phase K3（DP+EP `mxfp4_mega_moe` 与全链路 E2E，已完成）**：补齐 C++ `ParallelTopology::ep_group_of()`、`EpMetaPlanner`（`optional<EpStepMeta>`）、Python `ParallelState.ep_group` 与 `LatentMoE` `mxfp4_mega_moe`；在 L20D 上跑通 Mini-K3.1p 单卡、TP=2、DP=2 EP=2、DP=2 TP=2 EP=4、DP=1 TP=2 EP=2、C++ `InstanceRuntime` 多 DP gRPC E2E 及 2-GPU NIXL 跨实例搬运；下一步接通 Python Full CUDA Graph 与真实 8× L20D `/mnt/beegfs/models/Kimi-K3.1-Pro` 端到端推理。
 
-返回 [Python GPU Worker 总览](gpu-worker.md) · [Attention 与显存自治](attention-cache.md) · [GPU / 共享 DRAM 物理池](kv-pool.md)
+返回 [Python GPU Worker 总览](gpu-worker.md) · [Attention 与显存自治](attention-cache.md) · [GPU / 共享 DRAM 物理池](kv-pool.md) · [DSpark 专有设计](dspark.md)

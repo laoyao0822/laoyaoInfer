@@ -108,23 +108,26 @@ std::optional<GroupSlotDelta> KvDeltaPlanner::diff_group(const RankGroupBinding&
         const bool set_restore = restore.has_value() && (is_new || restore != cursor.synced_restore_from);
         const bool clear_restore = !is_new && !restore.has_value() && cursor.synced_restore_from.has_value();
 
-        std::size_t checkpoint_offset = 0;
+        std::size_t checkpoint_pos = 0;
         std::optional<PageId> checkpoint_slot;
         if (step_end > step_begin) {
-            if (const auto exp = group_kv.step_export(step_begin, step_end); exp.offset > 0 && !exp.pages.empty()) {
+            if (const auto exp = group_kv.step_export(step_begin, step_end);
+                exp.checkpoint_pos > 0 && !exp.pages.empty() &&
+                (is_new || exp.checkpoint_pos != cursor.synced_ckpt_pos)) {
                 checkpoint_slot = find_pool_page(exp.pages, binding.global_pool_id);
                 if (!checkpoint_slot) {
                     throw std::logic_error("missing checkpoint physical page for bound global_pool_id");
                 }
-                checkpoint_offset = exp.offset;
+                checkpoint_pos = exp.checkpoint_pos;
             }
         }
 
-        cursor = {0, working.size(), cur_working, restore};
-        if (!new_working && !set_restore && !clear_restore && checkpoint_offset == 0) return std::nullopt;
+        const auto next_ckpt_pos = checkpoint_pos > 0 ? checkpoint_pos : cursor.synced_ckpt_pos;
+        cursor = {0, working.size(), cur_working, restore, next_ckpt_pos};
+        if (!new_working && !set_restore && !clear_restore && checkpoint_pos == 0) return std::nullopt;
         return GroupSlotDelta{binding.local_group_id, binding.local_pool_id,
                               LinearStateDelta{new_working, set_restore ? restore : std::nullopt, clear_restore,
-                                               checkpoint_offset, checkpoint_slot}};
+                                               checkpoint_pos, checkpoint_slot}};
     }
     }
     throw std::logic_error("unhandled CacheGroupKind");

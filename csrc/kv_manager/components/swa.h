@@ -14,8 +14,9 @@ namespace laoyao::infer::detail {
 
 class SwaGroup {
 public:
-    // 窗口长度按 token 计。
-    explicit SwaGroup(std::size_t window_tokens) : window_tokens_(window_tokens) {
+    // 窗口长度按 token 计；extra_query_tokens 仅用于备槽上界前瞻（如 MTP Draft query scratch 槽）。
+    explicit SwaGroup(std::size_t window_tokens, std::size_t extra_query_tokens = 0)
+        : window_tokens_(window_tokens), extra_query_tokens_(extra_query_tokens) {
         if (window_tokens == 0) throw std::invalid_argument("SWA window must be positive");
     }
 
@@ -24,6 +25,7 @@ public:
     static constexpr bool publishes_working_slot = true;
 
     std::size_t window_tokens() const { return window_tokens_; }
+    std::size_t extra_query_tokens() const { return extra_query_tokens_; }
 
     // SWA KV 可在每个完整页末发布。
     bool can_publish(std::size_t) const { return true; }
@@ -34,16 +36,21 @@ public:
     }
     // SWA 页只受 pin 保护，不受后续子页约束。
     bool can_evict(std::size_t pins, std::size_t) const { return pins == 0; }
-    void configure_snapshot_policy(std::size_t, DecodeSnapshotMode, std::size_t, std::size_t) {}
+    void configure_runtime(std::size_t, DecodeSnapshotMode, std::size_t, std::size_t, std::size_t swa_extra_query_tokens,
+                           bool) {
+        extra_query_tokens_ = swa_extra_query_tokens;
+    }
 
 private:
     std::size_t window_tokens_;
+    std::size_t extra_query_tokens_ = 0;
 };
 
 // SWA 组在单条请求上的滑动窗口块表，按全局逻辑页号索引并在确认后裁剪过期旧页。
 class SwaRequestKV {
 public:
-    explicit SwaRequestKV(std::size_t window_tokens) : window_tokens_(window_tokens) {}
+    explicit SwaRequestKV(std::size_t window_tokens, std::size_t extra_query_tokens = 0)
+        : window_tokens_(window_tokens), extra_query_tokens_(extra_query_tokens) {}
 
     // 绑定命中的窗口内前缀页，已过窗或已存在的槽位忽略。
     PrefixApplyResult apply_prefix(std::size_t end, std::span<const PhysicalPage> pages, std::size_t page_size) {
@@ -66,10 +73,11 @@ public:
         return {.retained = true};
     }
 
-    // 统计从已确认窗口起点到 target_tokens 仍缺失的逻辑页数。
+    // 统计从已确认窗口起点到 target_tokens (+ extra_query_tokens_) 仍缺失的逻辑页数。
     std::size_t missing_slots(std::size_t confirmed_tokens, std::size_t target_tokens, std::size_t page_size) const {
+        if (target_tokens == 0) return 0;
         const auto first = window_start(confirmed_tokens, page_size);
-        const auto end = pages_for_tokens(target_tokens, page_size);
+        const auto end = pages_for_tokens(target_tokens + extra_query_tokens_, page_size);
         std::size_t missing = 0;
         for (std::size_t idx = first; idx < end; ++idx) {
             if (slot(idx).empty()) ++missing;
@@ -88,7 +96,7 @@ public:
         }
         if (allocated.empty()) return;
         const auto first = window_start(confirmed_tokens, page_size);
-        const auto end = pages_for_tokens(target_tokens, page_size);
+        const auto end = pages_for_tokens(target_tokens + extra_query_tokens_, page_size);
         if (pages_.empty()) {
             base_page_ = first;
             pages_.resize(end - first);
@@ -187,6 +195,7 @@ private:
     }
 
     std::size_t window_tokens_;
+    std::size_t extra_query_tokens_ = 0;
     std::size_t base_page_ = 0;
     std::size_t trimmed_before_ = 0;
     std::deque<SlotPages> pages_;

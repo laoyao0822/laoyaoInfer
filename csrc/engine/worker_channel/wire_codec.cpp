@@ -194,7 +194,7 @@ void write_slot_deltas(Writer& w, const std::vector<GroupSlotDelta>& deltas) {
                     w.opt_u64(payload.working_slot);
                     w.opt_u64(payload.restore_from);
                     w.flag(payload.clear_restore_from);
-                    w.u64(payload.checkpoint_offset);
+                    w.u64(payload.checkpoint_pos);
                     w.opt_u64(payload.checkpoint_slot);
                 }
             },

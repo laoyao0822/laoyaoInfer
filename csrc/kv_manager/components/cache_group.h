@@ -57,16 +57,16 @@ class CacheGroup {
 public:
     // 创建依赖全部历史 KV 页的 Full Attention 组。
     static CacheGroup full();
-    // 按恢复所需的窗口长度创建 SWA 组，单位为 token。
-    static CacheGroup swa(std::size_t window_tokens);
+    // 按恢复所需的窗口长度创建 SWA 组，单位为 token；extra_query_tokens 用于 MTP Draft 前瞻备槽。
+    static CacheGroup swa(std::size_t window_tokens, std::size_t extra_query_tokens = 0);
     // 按可保存快照的 token 间隔与保留策略创建 KDA 组（checkpoint_interval == 0 表示关闭快照发布）。
     static CacheGroup kda(std::size_t checkpoint_interval,
                           DecodeSnapshotMode decode_mode = DecodeSnapshotMode::LatestOnly,
-                          std::size_t export_align = 1);
+                          std::size_t export_align = 1, bool use_mtp_decode = false);
 
-    // 覆写线性状态组的快照策略并校验对齐约束（Full/SWA 为空操作，零外部类型分支）。
-    void configure_snapshot_policy(std::size_t checkpoint_interval, DecodeSnapshotMode decode_mode,
-                                   std::size_t export_align, std::size_t page_size);
+    // 启动期统一覆写运行态策略（KDA 快照/MTP 模式与 SWA 前瞻余量，Full 为空操作，零外部类型分支）。
+    void configure_runtime(std::size_t checkpoint_interval, DecodeSnapshotMode decode_mode, std::size_t export_align,
+                           std::size_t page_size, std::size_t swa_extra_query_tokens = 0, bool use_mtp_decode = false);
 
     // 判断恢复时是否要求从序列起点到当前页连续就绪。
     bool needs_full_prefix() const {

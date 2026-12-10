@@ -15,22 +15,26 @@ namespace laoyao::infer {
 
 Scheduler::Scheduler(RequestIO& request_io, SchedulerArgs args, InstanceRole role, KVManager* kv_manager,
                      SchedulerObserver* observer, std::size_t dp_size, bool enable_watermark,
-                     KVTransferCoordinator* transfer)
+                     KVTransferCoordinator* transfer, std::size_t num_speculative_tokens)
     : request_io_(request_io),
       args_(args),
       role_(role),
       kv_manager_(kv_manager),
       observer_(observer),
       transfer_(transfer),
-      policy_(role, args.schedule_policy),
+      policy_(args.schedule_policy),
       router_(role, args.dp_balance_policy, dp_size,
               kv_manager ? kv_manager->pool_metas() : std::span<const PoolMeta>{}),
-      enable_watermark_(enable_watermark) {
+      enable_watermark_(enable_watermark),
+      decode_step_tokens_(1 + num_speculative_tokens) {
     validate_scheduler_args(args_);
+    if (args_.max_batch_tokens < decode_step_tokens_) {
+        throw std::invalid_argument("scheduler.max_batch_tokens must be >= 1 + num_speculative_tokens");
+    }
 }
 
 std::vector<BatchItem> Scheduler::select_batch(std::span<const Candidate> candidates, BatchBudget budget) const {
-    return policy_.select_batch(candidates, budget);
+    return policy_.select_batch(candidates, budget, role_ != InstanceRole::Decode);
 }
 
 std::vector<std::string> Scheduler::take_finished_request_ids() {
@@ -281,7 +285,8 @@ void Scheduler::admit_domain_batches(StepKind kind, std::span<const std::vector<
     const bool is_prefill = kind == StepKind::Prefill;
     for (std::size_t dp = 0; dp < by_domain.size(); ++dp) {
         if (by_domain[dp].empty()) continue;
-        const auto selected = policy_.select_batch(by_domain[dp], {args_.max_batch_size, args_.max_batch_tokens});
+        const auto selected =
+            policy_.select_batch(by_domain[dp], {args_.max_batch_size, args_.max_batch_tokens}, is_prefill);
         std::vector<KVManager::StepRequest> step_reqs;
         step_reqs.reserve(selected.size());
         const auto allowed = router_.allowed_pools(dp);
@@ -362,7 +367,7 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id, std::s
             }
             continue;
         }
-        const auto begin = in_flight_.submitted_end(id, request.confirmed_kv_tokens());
+        const auto begin = in_flight_.submitted_end(id, request.confirmed_kv_tokens(), decode_step_tokens_);
         const auto dp = router_.domain_of(id).value_or(0);
         if (role_ != InstanceRole::Decode && (state == RequestState::Ready || state == RequestState::Prompt) &&
             begin < prompt_size) {
@@ -373,7 +378,7 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id, std::s
             const auto max_end =
                 request.confirmed_kv_tokens() + (request.input().max_new_tokens - request.generated_tokens().size());
             if (begin >= max_end) continue;
-            decode_by_domain[dp].push_back({request, begin, std::min(max_end, begin + 1)});
+            decode_by_domain[dp].push_back({request, begin, std::min(max_end, begin + decode_step_tokens_)});
             any_decode = true;
         }
     }
@@ -432,7 +437,8 @@ void Scheduler::confirm_kv(const ActiveRequest& request, std::size_t confirmed_e
     const auto generated = request.generated_tokens();
     const auto extra = std::min(confirmed_end - prompt.size(), generated.size());
     inputs.insert(inputs.end(), generated.begin(), generated.begin() + static_cast<std::ptrdiff_t>(extra));
-    kv_manager_->confirm(request.input().request_id, inputs, is_terminal);
+    // 仅当 EOS 未中途截断确认区间时允许 LinearState 走终态工作槽直出，避免将已推进更远的工作槽误发给较早边界。
+    kv_manager_->confirm(request.input().request_id, inputs, is_terminal && inputs.size() == confirmed_end);
 }
 
 SchedulerLoad Scheduler::load() const {

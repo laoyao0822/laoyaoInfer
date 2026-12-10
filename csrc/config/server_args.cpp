@@ -48,6 +48,9 @@ ServerArgs ServerArgs::parse(int argc, const char* const argv[]) {
     validate_cuda_graph_args(args.engine, args.scheduler.max_batch_size);
     validate_kv_manager_args(args.kv_manager);
     validate_kv_transfer_args(args.kv_transfer);
+    if (args.scheduler.max_batch_tokens < 1 + args.engine.num_speculative_tokens) {
+        throw std::invalid_argument("scheduler.max_batch_tokens must be >= 1 + engine.num_speculative_tokens");
+    }
     if (args.parallel.dp_size > 1 && args.parallel.ep_size == 1) {
         throw std::invalid_argument("multi-DP requires ep_size > 1 (EP lockstep)");
     }

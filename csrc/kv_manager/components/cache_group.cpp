@@ -92,19 +92,25 @@ std::vector<ConfirmedSnapshot> GroupKV::take_confirmed_snapshots(std::size_t pre
 CacheGroup CacheGroup::full() { return CacheGroup{detail::FullGroup{}}; }
 
 // 按窗口长度创建 SWA 组。
-CacheGroup CacheGroup::swa(std::size_t window_tokens) {
-    return CacheGroup{detail::SwaGroup{window_tokens}};
+CacheGroup CacheGroup::swa(std::size_t window_tokens, std::size_t extra_query_tokens) {
+    return CacheGroup{detail::SwaGroup{window_tokens, extra_query_tokens}};
 }
 
 // KDA 使用固定间隔的线性状态快照。
-CacheGroup CacheGroup::kda(std::size_t checkpoint_interval, DecodeSnapshotMode decode_mode, std::size_t export_align) {
-    return CacheGroup{detail::LinearStateGroup{checkpoint_interval, decode_mode, export_align}};
+CacheGroup CacheGroup::kda(std::size_t checkpoint_interval, DecodeSnapshotMode decode_mode, std::size_t export_align,
+                           bool use_mtp_decode) {
+    return CacheGroup{detail::LinearStateGroup{checkpoint_interval, decode_mode, export_align, use_mtp_decode}};
 }
 
-void CacheGroup::configure_snapshot_policy(std::size_t checkpoint_interval, DecodeSnapshotMode decode_mode,
-                                           std::size_t export_align, std::size_t page_size) {
-    std::visit([=](auto& rule) { rule.configure_snapshot_policy(checkpoint_interval, decode_mode, export_align, page_size); },
-               rule_);
+void CacheGroup::configure_runtime(std::size_t checkpoint_interval, DecodeSnapshotMode decode_mode,
+                                   std::size_t export_align, std::size_t page_size,
+                                   std::size_t swa_extra_query_tokens, bool use_mtp_decode) {
+    std::visit(
+        [=](auto& rule) {
+            rule.configure_runtime(checkpoint_interval, decode_mode, export_align, page_size, swa_extra_query_tokens,
+                                   use_mtp_decode);
+        },
+        rule_);
 }
 
 // 由本组的规则判断能否发布到指定页末。
@@ -132,11 +138,11 @@ GroupKV CacheGroup::make_request_kv() const {
             if constexpr (std::is_same_v<T, detail::FullGroup>) {
                 return GroupKV{detail::FullRequestKV{}};
             } else if constexpr (std::is_same_v<T, detail::SwaGroup>) {
-                return GroupKV{detail::SwaRequestKV{rule.window_tokens()}};
+                return GroupKV{detail::SwaRequestKV{rule.window_tokens(), rule.extra_query_tokens()}};
             } else {
                 static_assert(std::is_same_v<T, detail::LinearStateGroup>);
                 return GroupKV{detail::LinearStateRequestKV{rule.checkpoint_interval(), rule.decode_snapshot_mode(),
-                                                            rule.export_align()}};
+                                                            rule.export_align(), rule.use_mtp_decode()}};
             }
         },
         rule_);

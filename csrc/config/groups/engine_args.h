@@ -33,6 +33,8 @@ struct EngineArgs {
     std::size_t cuda_graph_max_bs = 0;                        // 0 表示沿用 scheduler.max_batch_size 自动解析档位。
     std::vector<std::size_t> cuda_graph_capture_sizes = {};   // 显式指定严格递增正整数采集列表（与 cuda_graph_max_bs 互斥）。
     std::string dtype = {};                                   // 留空沿用模型默认精度。
+    std::string speculative_model_path = {};                  // 留空关闭 MTP/投机解码；非空时加载指定 Draft 权重。
+    std::size_t num_speculative_tokens = 0;                   // 0 表示关闭；开启时单步最大验证宽度为 1 + K。
     std::string cache_namespace = "default";
     std::string worker_python = "python3";
     std::string worker_module = "laoyao_infer.worker.worker_main";  // 仅通过环境变量 LAOYAO_WORKER_MODULE 覆盖。
@@ -56,6 +58,12 @@ inline void validate_engine_args(const EngineArgs& args) {
     }
     if (!std::isfinite(args.dram_kv_gb) || args.dram_kv_gb < 0.0) {
         throw std::invalid_argument("engine.dram_kv_gb must be finite and non-negative");
+    }
+    if (!args.speculative_model_path.empty() && args.num_speculative_tokens == 0) {
+        throw std::invalid_argument("engine.num_speculative_tokens must be positive when speculative_model_path is set");
+    }
+    if (!args.model_path.empty() && args.num_speculative_tokens > 0 && args.speculative_model_path.empty()) {
+        throw std::invalid_argument("engine.speculative_model_path must be set when num_speculative_tokens > 0");
     }
     if (args.cache_namespace.empty()) throw std::invalid_argument("engine.cache_namespace must not be empty");
     if (args.worker_python.empty()) throw std::invalid_argument("engine.worker_python must not be empty");

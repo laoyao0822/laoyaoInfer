@@ -11,12 +11,13 @@ void InFlightSteps::submit(StepPlan plan) {
     if (last_submitted_step_ && plan.step_id <= *last_submitted_step_) {
         throw std::invalid_argument("StepPlan step_id must be strictly increasing");
     }
+    const bool is_decode = plan.kind == StepKind::Decode;
     for (const auto& item : plan.items) {
         if (item.request_id.empty() || item.begin >= item.end) {
             throw std::invalid_argument("invalid ScheduledItem range");
         }
         if (const auto it = by_request_.find(item.request_id); it != by_request_.end()) {
-            if (it->second.draining || item.begin < it->second.submitted_end) {
+            if (it->second.draining || (!is_decode && item.begin < it->second.submitted_end)) {
                 throw std::invalid_argument("request is draining or range overlaps in-flight step");
             }
         }
@@ -26,7 +27,8 @@ void InFlightSteps::submit(StepPlan plan) {
     for (const auto& item : plan.items) {
         auto& tracking = by_request_[item.request_id];
         ++tracking.count;
-        tracking.submitted_end = item.end;
+        tracking.is_decode = is_decode;
+        tracking.submitted_end = is_decode ? std::max(tracking.submitted_end, item.end) : item.end;
     }
     in_flight_migrations_ += plan.migrations.size();
     pending_.push_back(std::move(plan));
@@ -59,7 +61,8 @@ StepResult InFlightSteps::complete(StepResult result,
         auto it = by_request_.find(scheduled.request_id);
         const bool discarded = it->second.draining;
         --it->second.count;
-        if (!discarded && (res.failed || res.confirmed_end < scheduled.end) && it->second.count > 0) {
+        const bool partial_prefill = plan.kind == StepKind::Prefill && res.confirmed_end < scheduled.end;
+        if (!discarded && (res.failed || partial_prefill) && it->second.count > 0) {
             it->second.draining = true;
         }
         if (it->second.count == 0) by_request_.erase(it);
@@ -79,9 +82,12 @@ bool InFlightSteps::is_draining(const std::string& request_id) const {
     return it != by_request_.end() && it->second.draining;
 }
 
-std::size_t InFlightSteps::submitted_end(const std::string& request_id, std::size_t confirmed_kv_tokens) const {
+std::size_t InFlightSteps::submitted_end(const std::string& request_id, std::size_t confirmed_kv_tokens,
+                                         std::size_t decode_step_tokens) const {
     const auto it = by_request_.find(request_id);
-    return it == by_request_.end() ? confirmed_kv_tokens : std::max(it->second.submitted_end, confirmed_kv_tokens);
+    if (it == by_request_.end()) return confirmed_kv_tokens;
+    if (it->second.is_decode) return confirmed_kv_tokens + it->second.count * decode_step_tokens;
+    return std::max(it->second.submitted_end, confirmed_kv_tokens);
 }
 
 }  // namespace laoyao::infer

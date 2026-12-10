@@ -2,6 +2,8 @@
 
 #include "engine/planner/step_planner.h"
 
+#include <cstddef>
+
 namespace laoyao::infer {
 
 // MoE Expert Parallel 元信息规划器（PlannerPhase::ExecutionMeta）：
@@ -9,8 +11,13 @@ namespace laoyao::infer {
 // 每卡对齐 token 数并写入 EpStepMeta，绝不增删请求。
 class EpMetaPlanner final : public StepPlanner {
 public:
+    explicit EpMetaPlanner(std::size_t decode_tokens_per_req = 1);
+
     [[nodiscard]] PlannerPhase phase() const override { return PlannerPhase::ExecutionMeta; }
     void plan_step(StepPlanDraft& draft) override;
+
+private:
+    std::size_t decode_tokens_per_req_ = 1;
 };
 
 }  // namespace laoyao::infer

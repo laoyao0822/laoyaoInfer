@@ -29,13 +29,15 @@ public:
     [[nodiscard]] std::size_t in_flight_migration_count() const { return in_flight_migrations_; }
     [[nodiscard]] bool has_in_flight(const std::string& request_id) const;
     [[nodiscard]] bool is_draining(const std::string& request_id) const;
-    // 返回下一次流水线排程起点：存在在途步时取已提交最远终点，否则取已确认位置。
-    [[nodiscard]] std::size_t submitted_end(const std::string& request_id, std::size_t confirmed_kv_tokens) const;
+    // 返回下一次流水线排程起点：Prefill 取已提交最远终点，Decode 取有界上界 confirmed + count * decode_step_tokens。
+    [[nodiscard]] std::size_t submitted_end(const std::string& request_id, std::size_t confirmed_kv_tokens,
+                                            std::size_t decode_step_tokens = 1) const;
 
 private:
     struct RequestTracking {
         std::size_t count = 0;
         std::size_t submitted_end = 0;
+        bool is_decode = false;
         bool draining = false;
     };
 

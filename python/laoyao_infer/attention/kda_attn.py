@@ -37,6 +37,7 @@ class KdaMetadata:
     is_decode: bool
     checkpoint_offsets: Optional[torch.Tensor] = None        # int32 [B], 1-based offset from chunk start (0 = skip)
     checkpoint_state_indices: Optional[torch.Tensor] = None  # int32 [B], physical slot (0 = skip)
+    record_rows: Optional[torch.Tensor] = None               # int32 [B], RecoverSSM record rows (MTP decode only)
 
 
 class KdaAttention(AttentionLayerBase):
@@ -133,10 +134,15 @@ class KdaAttention(AttentionLayerBase):
     def create_backend(
         self, layers: Sequence[AttentionLayerBase], dtype: torch.dtype, device: torch.device
     ) -> KdaBackend:
+        del dtype
+        kda_layers = [layer for layer in layers if isinstance(layer, KdaAttention)]
+        if len(kda_layers) != len(layers):
+            raise TypeError("KdaAttention.create_backend expects only KdaAttention layers")
         return KdaBackend(
-            num_layers=len(layers),
+            layers=kda_layers,
             local_num_heads=self.local_num_heads,
             checkpoint_interval=self.checkpoint_interval,
+            gate_lower_bound=self.gate_lower_bound,
             device=device,
         )
 
@@ -162,23 +168,45 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
 
     def __init__(
         self,
-        num_layers: int,
+        layers: Sequence[KdaAttention],
         local_num_heads: int,
         checkpoint_interval: int,
         device: torch.device,
+        *,
+        gate_lower_bound: Optional[float] = -5.0,
     ) -> None:
-        self._num_layers = num_layers
+        self._layers = list(layers)
+        self._num_layers = len(self._layers)
         self.local_num_heads = local_num_heads
         self.local_d_proj = local_num_heads * _KDA_HEAD_DIM
         self.checkpoint_interval = checkpoint_interval
+        self.gate_lower_bound = gate_lower_bound
         self.device = device
 
+        self.max_decode_q = 1
+        self._conv_state_len = _KDA_CONV_STATE_LEN
         self._ssm_bytes = local_num_heads * _KDA_HEAD_DIM * _KDA_HEAD_DIM * 4
-        self._conv_bytes = _KDA_CONV_STATE_LEN * 3 * self.local_d_proj * 2
+        self._conv_bytes = self._conv_state_len * 3 * self.local_d_proj * 2
         self._slot_bytes = self._ssm_bytes + self._conv_bytes
 
         self.ssm_states: list[torch.Tensor] = []
         self.conv_states: list[torch.Tensor] = []
+        self.correction_caches: list[torch.Tensor] = []
+        self.key_gate_caches: list[torch.Tensor] = []
+        self._commit_table: Optional[laoyao_ops.KdaRecoverSsmCommitTable] = None
+        self._state_copy_table: Optional[laoyao_ops.KdaStateCopyTable] = None
+        self._commit_record_rows: Optional[torch.Tensor] = None
+
+    def configure_speculative(self, max_decode_q: int) -> None:
+        """Expand conv_state length to `max_Q + 2` for RecoverSSM verify (call before probe_worker_spec)."""
+        if max_decode_q < 1 or max_decode_q > 8:
+            raise ValueError(f"KdaBackend max_decode_q must be in [1, 8], got {max_decode_q}")
+        if self.ssm_states:
+            raise RuntimeError("configure_speculative must be called before init_pool")
+        self.max_decode_q = max_decode_q
+        self._conv_state_len = max_decode_q + 2 if max_decode_q > 1 else _KDA_CONV_STATE_LEN
+        self._conv_bytes = self._conv_state_len * 3 * self.local_d_proj * 2
+        self._slot_bytes = self._ssm_bytes + self._conv_bytes
 
     def cache_group_spec(self) -> CacheGroupSpec:
         return CacheGroupSpec(CacheGroupKind.LINEAR_STATE, window_tokens=0, checkpoint_interval=self.checkpoint_interval)
@@ -191,6 +219,13 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         del page_size
         return self._slot_bytes
 
+    def profile_workspace_bytes(self, max_decode_bs: int, max_model_len: int, page_size: int) -> int:
+        del max_model_len, page_size
+        if self.max_decode_q <= 1 or max_decode_bs <= 0:
+            return 0
+        # correction_cache (FP32, 128) + key_gate_cache (BF16, 256) = 1024 B per (layer, req, head, q).
+        return self._num_layers * max_decode_bs * self.local_num_heads * self.max_decode_q * 1024
+
     def init_pool(self, hbm_pool: PhysicalKVPool, page_size: int, max_reqs: int, max_model_len: int) -> None:
         del page_size, max_model_len
         self._init_state_table(max_reqs, self.device)
@@ -201,11 +236,47 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         for l_idx in range(self._num_layers):
             raw = hbm_pool.layer_tensor(l_idx)  # [B+1, _slot_bytes] uint8
             ssm = raw[:, :ssm_end].view(torch.float32).unflatten(1, (self.local_num_heads, _KDA_HEAD_DIM, _KDA_HEAD_DIM))
-            conv = raw[:, ssm_end:conv_end].view(torch.bfloat16).unflatten(1, (_KDA_CONV_STATE_LEN, 3 * self.local_d_proj))
+            conv = raw[:, ssm_end:conv_end].view(torch.bfloat16).unflatten(
+                1, (self._conv_state_len, 3 * self.local_d_proj)
+            )
             self.ssm_states.append(ssm)
             self.conv_states.append(conv)
 
+        if self.max_decode_q > 1:
+            self.correction_caches = [
+                torch.empty(
+                    (max_reqs, self.local_num_heads, self.max_decode_q, _KDA_HEAD_DIM),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                for _ in range(self._num_layers)
+            ]
+            self.key_gate_caches = [
+                torch.empty(
+                    (max_reqs, self.local_num_heads, self.max_decode_q, 2 * _KDA_HEAD_DIM),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+                for _ in range(self._num_layers)
+            ]
+            self._commit_table = laoyao_ops.pack_kda_recoverssm_commit_table(
+                self.conv_states,
+                self.ssm_states,
+                self.correction_caches,
+                self.key_gate_caches,
+                [layer.a_log for layer in self._layers],
+                [layer.dt_bias for layer in self._layers],
+                conv_layout="SD",
+            )
+            self._state_copy_table = laoyao_ops.pack_kda_state_copy_table(self.ssm_states + self.conv_states)
+            self._commit_record_rows = torch.arange(max_reqs, dtype=torch.int32, device=self.device)
+
     def release_pool(self) -> None:
+        self._commit_table = None
+        self._state_copy_table = None
+        self._commit_record_rows = None
+        self.correction_caches = []
+        self.key_gate_caches = []
         self.ssm_states = []
         self.conv_states = []
 
@@ -215,11 +286,45 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
     def apply_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
         self._apply_linear_deltas(deltas)
 
+    def _ensure_decode_restored(self, req_slots_cpu: Sequence[int]) -> None:
+        """Pure-Decode prefix-hit COW: copy shared restore_from -> working_slot once before in-place verify."""
+        if not self._pending_restore_slots:
+            return
+        to_copy = [s for s in req_slots_cpu if s in self._pending_restore_slots]
+        if not to_copy:
+            return
+        assert self._state_copy_table is not None
+        idx = torch.tensor(to_copy, dtype=torch.long, device=self.device)
+        src = self.restore_from.index_select(0, idx).contiguous()
+        dst = self.working_slot.index_select(0, idx).contiguous()
+        laoyao_ops.kda_state_copy(src, dst, table=self._state_copy_table)
+        self.restore_from.index_fill_(0, idx, 0)
+        for s in to_copy:
+            self._pending_restore_slots.discard(s)
+
     def prepare_metadata(self, batch: StepBatch) -> KdaMetadata:
+        if batch.is_decode and self.max_decode_q > 1:
+            assert self._commit_record_rows is not None
+            self._ensure_decode_restored(batch.req_slots_cpu)
+            req_slots = batch.req_slots.long()
+            out_idx = self.working_slot.index_select(0, req_slots).contiguous()
+            bs = req_slots.shape[0]
+            return KdaMetadata(
+                in_state_indices=out_idx,
+                out_state_indices=out_idx,
+                has_initial_state=out_idx > 0,
+                cu_seqlens_q=batch.cu_seqlens_q,
+                is_decode=True,
+                record_rows=self._commit_record_rows[:bs],
+            )
+
         in_idx, out_idx, has_init = self._gather_state_indices(batch)
-        ckpt_offs, ckpt_slots = (
-            (None, None) if batch.is_decode else self._take_step_checkpoints(batch.req_slots.long())
-        )
+        if batch.is_decode:
+            ckpt_offs, ckpt_slots = None, None
+        else:
+            seq_start_pos = batch.positions.index_select(0, batch.cu_seqlens_q[:-1].long())
+            q_lens = batch.cu_seqlens_q[1:] - batch.cu_seqlens_q[:-1]
+            ckpt_offs, ckpt_slots = self._prefill_step_checkpoints(batch.req_slots.long(), seq_start_pos, q_lens)
         return KdaMetadata(
             in_state_indices=in_idx,
             out_state_indices=out_idx,
@@ -230,13 +335,15 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             checkpoint_state_indices=ckpt_slots,
         )
 
-    def init_cuda_graph_state(self, max_bs: int) -> None:
+    def init_cuda_graph_state(self, max_bs: int, q_per_req: int = 1) -> None:
+        del q_per_req
         self._cg_in_state = torch.zeros((max_bs,), dtype=torch.int32, device=self.device)
         self._cg_out_state = torch.zeros((max_bs,), dtype=torch.int32, device=self.device)
         self._cg_has_init = torch.zeros((max_bs,), dtype=torch.bool, device=self.device)
+        self._cg_record_rows = torch.arange(max_bs, dtype=torch.int32, device=self.device)
 
     def prepare_metadata_for_capture(self, bs: int, static_batch: StepBatch) -> KdaMetadata:
-        # 槽 0 哨兵：kda_fused_decode 核内见 out_state_indices <= 0 时跳过状态读写并输出 0。
+        # 槽 0 哨兵：kda_fused_decode / kda_recoverssm_verify 核内见 state_indices <= 0 时跳过状态读写并输出 0。
         self._cg_in_state[:bs].zero_()
         self._cg_out_state[:bs].zero_()
         self._cg_has_init[:bs].zero_()
@@ -246,23 +353,64 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             has_initial_state=self._cg_has_init[:bs],
             cu_seqlens_q=static_batch.cu_seqlens_q,
             is_decode=True,
+            record_rows=self._cg_record_rows[:bs] if self.max_decode_q > 1 else None,
         )
 
     def prepare_metadata_for_replay(self, bs: int, raw_bs: int, step_batch: Optional[StepBatch]) -> None:
         if raw_bs > 0:
             assert step_batch is not None
             req_slots = step_batch.req_slots.long()
-            out_dst = self._cg_out_state[:raw_bs]
-            torch.index_select(self.working_slot, 0, req_slots, out=out_dst)
-            restore = self.restore_from.index_select(0, req_slots)
-            in_idx = torch.where(restore > 0, restore, out_dst)
-            has_init = ((restore > 0) | (step_batch.positions > 0)) & (in_idx > 0)
-            self._cg_in_state[:raw_bs].copy_(in_idx)
-            self._cg_has_init[:raw_bs].copy_(has_init)
+            if self.max_decode_q > 1:
+                self._ensure_decode_restored(step_batch.req_slots_cpu)
+                torch.index_select(self.working_slot, 0, req_slots, out=self._cg_out_state[:raw_bs])
+            else:
+                out_dst = self._cg_out_state[:raw_bs]
+                torch.index_select(self.working_slot, 0, req_slots, out=out_dst)
+                restore = self.restore_from.index_select(0, req_slots)
+                in_idx = torch.where(restore > 0, restore, out_dst)
+                has_init = ((restore > 0) | (step_batch.positions > 0)) & (in_idx > 0)
+                self._cg_in_state[:raw_bs].copy_(in_idx)
+                self._cg_has_init[:raw_bs].copy_(has_init)
         if raw_bs < bs:
             self._cg_in_state[raw_bs:bs].zero_()
             self._cg_out_state[raw_bs:bs].zero_()
             self._cg_has_init[raw_bs:bs].zero_()
+
+    def commit_verify(
+        self,
+        req_slots: torch.Tensor,
+        seq_len_before: torch.Tensor,
+        commit_lens: torch.Tensor,
+    ) -> None:
+        """Single-launch multi-layer RecoverSSM commit with GPU-computed boundary checkpoint export."""
+        assert self._commit_table is not None and self._commit_record_rows is not None
+        bs = req_slots.shape[0]
+        req_slots_l = req_slots.long()
+        slots = self.working_slot.index_select(0, req_slots_l).contiguous()
+        record_rows = self._commit_record_rows[:bs]
+
+        if self._active_ckpt_slots:
+            ckpt_pos = self.checkpoint_pos.index_select(0, req_slots_l)
+            ckpt_slot = self.checkpoint_slot.index_select(0, req_slots_l)
+            new_len = seq_len_before + commit_lens
+            crossed = (seq_len_before < ckpt_pos) & (ckpt_pos <= new_len) & (ckpt_slot > 0)
+            bnd_lens: Optional[torch.Tensor] = torch.where(crossed, ckpt_pos - seq_len_before, 0).to(torch.int32).contiguous()
+            bnd_slots: Optional[torch.Tensor] = torch.where(crossed, ckpt_slot, 0).to(torch.int32).contiguous()
+        else:
+            bnd_lens = None
+            bnd_slots = None
+
+        laoyao_ops.kda_recoverssm_commit(
+            slots,
+            slots,
+            record_rows,
+            commit_lens,
+            table=self._commit_table,
+            boundary_state_indices=bnd_slots,
+            boundary_recovery_lens=bnd_lens,
+            lower_bound=self.gate_lower_bound,
+            conv_layout="SD",
+        )
 
     def forward(  # type: ignore[override]
         self,
@@ -278,6 +426,32 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         num_tokens = qkv.shape[0]
 
         if meta.is_decode:
+            if self.max_decode_q > 1:
+                assert meta.record_rows is not None
+                out = laoyao_ops.kda_recoverssm_verify(
+                    qkv,
+                    raw_beta,
+                    layer.conv_weight,
+                    layer.a_log,
+                    layer.dt_bias,
+                    conv_state,
+                    ssm_state,
+                    meta.out_state_indices,
+                    meta.record_rows,
+                    self.correction_caches[layer.local_layer_idx],
+                    self.key_gate_caches[layer.local_layer_idx],
+                    query_start_loc=meta.cu_seqlens_q,
+                    f_a=f_a,
+                    f_b_weight=layer.f_b_proj.weight,
+                    o_gate=o_gate,
+                    norm_weight=layer.o_norm.weight,
+                    pending_accepted=None,
+                    lower_bound=layer.gate_lower_bound,
+                    norm_eps=layer.rms_norm_eps,
+                    conv_layout="SD",
+                )
+                return out.reshape(num_tokens, layer.local_d_proj)
+
             out = laoyao_ops.kda_fused_decode(
                 qkv,
                 raw_beta,

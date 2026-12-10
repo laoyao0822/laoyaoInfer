@@ -20,6 +20,6 @@ flowchart LR
     Q --> C["complete(StepResult)<br/>按序核对队首 · 归零后放行释放"]
 ```
 
-- **续排起点**：存在在途步时，下一份流水线计划从已提交最远终点衔接，避免重复排程。
+- **续排起点**：存在在途步时，Prefill 从已提交最远终点 `submitted_end` 连续分块衔接；Decode 按有界上界 `confirmed_kv_tokens + in_flight_decode_count * (1 + K)` 推进（`K = num_speculative_tokens`，每步回包立刻收回未用余量，将超额预留恒定锁死在 `<= max_in_flight_steps * (1 + K)` 内且保证 `gpu_seq_len <= scheduled.end`）。[MTP 与投机解码通用设计](../worker/mtp.md)
 - **安全释放门禁**：取消、结束或失败的请求须等全部在途步归零后，才能通知 `KVManager` 释放物理页并移出活跃表。
-- **收尾丢弃（Draining）**：第 `N` 步命中 EOS / 长度上限、出现失败或仅部分确认（`confirmed_end < end`）时，若仍有第 `N+1` 步在途，标记收尾态——暂停新排程，第 `N+1` 步回包自动过滤丢弃，归零后再释放资源或从实际已确认位置续算。[请求进度与 KV 范围](request/request.md#进度归属)
+- **收尾丢弃（Draining）**：第 `N` 步命中 EOS / 长度上限、出现失败，或 **Prefill** 仅部分确认（`confirmed_end < end`）时，若仍有第 `N+1` 步在途，标记收尾态——暂停新排程，第 `N+1` 步回包自动过滤丢弃，归零后再释放资源或从实际已确认位置续算；**Decode 正常部分接受不触发排空**（由 GPU 侧自治续算，仅终态经 `mark_draining()` 排空）。[请求进度与 KV 范围](request/request.md#进度归属)

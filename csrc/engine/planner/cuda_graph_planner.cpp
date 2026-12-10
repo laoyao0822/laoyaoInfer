@@ -34,6 +34,9 @@ CudaGraphPlanner::CudaGraphPlanner(CudaGraphPlannerConfig config) : config_(std:
     if (config_.decode_capture_sizes.empty()) {
         throw std::invalid_argument("CudaGraphPlanner requires non-empty decode_capture_sizes");
     }
+    if (config_.decode_tokens_per_req == 0) {
+        throw std::invalid_argument("CudaGraphPlanner requires positive decode_tokens_per_req");
+    }
     std::size_t prev = 0;
     for (const std::size_t s : config_.decode_capture_sizes) {
         if (s == 0 || s <= prev) {
@@ -51,7 +54,7 @@ GraphStepMeta CudaGraphPlanner::decide_group(std::span<RankPlanDraft* const> gro
             return GraphStepMeta{.mode = GraphMode::Eager, .padded_tokens = 0, .padded_bs = 0};
         }
         for (const auto& req : rank_draft->requests) {
-            if (req.end <= req.begin || (req.end - req.begin) != 1) {
+            if (req.end <= req.begin || (req.end - req.begin) > config_.decode_tokens_per_req) {
                 return GraphStepMeta{.mode = GraphMode::Eager, .padded_tokens = 0, .padded_bs = 0};
             }
         }
@@ -63,7 +66,11 @@ GraphStepMeta CudaGraphPlanner::decide_group(std::span<RankPlanDraft* const> gro
     if (it == config_.decode_capture_sizes.end()) {
         return GraphStepMeta{.mode = GraphMode::Eager, .padded_tokens = 0, .padded_bs = 0};
     }
-    return GraphStepMeta{.mode = GraphMode::Full, .padded_tokens = *it, .padded_bs = *it};
+    return GraphStepMeta{
+        .mode = GraphMode::Full,
+        .padded_tokens = (*it) * config_.decode_tokens_per_req,
+        .padded_bs = *it,
+    };
 }
 
 void CudaGraphPlanner::plan_step(StepPlanDraft& draft) {

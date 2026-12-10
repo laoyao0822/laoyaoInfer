@@ -625,7 +625,7 @@ void kda_prefill_export_decode_cow_rotation_latest_only_and_full_pool() {
     const auto* req_a = kv.find_request("A");
     CHECK(req_a != nullptr && req_a->groups[1].slot_count() == 1);
     const auto exp_a = req_a->groups[1].step_export(0, 12);
-    CHECK(exp_a.offset == 8 && exp_a.pages.size() == 1);
+    CHECK(exp_a.checkpoint_pos == 8 && exp_a.pages.size() == 1);
     CHECK(kv.capacities()[1].free == 2);  // 1 working + 1 snapshot export
 
     // 确认后快照自动发布且 pins == 0，capacities(true) 应把可回收快照计入可用余量。
@@ -701,8 +701,8 @@ void kda_prefill_export_decode_cow_rotation_latest_only_and_full_pool() {
     };
     const auto p_tight = tight.prepare(batch2);
     CHECK(p_tight.admitted == 2 && tight.capacities()[1].free == 0);
-    CHECK(tight.find_request("R1")->groups[1].step_export(0, 8).offset == 0);
-    CHECK(tight.find_request("R2")->groups[1].step_export(0, 8).offset == 0);
+    CHECK(tight.find_request("R1")->groups[1].step_export(0, 8).checkpoint_pos == 0);
+    CHECK(tight.find_request("R2")->groups[1].step_export(0, 8).checkpoint_pos == 0);
     tight.confirm("R1", std::span(prompt12).first(8));
     tight.confirm("R2", std::span(other12).first(8));
     // 满池下 R1 跨边界 Decode [8, 9) 也静默跳过轮转继续原地推进，绝不失败。

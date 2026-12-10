@@ -25,6 +25,8 @@ class StepBatch:
     seq_lens_cpu: list[int]
     req_slots_cpu: list[int]
     is_decode: bool = False
+    q_per_req: int = 1
+    slot_valid_mask: Optional[torch.Tensor] = None  # bool [T], False skips KV cache write for tail pad slots
 
 
 @dataclass
@@ -39,6 +41,7 @@ class ForwardContext:
     ep_meta: Optional[EpStepMeta] = None
     cp_meta: Any = None
     pp_meta: Any = None
+    aux_hidden_out: Optional[torch.Tensor] = None  # bf16 [T, num_aux * H], preallocated for MTP/DSpark tapping
 
 
 _CURRENT_CONTEXT: Optional[ForwardContext] = None
