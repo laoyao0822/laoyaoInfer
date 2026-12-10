@@ -121,3 +121,5 @@ laoyaoGateway 是集群的统一入口，负责客户端连接与流式响应、
 - 启动期与运行期分离：启动期 KVPoolBuilder 按拓扑一次性构建各域 HBM 池与整机共享 DRAM 池（物理池静态、MLA/DSA 共享池标记单写者去重；每步计算落点 compute_domains 与动态 CP/DP 切分留给运行期）；运行期通过统一的 per-step 入口（StepPlanner 流水线）每步产出各 rank 的 ExecutionPlan。
 - 按特性独立拆分、按需挂载：PP、CP、Dynamic DP、EP、KV 增量（KvDeltaPlanner）、L2 搬运/迁址（MigrationPlanner）、CUDA Graph 等各自独立为 Planner，仅在对应功能开启时挂入流水线，避免单一大类膨胀且未开启零开销。
 - 控制面预计算、减少 Worker 同步：跨卡路由、Dummy 步、CP 切分、PP/EP 对齐、per-layer L2 搬运计划与 Graph bucket 等均在控制面提前算完，以 optional 元数据写入 ExecutionPlan，Worker 拿到直接执行，避免运行期临时同步。
+
+24 异步重叠与变长步进（多步在途、MTP）遵循“控制面按最坏上界备齐余量、事后按实结账；Worker 在已分配物理页内 GPU 全权自治”：控制面不等待上步 GPU 回包，按单步上界预先备好物理页与状态槽；Worker 在已分配边界内由 GPU 维护真实进度并自主完成映射、计算与推进，不做逐轮回滚；`StepResult` 回传实际进度后，控制面按实结算前缀发布与未触发槽位，尾页随请求结束统一释放。
