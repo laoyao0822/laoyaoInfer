@@ -149,8 +149,8 @@ class ModelRunner:
             self.attn_backends = list(self.target_attn_backends)
 
         self._ep_symm_buffers: list[Any] = []
-        self._ep_shared_stream: Optional[torch.cuda.Stream] = None
-        self._ep_shared_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
+        self._aux_stream: Optional[torch.cuda.Stream] = None
+        self._aux_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
         self._init_ep_buffers()
 
         self.sampler = Sampler()
@@ -230,8 +230,8 @@ class ModelRunner:
             max_tokens = min(self.max_model_len, max(decode_tok_budget, self.config.profile_num_tokens, 512), max(2048, decode_tok_budget))
 
         if any(moe.shard_shared_over_ep for moe in moe_layers):
-            self._ep_shared_stream = torch.cuda.Stream(device=self.device)
-            self._ep_shared_events = (torch.cuda.Event(), torch.cuda.Event())
+            self._aux_stream = torch.cuda.Stream(device=self.device)
+            self._aux_events = (torch.cuda.Event(), torch.cuda.Event())
 
         by_shape: dict[tuple[int, int, int, int], Any] = {}
         for moe in moe_layers:
@@ -249,7 +249,7 @@ class ModelRunner:
                 )
                 by_shape[key] = buf
                 self._ep_symm_buffers.append(buf)
-            moe.bind_symm_buffer(buf, aux_stream=self._ep_shared_stream, aux_events=self._ep_shared_events)
+            moe.bind_symm_buffer(buf)
 
     def _group_pool_specs(self, page_size: int) -> list[GroupPoolSpec]:
         return [
@@ -282,7 +282,14 @@ class ModelRunner:
             if ps.ep_size > 1
             else None
         )
-        ctx = ForwardContext(attn_backends=self.target_attn_backends, attn_metadata=[], is_profile=True, ep_meta=ep_meta)
+        ctx = ForwardContext(
+            attn_backends=self.target_attn_backends,
+            attn_metadata=[],
+            is_profile=True,
+            ep_meta=ep_meta,
+            aux_stream=self._aux_stream,
+            aux_events=self._aux_events,
+        )
         with set_forward_context(ctx):
             hidden = self.model(dummy_ids, dummy_pos)
             _ = self.model.compute_logits(hidden[:1])
@@ -352,6 +359,8 @@ class ModelRunner:
                     self.device,
                     q_per_req=self.decode_tokens_per_req,
                     aux_hidden_size=self.speculator.aux_hidden_size if self.speculator is not None else 0,
+                    aux_stream=self._aux_stream,
+                    aux_events=self._aux_events,
                 )
                 cg_runner.capture()
                 if self.speculator is not None:
@@ -386,10 +395,10 @@ class ModelRunner:
         if self.cuda_graph_runner is not None:
             self.cuda_graph_runner.close()
             self.cuda_graph_runner = None
-        if self._ep_shared_stream is not None:
-            self._ep_shared_stream.synchronize()
-            self._ep_shared_stream = None
-            self._ep_shared_events = None
+        if self._aux_stream is not None:
+            self._aux_stream.synchronize()
+            self._aux_stream = None
+            self._aux_events = None
         if self._ep_symm_buffers:
             torch.cuda.synchronize(self.device)
             for module in self.model.modules():
@@ -428,6 +437,8 @@ class ModelRunner:
             ep_meta=ep_meta if ps.ep_size > 1 else None,
             aux_hidden_out=aux_hidden_out,
             layer_ready_events=layer_ready_events,
+            aux_stream=self._aux_stream,
+            aux_events=self._aux_events,
         )
         with set_forward_context(ctx):
             return self.model(batch.input_ids, batch.positions)

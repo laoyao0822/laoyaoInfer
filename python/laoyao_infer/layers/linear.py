@@ -91,7 +91,7 @@ class ColumnParallelLinear(nn.Module):
 
 
 class MergedColumnParallelLinear(nn.Module):
-    """Fused column-parallel projections (e.g. gate_proj + up_proj), sharding each sub-matrix across a shard group."""
+    """Fused column-parallel projections (e.g. gate+up or KDA/DSA in_proj), supporting mixed replicated sub-matrices."""
 
     def __init__(
         self,
@@ -102,25 +102,40 @@ class MergedColumnParallelLinear(nn.Module):
         *,
         shard_rank: Optional[int] = None,
         shard_size: Optional[int] = None,
+        replicated_indices: Sequence[int] = (),
+        pad_to: int = 1,
     ) -> None:
         super().__init__()
+        if pad_to < 1:
+            raise ValueError(f"pad_to must be >= 1, got {pad_to}")
         ps = get_parallel_state()
         self.tp_rank = ps.tp_rank if shard_rank is None else shard_rank
         self.tp_size = ps.tp_size if shard_size is None else shard_size
-        for sz in output_sizes:
-            if sz % self.tp_size != 0:
-                raise ValueError(f"merged output size ({sz}) must be divisible by shard_size ({self.tp_size})")
-        self.shard_sizes = [sz // self.tp_size for sz in output_sizes]
+        self._replicated = frozenset(replicated_indices)
+        self.shard_sizes: list[int] = []
         self.offsets: list[int] = []
         off = 0
-        for s in self.shard_sizes:
+        for idx, sz in enumerate(output_sizes):
+            if idx in self._replicated:
+                local_sz = sz
+            else:
+                if sz % self.tp_size != 0:
+                    raise ValueError(f"merged output size ({sz}) must be divisible by shard_size ({self.tp_size})")
+                local_sz = sz // self.tp_size
             self.offsets.append(off)
-            off += s
-        self.weight = nn.Parameter(torch.empty((off, in_features), dtype=dtype, device=device), requires_grad=False)
+            self.shard_sizes.append(local_sz)
+            off += local_sz
+        padded = ((off + pad_to - 1) // pad_to) * pad_to
+        self.weight = nn.Parameter(torch.empty((padded, in_features), dtype=dtype, device=device), requires_grad=False)
+        if padded > off:
+            self.weight.data[off:].zero_()
 
     def load_sub_weight(self, sub_idx: int, loaded: torch.Tensor) -> None:
         dst = self.weight.narrow(0, self.offsets[sub_idx], self.shard_sizes[sub_idx])
-        copy_sharded_weight(dst, loaded, shard_dim=0, tp_rank=self.tp_rank, tp_size=self.tp_size)
+        if sub_idx in self._replicated:
+            copy_sharded_weight(dst, loaded, shard_dim=0, tp_rank=0, tp_size=1)
+        else:
+            copy_sharded_weight(dst, loaded, shard_dim=0, tp_rank=self.tp_rank, tp_size=self.tp_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return _dense_bf16_linear(x, self.weight)

@@ -85,6 +85,8 @@ class CudaGraphRunner:
         *,
         q_per_req: int = 1,
         aux_hidden_size: int = 0,
+        aux_stream: Optional[torch.cuda.Stream] = None,
+        aux_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None,
     ) -> None:
         if q_per_req <= 0:
             raise ValueError(f"q_per_req must be positive, got {q_per_req}")
@@ -95,6 +97,8 @@ class CudaGraphRunner:
         self.q_per_req = q_per_req
         self.max_tokens = self.max_bs * q_per_req
         self.device = device
+        self._aux_stream = aux_stream
+        self._aux_events = aux_events
 
         # 通用静态输入/输出缓冲（按最大 bucket 分配 1 份，小 bucket 复用前缀切片）。
         self.input_ids = torch.zeros((self.max_tokens,), dtype=torch.long, device=device)
@@ -173,6 +177,8 @@ class CudaGraphRunner:
                     is_padding=self.is_padding[:n_tok],
                     ep_meta=ep_meta,
                     aux_hidden_out=aux_slice,
+                    aux_stream=self._aux_stream,
+                    aux_events=self._aux_events,
                 )
 
                 # 在专用 graph_stream 上做 2 次 warmup（初始化 cuBLAS/NCCL/AOT 状态，各 backend 哨兵确保不碰真实槽）。

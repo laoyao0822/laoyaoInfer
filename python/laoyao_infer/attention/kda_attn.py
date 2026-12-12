@@ -16,7 +16,6 @@ from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
 from laoyao_infer.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
-    ReplicatedLinear,
     RowParallelLinear,
 )
 from laoyao_infer.layers.norm import FusedRMSNormGated
@@ -81,12 +80,15 @@ class KdaAttention(AttentionLayerBase):
         self.rms_norm_eps = float(rms_norm_eps)
         self.checkpoint_interval = checkpoint_interval
 
-        self.qkv_proj = MergedColumnParallelLinear(
-            hidden_size, (self.d_proj, self.d_proj, self.d_proj), dtype, device
+        # 单次合并投影 [q | k | v | g | f_a(replicated) | b]，16 元素对齐以零拷贝喂给 KDA 与 fused_rmsnorm_gated。
+        self.in_proj = MergedColumnParallelLinear(
+            hidden_size,
+            (self.d_proj, self.d_proj, self.d_proj, self.d_proj, head_dim, num_heads),
+            dtype,
+            device,
+            replicated_indices=(4,),
+            pad_to=16,
         )
-        self.g_proj = ColumnParallelLinear(hidden_size, self.d_proj, dtype, device, bias=False)
-        self.b_proj = ColumnParallelLinear(hidden_size, num_heads, dtype, device, bias=False)
-        self.f_a_proj = ReplicatedLinear(hidden_size, head_dim, dtype, device, bias=False)
         self.f_b_proj = ColumnParallelLinear(head_dim, self.d_proj, dtype, device, bias=False)
         self.o_proj = RowParallelLinear(self.d_proj, hidden_size, dtype, device, bias=False)
 
@@ -148,14 +150,19 @@ class KdaAttention(AttentionLayerBase):
 
     def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         del positions
-        qkv = self.qkv_proj(hidden_states)
-        o_gate = self.g_proj(hidden_states)
-        raw_beta = self.b_proj(hidden_states)
-        f_a = self.f_a_proj(hidden_states)
+        in_out = self.in_proj(hidden_states)
+        d3 = 3 * self.local_d_proj
+        d4 = 4 * self.local_d_proj
+        qkv = in_out[:, :d3]
+        o_gate = in_out[:, d3:d4]
+        f_a = in_out[:, d4 : d4 + self.head_dim]
+        raw_beta = in_out[:, d4 + self.head_dim : d4 + self.head_dim + self.local_num_heads]
 
         ctx = get_forward_context()
         if ctx.is_profile:
-            return self.o_proj(torch.empty_like(o_gate))
+            return self.o_proj(
+                torch.empty((hidden_states.shape[0], self.local_d_proj), dtype=in_out.dtype, device=in_out.device)
+            )
         ctx.wait_layer_ready(self.local_group_id, self.local_layer_idx)
 
         backend = ctx.attn_backends[self.local_group_id]
@@ -487,23 +494,24 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             checkpoint_offsets=meta.checkpoint_offsets,
             checkpoint_state_indices=meta.checkpoint_state_indices,
         )
-        raw_g = layer.f_b_proj(f_a).view(num_tokens, layer.local_num_heads, _KDA_HEAD_DIM)
         core_out = laoyao_ops.kda_chunk_prefill(
             q.view(num_tokens, layer.local_num_heads, _KDA_HEAD_DIM),
             k.view(num_tokens, layer.local_num_heads, _KDA_HEAD_DIM),
             v.view(num_tokens, layer.local_num_heads, _KDA_HEAD_DIM),
-            raw_g,
+            None,
             raw_beta,
             layer.a_log,
             layer.dt_bias,
             ssm_state,
             meta.cu_seqlens_q,
             meta.out_state_indices,
+            f_a=f_a,
+            f_b_weight=layer.f_b_proj.weight,
             in_state_indices=meta.in_state_indices,
             has_initial_state=meta.has_initial_state,
             lower_bound=layer.gate_lower_bound,
             checkpoint_offsets=meta.checkpoint_offsets,
             checkpoint_state_indices=meta.checkpoint_state_indices,
         )
-        gated = layer.o_norm(core_out, o_gate.view(num_tokens, layer.local_num_heads, _KDA_HEAD_DIM))
+        gated = layer.o_norm(core_out, o_gate.unflatten(1, (layer.local_num_heads, _KDA_HEAD_DIM)))
         return gated.reshape(num_tokens, layer.local_d_proj)

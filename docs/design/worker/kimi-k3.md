@@ -11,7 +11,7 @@ python/laoyao_infer/
 │   ├── activation.py     # SiLUAndMul / SiTUAndMul -> laoyao_ops.{silu,situ}_and_mul
 │   ├── norm.py           # RMSNorm / LayerNormFP32 / FusedRMSNormGated / AttnResidual -> laoyao_ops
 │   ├── sampler.py        # GreedySampler -> laoyao_ops.argmax_sample
-│   ├── linear.py         # 全量直调 skinny_bf16_gemm（支持融合 residual），含 ReplicatedLinear 与可选 shard_rank/shard_size 分片
+│   ├── linear.py         # 全量直调 skinny_bf16_gemm（支持融合 residual），含 ReplicatedLinear 与支持混合分片/对齐填充的 MergedColumnParallelLinear
 │   └── latent_moe.py     # LatentMoE（Latent Down/Up + MXFP4 路由专家 + Shared Experts 跨 EP 分片与双流重叠）
 ├── attention/
 │   ├── base.py           # + LinearStateTableMixin 与 AttentionBackend.release_pool()
@@ -29,8 +29,8 @@ python/laoyao_infer/
 | Block AttnRes（`block_size=12`） | `layers/norm.py` + `models/kimi_k3.py` | `attn_residual` + `rmsnorm`（Layer 0 Pre-Attn） | 权重加载期离线折叠 `cw = bf16(res_norm * res_proj)`；Output AttnRes 与 Final `model.norm` 融合为单次 `attn_residual` |
 | Dense SiTU / SwiGLU 激活 | `layers/activation.py` | `situ_and_mul` / `silu_and_mul` | Layer 0 Dense MLP 与 Shared Experts 均走 `situ_and_mul(beta=4.0, linear_beta=25.0)` |
 | Latent MXFP4 MoE（896E Top-16） | `layers/latent_moe.py` | `rmsnorm`、`moe_router_gemm`、`moe_topk_routing`、`mxfp4_moe_{prefill,decode}`、`mxfp4_mega_moe` | 预量化 checkpoint 直接重排 UE8M0 为 `SWIZZLE_32_4_4`（零反量化）；`ep=1` 走 TP 域分片（`mxfp4_moe_{prefill,decode}`），`ep>1` 走单机 NVLink/NVSwitch 融合 `mxfp4_mega_moe`（全 92 层共享单份 `MegaMoESymmBuffer`） |
-| KDA 线性注意力（69 层） | `attention/kda_attn.py` | `kda_causal_conv1d_prefill`、`kda_chunk_prefill`、`kda_fused_decode`、`fused_rmsnorm_gated` | Decode 单核融合 `f_b_proj + conv1d + gate + L2Norm + step + o_norm`；原生双槽零拷贝 COW |
-| MLA + DSA 稀疏注意力（24 层） | `attention/mla_dsa_attn.py` | `dsa_fused_prologue`、`mla_kv_cache_insert`、`mla_q_concat_quant`、`dsa_indexer_q_quant_fold`、`dsa_indexer_k_gather`、`dsa_fused_mqa_topk_prefill`、`dsa_indexer_mqa_logits_{prefill,paged}`、`dsa_topk_select`、`sparse_mla_index_remap`、`dense_mla_fwd`、`sparse_mla_fwd`、`mla_value_gate` | 权重吸收（加载期将 `kv_b_proj` 拆为连续 `W_UK` / `W_UV^T`）；短上下文直走 `dense_mla_fwd`，长上下文走完整 SM103 DSA Indexer → TopK → Remap → `sparse_mla_fwd` → 融合 `mla_value_gate` |
+| KDA 线性注意力（69 层） | `attention/kda_attn.py` | `kda_causal_conv1d_prefill`、`kda_chunk_prefill`、`kda_fused_decode`、`fused_rmsnorm_gated` | `in_proj` 合并 `q/k/v/g/f_a/b` 为单次 GEMM（16 对齐零拷贝视图）；Prefill/Decode/Verify 全路径片上融合 `f_b_proj`；原生双槽零拷贝 COW |
+| MLA + DSA 稀疏注意力（24 层） | `attention/mla_dsa_attn.py` | `dsa_fused_prologue`、`fused_q_kv_rmsnorm`、`mla_kv_cache_insert`、`mla_q_concat_quant`、`dsa_indexer_q_quant_fold`、`dsa_indexer_k_gather`、`dsa_fused_mqa_topk_prefill`、`dsa_indexer_mqa_logits_{prefill,paged}`、`dsa_topk_select`、`sparse_mla_index_remap`、`dense_mla_fwd`、`sparse_mla_fwd`、`mla_value_gate` | `in_proj` 合并 `[q_a\|kv_a\|g_proj\|wk\|weights_proj]`（16 对齐混合分片）、`q_proj` 合并 `[q_b\|wq_b]`；权重吸收（`W_UK`/`W_UV^T`）；全路径零拷贝单次输入 GEMM，无需副流与阈值分支 |
 | Greedy 采样 | `layers/sampler.py` | `argmax_sample` | 替代 `torch.argmax` |
 
 ## 物理 KV/状态池布局与混合显存预算
@@ -57,7 +57,7 @@ python/laoyao_infer/
 - **8× L20D（274 GiB/卡）部署显存账**：1.45 TB 权重中 ~1.44 TB 为 92 层 × 896 专家 MXFP4 权重、~22.6 GiB 为 92 层 BF16 Shared Experts。无论纯 TP（`dp=1, tp=8, ep=1`）、旗舰 DP+EP（`dp=8, tp=1, ep=8`）还是混合 DP+TP+EP（`dp=4, tp=2, ep=8`），每卡均仅载入 112 个路由专家（~180 GiB）+ `1/8` 共享专家（~2.8 GiB，较跨 DP 副本立省 **~19.8 GiB/卡**）+ 其余稠密权重 ≈ `190 GiB`/卡，留出 ~`80 GiB` HBM 给 KV/激活；加载流按 `[expert_offset, expert_offset + num_local_experts)` 与 `ep_rank / ep_size` 流式切片，零冗余显存峰值。
 - **两种专家并行路径**：
   1. **`ep_size == 1`（TP 域专家分片，`SWIZZLE_32_4_4` 权重）**：各卡算本卡专家 `mxfp4_moe_{prefill,decode}` → `tp_all_reduce` 回紧凑 latent 维 → `routed_expert_norm` + `routed_expert_up_proj`，仅 `tp_rank == 0` 将 `routed_up` 作为 `residual` 融合进 `shared_experts.down_proj(reduce_results=False)`，末尾共享**单次 `tp_all_reduce`**。
-  2. **`ep_size > 1`（DP+EP / TP+EP 融合 `mxfp4_mega_moe`，8 行交错 `[gate:8, up:8]` + UTCCP MN-major `int32` SF 权重）**：`ParallelState` 按 `(pp, cp)` 阶段内 `(dp, tp)` 展开构建 `ep_group`（要求 `ep_size | dp_size * tp_size` 且 `tp_size | ep_size`，单机 NVLink `ep_size <= 8`）；`ModelRunner` 在 `probe_worker_spec()` 前为全部 92 层 MoE 绑定**单份共享双缓冲 `MegaMoESymmBuffer`** 与**单条复用 `_ep_shared_stream`**（含 2 个复用 `cudaEvent`，`close()` 同步释放）；C++ `EpMetaPlanner`（`PlannerPhase::ExecutionMeta`）在规划期为全 EP 组下发严格一致的 `EpStepMeta::padded_tokens`（零运行期 GPU 同步，`Dummy` 域全行置 `is_padding=True`）。
+  2. **`ep_size > 1`（DP+EP / TP+EP 融合 `mxfp4_mega_moe`，8 行交错 `[gate:8, up:8]` + UTCCP MN-major `int32` SF 权重）**：`ParallelState` 按 `(pp, cp)` 阶段内 `(dp, tp)` 展开构建 `ep_group`（要求 `ep_size | dp_size * tp_size` 且 `tp_size | ep_size`，单机 NVLink `ep_size <= 8`）；`ModelRunner` 在 `probe_worker_spec()` 前为全部 92 层 MoE 绑定**单份共享双缓冲 `MegaMoESymmBuffer`**，并通过 `ForwardContext.fork_join()` 复用单条 `_aux_stream`（含 2 个复用 `cudaEvent`，`close()` 同步释放）；C++ `EpMetaPlanner`（`PlannerPhase::ExecutionMeta`）在规划期为全 EP 组下发严格一致的 `EpStepMeta::padded_tokens`（零运行期 GPU 同步，`Dummy` 域全行置 `is_padding=True`）。
 - **Shared Experts 跨 EP 自动分片与双流无死锁重叠（`ep_size > tp_size` 自动启用）**：
   - **统一静态权重排布（Prefill / Decode 共用）**：`MergedColumnParallelLinear` / `RowParallelLinear` / `DenseMLP` 支持可选 `(shard_rank, shard_size)`，`LatentMoE` 在 `ep_size > tp_size` 时按 `(ep_rank, ep_size)` 切分共享专家（每卡仅存 `gate_up_proj [2 * I_local, H]` 与 `down_proj [H, I_local]`，`I_local = I_shared / ep_size`）；`ep_size == tp_size`（如纯 TP=8）保持既有 TP 分片 + 单次 `tp_all_reduce`。
   - **按精确通信交叉点 `2 * t_ep > 3 * I_local` 在全 EP 组确定性切分两条路径**（因 `t_ep = ep_meta.padded_tokens` 跨 EP 组严格一致，零分支死锁风险；任意时刻全机仅 1 条流执行多卡通信，Eager 与 Full CUDA Graph 均安全）：

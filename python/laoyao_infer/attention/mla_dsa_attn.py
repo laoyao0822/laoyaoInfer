@@ -15,7 +15,7 @@ from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase, Pa
 from laoyao_infer.distributed.parallel_state import get_parallel_state
 from laoyao_infer.ipc.wire_codec import CacheGroupKind, CacheGroupSpec, GroupSlotDelta
 from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
-from laoyao_infer.layers.linear import ColumnParallelLinear, ReplicatedLinear, RowParallelLinear
+from laoyao_infer.layers.linear import MergedColumnParallelLinear, RowParallelLinear
 from laoyao_infer.layers.norm import LayerNormFP32, RMSNorm
 from laoyao_infer.worker.forward_context import StepBatch, get_forward_context
 
@@ -123,38 +123,11 @@ class MlaDsaAttention(AttentionLayerBase):
         self.mla_kv_format = mla_kv_format
         self.index_kv_format = index_kv_format
 
-        self.q_a_proj = ReplicatedLinear(hidden_size, q_lora_rank, dtype, device, bias=False)
-        self.q_a_layernorm = RMSNorm(q_lora_rank, rms_norm_eps, dtype, device)
-        self.q_b_proj = ColumnParallelLinear(q_lora_rank, num_heads * self.qk_head_dim, dtype, device, bias=False)
-
-        self.kv_a_proj_with_mqa = ReplicatedLinear(hidden_size, self.kv_latent_dim, dtype, device, bias=False)
-        self.kv_a_layernorm = RMSNorm(kv_lora_rank, rms_norm_eps, dtype, device)
-
-        # 直接按权重吸收布局存储 kv_b_proj 拆分后的连续 [H_local, d_nope, 512] 与 [H_local, d_v, 512]（零额外显存）。
-        self.w_uk = nn.Parameter(
-            torch.empty((self.local_num_heads, qk_nope_head_dim, kv_lora_rank), dtype=dtype, device=device),
-            requires_grad=False,
-        )
-        self.w_uv_t = nn.Parameter(
-            torch.empty((self.local_num_heads, v_head_dim, kv_lora_rank), dtype=dtype, device=device),
-            requires_grad=False,
-        )
-
-        self.g_proj = (
-            ColumnParallelLinear(hidden_size, num_heads * v_head_dim, dtype, device, bias=False)
-            if mla_use_output_gate
-            else None
-        )
-        self.o_proj = RowParallelLinear(num_heads * v_head_dim, hidden_size, dtype, device, bias=False)
-
         self.has_dsa = dsa_config is not None
         self.index_num_heads = 0
         self.index_head_dim = 0
         self.index_topk = 0
         self.index_weight_scale = 0.0
-        self.indexer_wq_b: Optional[ReplicatedLinear] = None
-        self.indexer_wk: Optional[ReplicatedLinear] = None
-        self.indexer_weights_proj: Optional[ReplicatedLinear] = None
         self.indexer_k_norm: Optional[LayerNormFP32] = None
 
         if dsa_config is not None:
@@ -174,13 +147,50 @@ class MlaDsaAttention(AttentionLayerBase):
             k_norm_type = str(dsa_config.get("index_k_norm_type", "layernorm"))
             if k_norm_type != "layernorm":
                 raise ValueError(f"MlaDsaAttention SM103 AOT requires index_k_norm_type='layernorm', got {k_norm_type!r}")
-
-            self.indexer_wq_b = ReplicatedLinear(
-                q_lora_rank, self.index_num_heads * self.index_head_dim, dtype, device, bias=False
-            )
-            self.indexer_wk = ReplicatedLinear(hidden_size, self.index_head_dim, dtype, device, bias=False)
-            self.indexer_weights_proj = ReplicatedLinear(hidden_size, self.index_num_heads, dtype, device, bias=False)
             self.indexer_k_norm = LayerNormFP32(self.index_head_dim, rms_norm_eps, device, bias=True)
+
+        self._local_q_dim = self.local_num_heads * self.qk_head_dim
+        self._index_q_dim = self.index_num_heads * self.index_head_dim
+
+        # 合并全部 hidden_states 输入投影 [q_a(repl) | kv_a(repl) (| g_proj) (| indexer.wk(repl) | indexer.weights_proj(repl))]（16 对齐）。
+        in_sizes: list[int] = [q_lora_rank, self.kv_latent_dim]
+        in_repl: list[int] = [0, 1]
+        self.g_proj_idx: Optional[int] = None
+        if mla_use_output_gate:
+            self.g_proj_idx = len(in_sizes)
+            in_sizes.append(num_heads * v_head_dim)
+        self.idx_wk_idx: Optional[int] = None
+        self.idx_wp_idx: Optional[int] = None
+        if self.has_dsa:
+            self.idx_wk_idx = len(in_sizes)
+            in_repl.append(self.idx_wk_idx)
+            in_sizes.append(self.index_head_dim)
+            self.idx_wp_idx = len(in_sizes)
+            in_repl.append(self.idx_wp_idx)
+            in_sizes.append(self.index_num_heads)
+        self.in_proj = MergedColumnParallelLinear(
+            hidden_size, in_sizes, dtype, device, replicated_indices=in_repl, pad_to=16
+        )
+        self.q_a_layernorm = RMSNorm(q_lora_rank, rms_norm_eps, dtype, device)
+        self.kv_a_layernorm = RMSNorm(kv_lora_rank, rms_norm_eps, dtype, device)
+        self.q_proj = MergedColumnParallelLinear(
+            q_lora_rank,
+            (num_heads * self.qk_head_dim, self._index_q_dim) if self.has_dsa else (num_heads * self.qk_head_dim,),
+            dtype,
+            device,
+            replicated_indices=(1,) if self.has_dsa else (),
+        )
+
+        # 直接按权重吸收布局存储 kv_b_proj 拆分后的连续 [H_local, d_nope, 512] 与 [H_local, d_v, 512]（零额外显存）。
+        self.w_uk = nn.Parameter(
+            torch.empty((self.local_num_heads, qk_nope_head_dim, kv_lora_rank), dtype=dtype, device=device),
+            requires_grad=False,
+        )
+        self.w_uv_t = nn.Parameter(
+            torch.empty((self.local_num_heads, v_head_dim, kv_lora_rank), dtype=dtype, device=device),
+            requires_grad=False,
+        )
+        self.o_proj = RowParallelLinear(num_heads * v_head_dim, hidden_size, dtype, device, bias=False)
 
     def load_kv_b_weight(self, loaded: torch.Tensor) -> None:
         expected_shape = (self.num_heads * (self.qk_nope_head_dim + self.v_head_dim), self.kv_lora_rank)
@@ -215,17 +225,22 @@ class MlaDsaAttention(AttentionLayerBase):
     def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         del positions
         num_tokens = hidden_states.shape[0]
-        q_a_raw = self.q_a_proj(hidden_states)
-        kv_a = self.kv_a_proj_with_mqa(hidden_states)
-        c_kv_raw, k_pe = kv_a.split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
-        gate = self.g_proj(hidden_states) if self.g_proj is not None else None
+        in_out = self.in_proj(hidden_states)
+        q_a_raw = in_out[:, : self.q_lora_rank]
+        kv_end = self.q_lora_rank + self.kv_latent_dim
+        c_kv_raw = in_out[:, self.q_lora_rank : self.q_lora_rank + self.kv_lora_rank]
+        k_pe = in_out[:, self.q_lora_rank + self.kv_lora_rank : kv_end]
+        gate: Optional[torch.Tensor] = None
+        if self.g_proj_idx is not None:
+            g_off = self.in_proj.offsets[self.g_proj_idx]
+            gate = in_out[:, g_off : g_off + self.in_proj.shard_sizes[self.g_proj_idx]]
 
         ctx = get_forward_context()
         if ctx.is_profile:
             _ = self.q_a_layernorm(q_a_raw)
-            out = torch.empty((num_tokens, self.local_num_heads * self.v_head_dim), dtype=q_a_raw.dtype, device=q_a_raw.device)
-            if gate is not None:
-                out = laoyao_ops.mla_output_gate(out, gate)
+            out = torch.empty(
+                (num_tokens, self.local_num_heads * self.v_head_dim), dtype=in_out.dtype, device=in_out.device
+            )
             return self.o_proj(out)
         ctx.wait_layer_ready(self.local_group_id, self.local_layer_idx)
 
@@ -236,7 +251,11 @@ class MlaDsaAttention(AttentionLayerBase):
         idx_q: Optional[torch.Tensor] = None
         idx_weights: Optional[torch.Tensor] = None
         if self.has_dsa:
-            idx_k_raw = self.indexer_wk(hidden_states)  # type: ignore[misc]
+            assert self.idx_wk_idx is not None and self.idx_wp_idx is not None
+            wk_off = self.in_proj.offsets[self.idx_wk_idx]
+            wp_off = self.in_proj.offsets[self.idx_wp_idx]
+            idx_k_raw = in_out[:, wk_off : wk_off + self.index_head_dim]
+            idx_weights = in_out[:, wp_off : wp_off + self.index_num_heads]
             idx_cache = backend.idx_caches[self.local_layer_idx]
             q_latent, _ = laoyao_ops.dsa_fused_prologue(
                 q_a_raw,
@@ -257,11 +276,15 @@ class MlaDsaAttention(AttentionLayerBase):
                 index_kv_format=backend.index_kv_format,
                 mla_k_scale=backend.mla_k_scale,
             )
-            idx_q = self.indexer_wq_b(q_latent).view(num_tokens, self.index_num_heads, self.index_head_dim)  # type: ignore[misc]
-            idx_weights = self.indexer_weights_proj(hidden_states)  # type: ignore[misc]
+            q_out = self.q_proj(q_latent)
+            q_full = q_out[:, : self._local_q_dim].unflatten(1, (self.local_num_heads, self.qk_head_dim))
+            idx_q = q_out[:, self._local_q_dim : self._local_q_dim + self._index_q_dim].unflatten(
+                1, (self.index_num_heads, self.index_head_dim)
+            )
         else:
-            q_latent = self.q_a_layernorm(q_a_raw)
-            c_kv = self.kv_a_layernorm(c_kv_raw.contiguous())
+            q_latent, c_kv = laoyao_ops.fused_q_kv_rmsnorm(
+                q_a_raw, c_kv_raw, self.q_a_layernorm.weight, self.kv_a_layernorm.weight, eps=self.rms_norm_eps
+            )
             laoyao_ops.mla_kv_cache_insert(
                 c_kv,
                 k_pe,
@@ -270,8 +293,8 @@ class MlaDsaAttention(AttentionLayerBase):
                 kv_format=backend.mla_kv_format,
                 k_scale=backend.mla_k_scale,
             )
+            q_full = self.q_proj(q_latent).view(num_tokens, self.local_num_heads, self.qk_head_dim)
 
-        q_full = self.q_b_proj(q_latent).view(num_tokens, self.local_num_heads, self.qk_head_dim)
         q_nope, q_pe = q_full.split((self.qk_nope_head_dim, self.qk_rope_head_dim), dim=-1)
         # 权重吸收：q_nope_abs[t, h, 512] = q_nope[t, h, 128] @ W_UK[h, 128, 512]；mla_q_concat_quant 原生吃转置步幅零拷贝。
         q_nope_abs = torch.bmm(q_nope.transpose(0, 1), self.w_uk).transpose(0, 1)

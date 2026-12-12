@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence, TypeVar
 
 import torch
 
 from laoyao_infer.ipc.wire_codec import EpStepMeta
+
+_TMain = TypeVar("_TMain")
+_TAux = TypeVar("_TAux")
 
 
 @dataclass
@@ -43,6 +46,8 @@ class ForwardContext:
     pp_meta: Any = None
     aux_hidden_out: Optional[torch.Tensor] = None  # bf16 [T, num_aux * H], preallocated for MTP/DSpark tapping
     layer_ready_events: Optional[dict[tuple[int, int], torch.cuda.Event]] = None
+    aux_stream: Optional[torch.cuda.Stream] = None
+    aux_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
 
     def wait_layer_ready(self, local_group_id: int, local_layer_idx: int) -> None:
         """GPU-side wait for per-layer H2D Promote completion before accessing this layer's KV/State."""
@@ -50,6 +55,25 @@ class ForwardContext:
             ev = self.layer_ready_events.get((local_group_id, local_layer_idx))
             if ev is not None:
                 torch.cuda.current_stream().wait_event(ev)
+
+    def fork_join(
+        self,
+        main_fn: Callable[[], _TMain],
+        aux_fn: Callable[[], _TAux],
+    ) -> tuple[_TMain, _TAux]:
+        """Run aux_fn on aux_stream concurrently with main_fn on current stream using 2 reusable events."""
+        if self.aux_stream is None or self.aux_events is None:
+            return main_fn(), aux_fn()
+        main_stream = torch.cuda.current_stream(self.aux_stream.device)
+        ev_fork, ev_join = self.aux_events
+        ev_fork.record(main_stream)
+        self.aux_stream.wait_event(ev_fork)
+        with torch.cuda.stream(self.aux_stream):
+            aux_out = aux_fn()
+        ev_join.record(self.aux_stream)
+        main_out = main_fn()
+        main_stream.wait_event(ev_join)
+        return main_out, aux_out
 
 
 _CURRENT_CONTEXT: Optional[ForwardContext] = None

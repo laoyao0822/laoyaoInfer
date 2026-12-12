@@ -278,17 +278,17 @@ class KimiLinearForCausalLM(nn.Module):
 
     def _load_kda_weight(self, attn: KdaAttention, suffix: str, tensor: torch.Tensor, full_name: str) -> None:
         if suffix == "q_proj.weight":
-            attn.qkv_proj.load_sub_weight(0, tensor)
+            attn.in_proj.load_sub_weight(0, tensor)
         elif suffix == "k_proj.weight":
-            attn.qkv_proj.load_sub_weight(1, tensor)
+            attn.in_proj.load_sub_weight(1, tensor)
         elif suffix == "v_proj.weight":
-            attn.qkv_proj.load_sub_weight(2, tensor)
+            attn.in_proj.load_sub_weight(2, tensor)
         elif suffix == "g_proj.weight":
-            attn.g_proj.load_weight(tensor)
-        elif suffix == "b_proj.weight":
-            attn.b_proj.load_weight(tensor)
+            attn.in_proj.load_sub_weight(3, tensor)
         elif suffix == "f_a_proj.weight":
-            attn.f_a_proj.load_weight(tensor)
+            attn.in_proj.load_sub_weight(4, tensor)
+        elif suffix == "b_proj.weight":
+            attn.in_proj.load_sub_weight(5, tensor)
         elif suffix == "f_b_proj.weight":
             attn.f_b_proj.load_weight(tensor)
         elif suffix == "o_proj.weight":
@@ -310,31 +310,31 @@ class KimiLinearForCausalLM(nn.Module):
 
     def _load_mla_dsa_weight(self, attn: MlaDsaAttention, suffix: str, tensor: torch.Tensor, full_name: str) -> None:
         if suffix == "q_a_proj.weight":
-            attn.q_a_proj.load_weight(tensor)
+            attn.in_proj.load_sub_weight(0, tensor)
         elif suffix == "q_a_layernorm.weight":
             attn.q_a_layernorm.load_weight(tensor)
         elif suffix == "q_b_proj.weight":
-            attn.q_b_proj.load_weight(tensor)
+            attn.q_proj.load_sub_weight(0, tensor)
         elif suffix == "kv_a_proj_with_mqa.weight":
-            attn.kv_a_proj_with_mqa.load_weight(tensor)
+            attn.in_proj.load_sub_weight(1, tensor)
         elif suffix == "kv_a_layernorm.weight":
             attn.kv_a_layernorm.load_weight(tensor)
         elif suffix == "kv_b_proj.weight":
             attn.load_kv_b_weight(tensor)
         elif suffix == "g_proj.weight":
-            assert attn.g_proj is not None
-            attn.g_proj.load_weight(tensor)
+            assert attn.g_proj_idx is not None
+            attn.in_proj.load_sub_weight(attn.g_proj_idx, tensor)
         elif suffix == "o_proj.weight":
             attn.o_proj.load_weight(tensor)
         elif suffix == "indexer.wq_b.weight":
-            assert attn.indexer_wq_b is not None
-            attn.indexer_wq_b.load_weight(tensor)
+            assert attn.has_dsa
+            attn.q_proj.load_sub_weight(1, tensor)
         elif suffix == "indexer.wk.weight":
-            assert attn.indexer_wk is not None
-            attn.indexer_wk.load_weight(tensor)
+            assert attn.idx_wk_idx is not None
+            attn.in_proj.load_sub_weight(attn.idx_wk_idx, tensor)
         elif suffix == "indexer.weights_proj.weight":
-            assert attn.indexer_weights_proj is not None
-            attn.indexer_weights_proj.load_weight(tensor)
+            assert attn.idx_wp_idx is not None
+            attn.in_proj.load_sub_weight(attn.idx_wp_idx, tensor)
         elif suffix == "indexer.k_norm.weight":
             assert attn.indexer_k_norm is not None
             attn.indexer_k_norm.load_weight(tensor)

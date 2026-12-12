@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, TypeVar
+from typing import Any, Optional
 
 import laoyao_ops
 import torch
@@ -13,32 +13,9 @@ from laoyao_infer.ipc.wire_codec import EpStepMeta
 from laoyao_infer.layers.activation import SiLUAndMul, SiTUAndMul
 from laoyao_infer.layers.linear import MergedColumnParallelLinear, ReplicatedLinear, RowParallelLinear
 from laoyao_infer.layers.norm import RMSNorm
-from laoyao_infer.worker.forward_context import get_forward_context
+from laoyao_infer.worker.forward_context import ForwardContext, get_forward_context
 
 _DEFAULT_MOE_DECODE_MAX_TOKENS = 128
-_TMain = TypeVar("_TMain")
-_TAux = TypeVar("_TAux")
-
-
-def _fork_join(
-    main_fn: Callable[[], _TMain],
-    aux_fn: Callable[[], _TAux],
-    aux_stream: Optional[torch.cuda.Stream],
-    events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]],
-) -> tuple[_TMain, _TAux]:
-    """Run aux_fn on aux_stream concurrently with main_fn on current stream using 2 reusable events."""
-    if aux_stream is None or events is None:
-        return main_fn(), aux_fn()
-    main_stream = torch.cuda.current_stream(aux_stream.device)
-    ev_fork, ev_join = events
-    ev_fork.record(main_stream)
-    aux_stream.wait_event(ev_fork)
-    with torch.cuda.stream(aux_stream):
-        aux_out = aux_fn()
-    ev_join.record(aux_stream)
-    main_out = main_fn()
-    main_stream.wait_event(ev_join)
-    return main_out, aux_out
 
 
 def swizzle_mxfp4_scales(scale_2d: torch.Tensor) -> torch.Tensor:
@@ -157,8 +134,6 @@ class LatentMoE(nn.Module):
         self.num_local_experts = num_experts // expert_par_size
         self.expert_offset = expert_par_rank * self.num_local_experts
         self.symm_buf: Optional[Any] = None
-        self._shared_aux_stream: Optional[torch.cuda.Stream] = None
-        self._shared_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
         self.top_k = top_k
         self.scoring_func = scoring_func
         self.renormalize = renormalize
@@ -252,16 +227,8 @@ class LatentMoE(nn.Module):
     def owns_expert(self, global_expert_id: int) -> bool:
         return self.expert_offset <= global_expert_id < self.expert_offset + self.num_local_experts
 
-    def bind_symm_buffer(
-        self,
-        symm_buf: Optional[Any],
-        *,
-        aux_stream: Optional[torch.cuda.Stream] = None,
-        aux_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None,
-    ) -> None:
+    def bind_symm_buffer(self, symm_buf: Optional[Any]) -> None:
         self.symm_buf = symm_buf
-        self._shared_aux_stream = None if symm_buf is None else aux_stream
-        self._shared_events = None if symm_buf is None else aux_events
 
     def load_correction_bias(self, loaded: torch.Tensor) -> None:
         if self.e_score_correction_bias is None:
@@ -467,8 +434,7 @@ class LatentMoE(nn.Module):
         self,
         x: torch.Tensor,
         ep_meta: EpStepMeta,
-        is_dummy: bool,
-        ctx_is_padding: Optional[torch.Tensor],
+        ctx: ForwardContext,
     ) -> torch.Tensor:
         """EP-sharded Shared Experts (ep_size > tp_size): auto-select Token-AG 3-stage vs Weight-AG 2-stage."""
         assert self.shared_experts is not None
@@ -476,7 +442,9 @@ class LatentMoE(nn.Module):
         dev = x.device
         t_dp = x.shape[0]
         t_ep = ep_meta.padded_tokens
-        chunk_len, lo, hi, valid_len, is_padding = self._prepare_ep_token_slice(t_dp, t_ep, is_dummy, ctx_is_padding, dev)
+        chunk_len, lo, hi, valid_len, is_padding = self._prepare_ep_token_slice(
+            t_dp, t_ep, ctx.is_dummy, ctx.is_padding, dev
+        )
 
         local_x = x[lo:hi] if ps.tp_size > 1 else x
         if valid_len == t_ep:
@@ -488,8 +456,7 @@ class LatentMoE(nn.Module):
 
         shared = self.shared_experts
         i_local = shared.local_intermediate_size
-        aux_stream = self._shared_aux_stream
-        events = self._shared_events
+        aux_stream = ctx.aux_stream
         main_stream = torch.cuda.current_stream(dev)
         if aux_stream is not None:
             x_pad.record_stream(aux_stream)
@@ -503,11 +470,9 @@ class LatentMoE(nn.Module):
                 w_down_t = ps.ep_all_gather(shared.down_proj.weight.t().contiguous())
                 return w_gu, w_down_t
 
-            (latent_x, topk_ids, topk_weights), (w_gu, w_down_t) = _fork_join(
+            (latent_x, topk_ids, topk_weights), (w_gu, w_down_t) = ctx.fork_join(
                 lambda: self._route_and_down(x_pad, is_padding),
                 _gather_weights,
-                aux_stream,
-                events,
             )
 
             def _shared_from_weights() -> torch.Tensor:
@@ -515,36 +480,28 @@ class LatentMoE(nn.Module):
                 act = shared.act(gu.view(chunk_len * ps.ep_size, 2 * i_local)).view(chunk_len, ps.ep_size * i_local)
                 return torch.mm(act, w_down_t)
 
-            routed_ep, shared_out = _fork_join(
+            routed_ep, shared_out = ctx.fork_join(
                 lambda: self._run_mega_moe(latent_x, topk_ids, topk_weights, is_padding),
                 _shared_from_weights,
-                aux_stream,
-                events,
             )
             if aux_stream is not None:
                 shared_out.record_stream(main_stream)
             out = self._routed_up(routed_ep[:chunk_len], residual=shared_out)
         else:
             # Stage 1: [router + topk + routed_down || ep_all_gather(x_pad)]
-            (latent_x, topk_ids, topk_weights), gathered_x = _fork_join(
+            (latent_x, topk_ids, topk_weights), gathered_x = ctx.fork_join(
                 lambda: self._route_and_down(x_pad, is_padding),
                 lambda: ps.ep_all_gather(x_pad),
-                aux_stream,
-                events,
             )
             # Stage 2: [mxfp4_mega_moe || shared gate_up + act + down]
-            routed_ep, shared_partial = _fork_join(
+            routed_ep, shared_partial = ctx.fork_join(
                 lambda: self._run_mega_moe(latent_x, topk_ids, topk_weights, is_padding),
                 lambda: shared(gathered_x),
-                aux_stream,
-                events,
             )
             # Stage 3: [routed_norm + routed_up || ep_reduce_scatter(shared_partial)]
-            routed_up, shared_out = _fork_join(
+            routed_up, shared_out = ctx.fork_join(
                 lambda: self._routed_up(routed_ep[:chunk_len]),
                 lambda: ps.ep_reduce_scatter(shared_partial),
-                aux_stream,
-                events,
             )
             if aux_stream is not None:
                 shared_out.record_stream(main_stream)
@@ -595,7 +552,7 @@ class LatentMoE(nn.Module):
         if self.shard_shared_over_ep:
             if ctx.ep_meta is None:
                 raise RuntimeError("LatentMoE with ep_size > 1 requires ForwardContext.ep_meta")
-            return self._forward_ep_sharded_shared(x, ctx.ep_meta, ctx.is_dummy, ctx.is_padding)
+            return self._forward_ep_sharded_shared(x, ctx.ep_meta, ctx)
 
         latent_x, topk_ids, topk_weights = self._route_and_down(x, ctx.is_padding)
 

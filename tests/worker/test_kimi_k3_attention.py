@@ -74,12 +74,12 @@ def _make_kda_weights(seed: int, hidden: int = 256, num_heads: int = 4, pad_a_lo
 
 
 def _load_kda_layer(layer: KdaAttention, w: dict[str, torch.Tensor]) -> None:
-    layer.qkv_proj.load_sub_weight(0, w["q_proj.weight"])
-    layer.qkv_proj.load_sub_weight(1, w["k_proj.weight"])
-    layer.qkv_proj.load_sub_weight(2, w["v_proj.weight"])
-    layer.g_proj.load_weight(w["g_proj.weight"])
-    layer.b_proj.load_weight(w["b_proj.weight"])
-    layer.f_a_proj.load_weight(w["f_a_proj.weight"])
+    layer.in_proj.load_sub_weight(0, w["q_proj.weight"])
+    layer.in_proj.load_sub_weight(1, w["k_proj.weight"])
+    layer.in_proj.load_sub_weight(2, w["v_proj.weight"])
+    layer.in_proj.load_sub_weight(3, w["g_proj.weight"])
+    layer.in_proj.load_sub_weight(4, w["f_a_proj.weight"])
+    layer.in_proj.load_sub_weight(5, w["b_proj.weight"])
     layer.f_b_proj.load_weight(w["f_b_proj.weight"])
     layer.o_proj.load_weight(w["o_proj.weight"])
     layer.load_conv_weight("q", w["q_conv1d.weight"])
@@ -255,20 +255,19 @@ def _make_mla_dsa_weights(
 
 
 def _load_mla_dsa_layer(layer: MlaDsaAttention, w: dict[str, torch.Tensor]) -> None:
-    layer.q_a_proj.load_weight(w["q_a_proj.weight"])
+    layer.in_proj.load_sub_weight(0, w["q_a_proj.weight"])
     layer.q_a_layernorm.load_weight(w["q_a_layernorm.weight"])
-    layer.q_b_proj.load_weight(w["q_b_proj.weight"])
-    layer.kv_a_proj_with_mqa.load_weight(w["kv_a_proj_with_mqa.weight"])
+    layer.q_proj.load_sub_weight(0, w["q_b_proj.weight"])
+    layer.in_proj.load_sub_weight(1, w["kv_a_proj_with_mqa.weight"])
     layer.kv_a_layernorm.load_weight(w["kv_a_layernorm.weight"])
     layer.load_kv_b_weight(w["kv_b_proj.weight"])
-    assert layer.g_proj is not None
-    layer.g_proj.load_weight(w["g_proj.weight"])
+    assert layer.g_proj_idx is not None
+    layer.in_proj.load_sub_weight(layer.g_proj_idx, w["g_proj.weight"])
     layer.o_proj.load_weight(w["o_proj.weight"])
-    assert layer.indexer_wq_b is not None and layer.indexer_wk is not None
-    assert layer.indexer_weights_proj is not None and layer.indexer_k_norm is not None
-    layer.indexer_wq_b.load_weight(w["indexer.wq_b.weight"])
-    layer.indexer_wk.load_weight(w["indexer.wk.weight"])
-    layer.indexer_weights_proj.load_weight(w["indexer.weights_proj.weight"])
+    assert layer.idx_wk_idx is not None and layer.idx_wp_idx is not None and layer.indexer_k_norm is not None
+    layer.q_proj.load_sub_weight(1, w["indexer.wq_b.weight"])
+    layer.in_proj.load_sub_weight(layer.idx_wk_idx, w["indexer.wk.weight"])
+    layer.in_proj.load_sub_weight(layer.idx_wp_idx, w["indexer.weights_proj.weight"])
     layer.indexer_k_norm.load_weight(w["indexer.k_norm.weight"])
     layer.indexer_k_norm.load_bias(w["indexer.k_norm.bias"])
 
