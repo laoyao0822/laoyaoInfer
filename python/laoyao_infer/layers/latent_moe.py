@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TypeVar
 
 import laoyao_ops
 import torch
@@ -16,6 +16,29 @@ from laoyao_infer.layers.norm import RMSNorm
 from laoyao_infer.worker.forward_context import get_forward_context
 
 _DEFAULT_MOE_DECODE_MAX_TOKENS = 128
+_TMain = TypeVar("_TMain")
+_TAux = TypeVar("_TAux")
+
+
+def _fork_join(
+    main_fn: Callable[[], _TMain],
+    aux_fn: Callable[[], _TAux],
+    aux_stream: Optional[torch.cuda.Stream],
+    events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]],
+) -> tuple[_TMain, _TAux]:
+    """Run aux_fn on aux_stream concurrently with main_fn on current stream using 2 reusable events."""
+    if aux_stream is None or events is None:
+        return main_fn(), aux_fn()
+    main_stream = torch.cuda.current_stream(aux_stream.device)
+    ev_fork, ev_join = events
+    ev_fork.record(main_stream)
+    aux_stream.wait_event(ev_fork)
+    with torch.cuda.stream(aux_stream):
+        aux_out = aux_fn()
+    ev_join.record(aux_stream)
+    main_out = main_fn()
+    main_stream.wait_event(ev_join)
+    return main_out, aux_out
 
 
 def swizzle_mxfp4_scales(scale_2d: torch.Tensor) -> torch.Tensor:
@@ -40,7 +63,7 @@ def swizzle_mxfp4_scales(scale_2d: torch.Tensor) -> torch.Tensor:
 
 
 class DenseMLP(nn.Module):
-    """TP-sharded gated dense MLP supporting `situ` and `silu` activations."""
+    """Sharded gated dense MLP supporting `situ` and `silu` activations across TP or EP."""
 
     def __init__(
         self,
@@ -53,11 +76,19 @@ class DenseMLP(nn.Module):
         situ_beta: float = 4.0,
         situ_linear_beta: Optional[float] = 25.0,
         reduce_results: bool = True,
+        shard_rank: Optional[int] = None,
+        shard_size: Optional[int] = None,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
-            hidden_size, (intermediate_size, intermediate_size), dtype, device
+            hidden_size,
+            (intermediate_size, intermediate_size),
+            dtype,
+            device,
+            shard_rank=shard_rank,
+            shard_size=shard_size,
         )
+        self.local_intermediate_size = self.gate_up_proj.shard_sizes[0]
         if activation == "situ":
             self.act: nn.Module = SiTUAndMul(beta=situ_beta, linear_beta=situ_linear_beta)
         elif activation == "silu":
@@ -65,7 +96,14 @@ class DenseMLP(nn.Module):
         else:
             raise ValueError(f"unsupported DenseMLP activation: {activation!r}")
         self.down_proj = RowParallelLinear(
-            intermediate_size, hidden_size, dtype, device, bias=False, reduce_results=reduce_results
+            intermediate_size,
+            hidden_size,
+            dtype,
+            device,
+            bias=False,
+            reduce_results=reduce_results,
+            shard_rank=shard_rank,
+            shard_size=shard_size,
         )
 
     def forward(self, x: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -119,6 +157,8 @@ class LatentMoE(nn.Module):
         self.num_local_experts = num_experts // expert_par_size
         self.expert_offset = expert_par_rank * self.num_local_experts
         self.symm_buf: Optional[Any] = None
+        self._shared_aux_stream: Optional[torch.cuda.Stream] = None
+        self._shared_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
         self.top_k = top_k
         self.scoring_func = scoring_func
         self.renormalize = renormalize
@@ -194,6 +234,7 @@ class LatentMoE(nn.Module):
             )
 
         self.shared_experts: Optional[DenseMLP] = None
+        self.shard_shared_over_ep = self.use_ep and ps.ep_size > ps.tp_size and num_shared_experts > 0
         if num_shared_experts > 0:
             self.shared_experts = DenseMLP(
                 hidden_size,
@@ -204,13 +245,23 @@ class LatentMoE(nn.Module):
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
                 reduce_results=False,
+                shard_rank=ps.ep_rank if self.shard_shared_over_ep else None,
+                shard_size=ps.ep_size if self.shard_shared_over_ep else None,
             )
 
     def owns_expert(self, global_expert_id: int) -> bool:
         return self.expert_offset <= global_expert_id < self.expert_offset + self.num_local_experts
 
-    def bind_symm_buffer(self, symm_buf: Optional[Any]) -> None:
+    def bind_symm_buffer(
+        self,
+        symm_buf: Optional[Any],
+        *,
+        aux_stream: Optional[torch.cuda.Stream] = None,
+        aux_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None,
+    ) -> None:
         self.symm_buf = symm_buf
+        self._shared_aux_stream = None if symm_buf is None else aux_stream
+        self._shared_events = None if symm_buf is None else aux_events
 
     def load_correction_bias(self, loaded: torch.Tensor) -> None:
         if self.e_score_correction_bias is None:
@@ -305,63 +356,44 @@ class LatentMoE(nn.Module):
         self.w2_q.copy_(w2_q)
         self.w2_sf.copy_(w2_sf)
 
-    def _forward_ep(
+    def _route_and_down(
         self,
-        latent_x: torch.Tensor,
-        topk_ids: torch.Tensor,
-        topk_weights: torch.Tensor,
-        ep_meta: EpStepMeta,
-        is_dummy: bool,
-        ctx_is_padding: Optional[torch.Tensor],
+        x: torch.Tensor,
+        is_padding: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        router_logits = laoyao_ops.moe_router_gemm(x, self.gate.weight)
+        topk_weights, topk_ids = laoyao_ops.moe_topk_routing(
+            router_logits,
+            self.top_k,
+            e_score_correction_bias=self.e_score_correction_bias,
+            scoring_func=self.scoring_func,
+            renormalize=self.renormalize,
+            routed_scaling_factor=self.routed_scaling_factor,
+            num_expert_group=self.num_expert_group,
+            topk_group=self.topk_group,
+            is_padding=is_padding,
+        )
+        return self.routed_expert_down_proj(x), topk_ids, topk_weights
+
+    def _routed_up(self, routed_latent: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if self.routed_expert_norm is not None:
+            routed_latent = self.routed_expert_norm(routed_latent)
+        return self.routed_expert_up_proj(routed_latent, residual=residual)
+
+    def _run_mega_moe(
+        self,
+        x_in: torch.Tensor,
+        ids_in: torch.Tensor,
+        w_in: torch.Tensor,
+        is_padding: Optional[torch.Tensor],
     ) -> torch.Tensor:
         symm_buf = self.symm_buf
         if symm_buf is None:
             raise RuntimeError("LatentMoE with ep_size > 1 requires a bound MegaMoESymmBuffer")
-        ps = get_parallel_state()
-        dev = latent_x.device
-        t_dp = latent_x.shape[0]
-        t_ep = ep_meta.padded_tokens
-
-        if ps.tp_size > 1:
-            # 同一 DP 域内跨 TP 均分 token 再送入 MegaMoE，避免 TP 副本重复计算专家。
-            chunk_len = (t_dp + ps.tp_size - 1) // ps.tp_size
-            lo = min(ps.tp_rank * chunk_len, t_dp)
-            hi = min(lo + chunk_len, t_dp)
-            local_x, local_ids, local_w = latent_x[lo:hi], topk_ids[lo:hi], topk_weights[lo:hi]
-        else:
-            chunk_len = t_dp
-            lo, hi = 0, t_dp
-            local_x, local_ids, local_w = latent_x, topk_ids, topk_weights
-
-        valid_len = (hi - lo) if ctx_is_padding is not None else (0 if is_dummy else (hi - lo))
-        if valid_len == t_ep:
-            x_in = local_x.contiguous()
-            ids_in = local_ids.contiguous()
-            w_in = local_w.contiguous()
-            is_padding: Optional[torch.Tensor] = (
-                None if ctx_is_padding is None else ctx_is_padding[lo:hi].contiguous()
-            )
-        else:
-            x_in = torch.zeros((t_ep, self.latent_size), dtype=latent_x.dtype, device=dev)
-            ids_in = torch.zeros((t_ep, self.top_k), dtype=topk_ids.dtype, device=dev)
-            w_in = torch.zeros((t_ep, self.top_k), dtype=topk_weights.dtype, device=dev)
-            if valid_len > 0:
-                x_in[:valid_len].copy_(local_x)
-                ids_in[:valid_len].copy_(local_ids)
-                w_in[:valid_len].copy_(local_w)
-            if ctx_is_padding is not None:
-                # CUDA Graph 路径：切片边界完全静态，真实/Dummy/尾部由 ctx_is_padding 统一驱动。
-                is_padding = torch.ones((t_ep,), dtype=torch.bool, device=dev)
-                if valid_len > 0:
-                    is_padding[:valid_len].copy_(ctx_is_padding[lo:hi])
-            elif valid_len > 0:
-                is_padding = torch.arange(t_ep, device=dev) >= valid_len
-            else:
-                is_padding = torch.ones((t_ep,), dtype=torch.bool, device=dev)
-
+        t_ep = x_in.shape[0]
         max_t = symm_buf.max_num_tokens
         if t_ep <= max_t:
-            routed_ep = laoyao_ops.mxfp4_mega_moe(
+            return laoyao_ops.mxfp4_mega_moe(
                 x_in,
                 ids_in,
                 w_in,
@@ -377,48 +409,195 @@ class LatentMoE(nn.Module):
                 linear_beta=self.situ_linear_beta,
                 routed_scaling_factor=1.0,
             )
-        else:
-            routed_ep = torch.empty_like(x_in)
-            for s in range(0, t_ep, max_t):
-                e = min(s + max_t, t_ep)
-                laoyao_ops.mxfp4_mega_moe(
-                    x_in[s:e],
-                    ids_in[s:e],
-                    w_in[s:e],
-                    self.w13_q,
-                    self.w13_sf,
-                    self.w2_q,
-                    self.w2_sf,
-                    symm_buf,
-                    expert_offset=self.expert_offset,
-                    is_padding=None if is_padding is None else is_padding[s:e],
-                    activation=self.activation,
-                    beta=self.situ_beta,
-                    linear_beta=self.situ_linear_beta,
-                    routed_scaling_factor=1.0,
-                    out=routed_ep[s:e],
-                )
+        routed_ep = torch.empty_like(x_in)
+        for s in range(0, t_ep, max_t):
+            e = min(s + max_t, t_ep)
+            laoyao_ops.mxfp4_mega_moe(
+                x_in[s:e],
+                ids_in[s:e],
+                w_in[s:e],
+                self.w13_q,
+                self.w13_sf,
+                self.w2_q,
+                self.w2_sf,
+                symm_buf,
+                expert_offset=self.expert_offset,
+                is_padding=None if is_padding is None else is_padding[s:e],
+                activation=self.activation,
+                beta=self.situ_beta,
+                linear_beta=self.situ_linear_beta,
+                routed_scaling_factor=1.0,
+                out=routed_ep[s:e],
+            )
+        return routed_ep
 
+    def _prepare_ep_token_slice(
+        self,
+        t_dp: int,
+        t_ep: int,
+        is_dummy: bool,
+        ctx_is_padding: Optional[torch.Tensor],
+        device: torch.device,
+    ) -> tuple[int, int, int, int, Optional[torch.Tensor]]:
+        ps = get_parallel_state()
+        if ps.tp_size > 1:
+            chunk_len = (t_dp + ps.tp_size - 1) // ps.tp_size
+            lo = min(ps.tp_rank * chunk_len, t_dp)
+            hi = min(lo + chunk_len, t_dp)
+        else:
+            chunk_len, lo, hi = t_dp, 0, t_dp
+
+        valid_len = (hi - lo) if ctx_is_padding is not None else (0 if is_dummy else (hi - lo))
+        if valid_len == t_ep:
+            is_padding: Optional[torch.Tensor] = (
+                None if ctx_is_padding is None else ctx_is_padding[lo:hi].contiguous()
+            )
+        elif ctx_is_padding is not None:
+            # CUDA Graph 路径：切片边界完全静态，真实/Dummy/尾部由 ctx_is_padding 统一驱动。
+            is_padding = torch.ones((t_ep,), dtype=torch.bool, device=device)
+            if valid_len > 0:
+                is_padding[:valid_len].copy_(ctx_is_padding[lo:hi])
+        elif valid_len > 0:
+            is_padding = torch.arange(t_ep, device=device) >= valid_len
+        else:
+            is_padding = torch.ones((t_ep,), dtype=torch.bool, device=device)
+        return chunk_len, lo, hi, valid_len, is_padding
+
+    def _forward_ep_sharded_shared(
+        self,
+        x: torch.Tensor,
+        ep_meta: EpStepMeta,
+        is_dummy: bool,
+        ctx_is_padding: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """EP-sharded Shared Experts (ep_size > tp_size): auto-select Token-AG 3-stage vs Weight-AG 2-stage."""
+        assert self.shared_experts is not None
+        ps = get_parallel_state()
+        dev = x.device
+        t_dp = x.shape[0]
+        t_ep = ep_meta.padded_tokens
+        chunk_len, lo, hi, valid_len, is_padding = self._prepare_ep_token_slice(t_dp, t_ep, is_dummy, ctx_is_padding, dev)
+
+        local_x = x[lo:hi] if ps.tp_size > 1 else x
+        if valid_len == t_ep:
+            x_pad = local_x.contiguous()
+        else:
+            x_pad = torch.zeros((t_ep, self.hidden_size), dtype=x.dtype, device=dev)
+            if valid_len > 0:
+                x_pad[:valid_len].copy_(local_x)
+
+        shared = self.shared_experts
+        i_local = shared.local_intermediate_size
+        aux_stream = self._shared_aux_stream
+        events = self._shared_events
+        main_stream = torch.cuda.current_stream(dev)
+        if aux_stream is not None:
+            x_pad.record_stream(aux_stream)
+
+        # 精确通信交叉点 2 * t_ep > 3 * I_local（全 EP 组 ep_meta.padded_tokens 一致，确定性同分支零死锁）。
+        if 2 * t_ep > 3 * i_local:
+            shared_in = x_pad[:chunk_len]
+
+            def _gather_weights() -> tuple[torch.Tensor, torch.Tensor]:
+                w_gu = ps.ep_all_gather(shared.gate_up_proj.weight)
+                w_down_t = ps.ep_all_gather(shared.down_proj.weight.t().contiguous())
+                return w_gu, w_down_t
+
+            (latent_x, topk_ids, topk_weights), (w_gu, w_down_t) = _fork_join(
+                lambda: self._route_and_down(x_pad, is_padding),
+                _gather_weights,
+                aux_stream,
+                events,
+            )
+
+            def _shared_from_weights() -> torch.Tensor:
+                gu = laoyao_ops.skinny_bf16_gemm(shared_in, w_gu)
+                act = shared.act(gu.view(chunk_len * ps.ep_size, 2 * i_local)).view(chunk_len, ps.ep_size * i_local)
+                return torch.mm(act, w_down_t)
+
+            routed_ep, shared_out = _fork_join(
+                lambda: self._run_mega_moe(latent_x, topk_ids, topk_weights, is_padding),
+                _shared_from_weights,
+                aux_stream,
+                events,
+            )
+            if aux_stream is not None:
+                shared_out.record_stream(main_stream)
+            out = self._routed_up(routed_ep[:chunk_len], residual=shared_out)
+        else:
+            # Stage 1: [router + topk + routed_down || ep_all_gather(x_pad)]
+            (latent_x, topk_ids, topk_weights), gathered_x = _fork_join(
+                lambda: self._route_and_down(x_pad, is_padding),
+                lambda: ps.ep_all_gather(x_pad),
+                aux_stream,
+                events,
+            )
+            # Stage 2: [mxfp4_mega_moe || shared gate_up + act + down]
+            routed_ep, shared_partial = _fork_join(
+                lambda: self._run_mega_moe(latent_x, topk_ids, topk_weights, is_padding),
+                lambda: shared(gathered_x),
+                aux_stream,
+                events,
+            )
+            # Stage 3: [routed_norm + routed_up || ep_reduce_scatter(shared_partial)]
+            routed_up, shared_out = _fork_join(
+                lambda: self._routed_up(routed_ep[:chunk_len]),
+                lambda: ps.ep_reduce_scatter(shared_partial),
+                aux_stream,
+                events,
+            )
+            if aux_stream is not None:
+                shared_out.record_stream(main_stream)
+            out = routed_up.add_(shared_out[:chunk_len])
+
+        if ps.tp_size > 1:
+            return ps.tp_all_gather(out.contiguous(), dim=0)[:t_dp]
+        return out[:t_dp]
+
+    def _forward_ep(
+        self,
+        latent_x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        ep_meta: EpStepMeta,
+        is_dummy: bool,
+        ctx_is_padding: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        ps = get_parallel_state()
+        dev = latent_x.device
+        t_dp = latent_x.shape[0]
+        t_ep = ep_meta.padded_tokens
+        chunk_len, lo, hi, valid_len, is_padding = self._prepare_ep_token_slice(t_dp, t_ep, is_dummy, ctx_is_padding, dev)
+
+        local_x, local_ids, local_w = (
+            (latent_x[lo:hi], topk_ids[lo:hi], topk_weights[lo:hi])
+            if ps.tp_size > 1
+            else (latent_x, topk_ids, topk_weights)
+        )
+        if valid_len == t_ep:
+            x_in, ids_in, w_in = local_x.contiguous(), local_ids.contiguous(), local_w.contiguous()
+        else:
+            x_in = torch.zeros((t_ep, self.latent_size), dtype=latent_x.dtype, device=dev)
+            ids_in = torch.zeros((t_ep, self.top_k), dtype=topk_ids.dtype, device=dev)
+            w_in = torch.zeros((t_ep, self.top_k), dtype=topk_weights.dtype, device=dev)
+            if valid_len > 0:
+                x_in[:valid_len].copy_(local_x)
+                ids_in[:valid_len].copy_(local_ids)
+                w_in[:valid_len].copy_(local_w)
+
+        routed_ep = self._run_mega_moe(x_in, ids_in, w_in, is_padding)
         if ps.tp_size > 1:
             return ps.tp_all_gather(routed_ep[:chunk_len].contiguous(), dim=0)[:t_dp]
         return routed_ep[:t_dp]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         ctx = get_forward_context()
-        router_logits = laoyao_ops.moe_router_gemm(x, self.gate.weight)
-        topk_weights, topk_ids = laoyao_ops.moe_topk_routing(
-            router_logits,
-            self.top_k,
-            e_score_correction_bias=self.e_score_correction_bias,
-            scoring_func=self.scoring_func,
-            renormalize=self.renormalize,
-            routed_scaling_factor=self.routed_scaling_factor,
-            num_expert_group=self.num_expert_group,
-            topk_group=self.topk_group,
-            is_padding=ctx.is_padding,
-        )
+        if self.shard_shared_over_ep:
+            if ctx.ep_meta is None:
+                raise RuntimeError("LatentMoE with ep_size > 1 requires ForwardContext.ep_meta")
+            return self._forward_ep_sharded_shared(x, ctx.ep_meta, ctx.is_dummy, ctx.is_padding)
 
-        latent_x = self.routed_expert_down_proj(x)
+        latent_x, topk_ids, topk_weights = self._route_and_down(x, ctx.is_padding)
 
         ps = get_parallel_state()
         if self.use_ep:
@@ -464,9 +643,7 @@ class LatentMoE(nn.Module):
                 # TP 分片路由输出必须在 latent 空间先归约再施加 routed_expert_norm（sum(norm(x_i)) != norm(sum(x_i))）。
                 routed_latent = ps.tp_all_reduce(routed_latent)
 
-        if self.routed_expert_norm is not None:
-            routed_latent = self.routed_expert_norm(routed_latent)
-        routed_up = self.routed_expert_up_proj(routed_latent)
+        routed_up = self._routed_up(routed_latent)
 
         if self.shared_experts is None:
             return routed_up

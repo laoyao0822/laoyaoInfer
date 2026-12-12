@@ -38,6 +38,8 @@ from laoyao_infer.ipc.wire_codec import (
     ExecutionKind,
     ExecutionPlan,
     FullSlotDelta,
+    GraphMode,
+    GraphStepMeta,
     GroupSlotDelta,
     KVInitPlan,
     LinearStateDelta,
@@ -45,6 +47,7 @@ from laoyao_infer.ipc.wire_codec import (
     NewRequestExec,
     PoolTier,
 )
+from laoyao_infer.layers.latent_moe import LatentMoE
 from laoyao_infer.worker.model_runner import ModelRunner, WorkerConfig
 from test_kimi_k3_e2e import (
     PROMPT_A,
@@ -89,12 +92,24 @@ def _dp2_ep_worker(
                 page_size=4,
                 gpu_memory_utilization=0.85,
                 max_reqs=16,
-                max_model_len=64,
-                max_blocks=32,
+                max_model_len=256,
+                max_blocks=128,
                 ep_max_tokens=ep_max_tokens,
+                enable_cuda_graph=True,
+                cuda_graph_capture_sizes=(1, 2),
             ),
             output_rank=output_rank,
         )
+        # Verify Shared Experts are statically sharded by ep_size (1/ep_size weight per GPU).
+        moe_layers = [m for m in runner.model.modules() if isinstance(m, LatentMoE)]
+        assert moe_layers
+        for moe in moe_layers:
+            assert moe.shard_shared_over_ep and moe.shared_experts is not None
+            exp_i_local = (2 * 128) // ep_size
+            assert moe.shared_experts.local_intermediate_size == exp_i_local
+            assert tuple(moe.shared_experts.gate_up_proj.weight.shape) == (2 * exp_i_local, 256)
+            assert tuple(moe.shared_experts.down_proj.weight.shape) == (256, exp_i_local)
+
         spec = runner.probe_worker_spec()
         runner.init_kv(
             KVInitPlan(
@@ -103,7 +118,7 @@ def _dp2_ep_worker(
                 page_size=4,
                 pools=[
                     LocalPoolAllocation(0, num_blocks=16, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[0].bytes_per_block),
-                    LocalPoolAllocation(1, num_blocks=32, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[1].bytes_per_block),
+                    LocalPoolAllocation(1, num_blocks=128, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[1].bytes_per_block),
                 ],
             )
         )
@@ -215,9 +230,10 @@ def _dp2_ep_worker(
             got_tokens.extend(out3.items[0].output_tokens)
             step_logits.append(captured_logits[-1][0])
 
-        # Steps 4..6: Concurrent Decode on BOTH DP0 (A pos 11..13) and DP1 (B pos 6..8), crossing MLA page boundaries!
+        # Steps 4..6: Concurrent Decode on BOTH DP0 (A pos 11..13) and DP1 (B pos 6..8), exercising Eager + Full CG!
         for step_idx, (a_pos, b_pos) in enumerate(((11, 6), (12, 7), (13, 8)), start=4):
             captured_logits.clear()
+            gmeta = GraphStepMeta(GraphMode.FULL, padded_tokens=1, padded_bs=1) if step_idx == 6 else None
             if ps.dp_rank == 0:
                 deltas = [GroupSlotDelta(1, 1, FullSlotDelta([3]))] if a_pos == 12 else []
                 p_d = ExecutionPlan(
@@ -225,6 +241,7 @@ def _dp2_ep_worker(
                     rank=rank,
                     kind=ExecutionKind.DECODE,
                     cached_requests=[CachedRequestExec("A", a_pos, a_pos + 1, True, deltas)],
+                    graph_meta=gmeta,
                     ep_meta=EpStepMeta(1),
                 )
             else:
@@ -234,6 +251,7 @@ def _dp2_ep_worker(
                     rank=rank,
                     kind=ExecutionKind.DECODE,
                     cached_requests=[CachedRequestExec("B", b_pos, b_pos + 1, True, deltas)],
+                    graph_meta=gmeta,
                     ep_meta=EpStepMeta(1),
                 )
             out_d = runner.execute_plan(p_d)
@@ -242,13 +260,63 @@ def _dp2_ep_worker(
                 got_tokens.extend(out_d.items[0].output_tokens)
                 step_logits.append(captured_logits[-1][0])
 
-        # Step 7: All-Dummy lockstep + Step 8: Cleanup.
-        assert runner.execute_plan(ExecutionPlan(step_id=7, rank=rank, kind=ExecutionKind.DUMMY, ep_meta=EpStepMeta(1))) is None
+        # Step 7: All-Dummy lockstep (Full CG) + Step 8: Cleanup.
+        assert (
+            runner.execute_plan(
+                ExecutionPlan(
+                    step_id=7,
+                    rank=rank,
+                    kind=ExecutionKind.DUMMY,
+                    graph_meta=GraphStepMeta(GraphMode.FULL, padded_tokens=1, padded_bs=1),
+                    ep_meta=EpStepMeta(1),
+                )
+            )
+            is None
+        )
         fin_ids = ["A"] if ps.dp_rank == 0 else ["B"]
         assert runner.execute_plan(ExecutionPlan(step_id=8, rank=rank, kind=ExecutionKind.CLEANUP, finished_request_ids=fin_ids)) is None
 
+        # Step 9: Hybrid large-chunk Prefill triggering Weight-AG path (2 * t_ep > 3 * I_local) + Dummy on DP1!
+        long_prompt = [(i * 13 + 7) % 250 + 1 for i in range(200)]
+        ep_t_long = _ceil_div(len(long_prompt), tp_size)
+        assert 2 * ep_t_long > 3 * ((2 * 128) // ep_size)
+        captured_logits.clear()
+        if ps.dp_rank == 0:
+            p9 = ExecutionPlan(
+                step_id=9,
+                rank=rank,
+                kind=ExecutionKind.PREFILL,
+                new_requests=[
+                    NewRequestExec(
+                        request_id="LONG",
+                        prompt_token_ids=long_prompt,
+                        max_new_tokens=2,
+                        begin=0,
+                        end=len(long_prompt),
+                        sample=True,
+                        slots=[
+                            GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)),
+                            GroupSlotDelta(1, 1, FullSlotDelta(list(range(len(long_prompt) // 4)))),
+                        ],
+                    )
+                ],
+                ep_meta=EpStepMeta(ep_t_long),
+            )
+        else:
+            p9 = ExecutionPlan(step_id=9, rank=rank, kind=ExecutionKind.DUMMY, ep_meta=EpStepMeta(ep_t_long))
+        out9 = runner.execute_plan(p9)
+        long_tok: int | None = None
+        long_logit: torch.Tensor | None = None
+        if ps.dp_rank == 0 and rank == output_rank:
+            assert out9 is not None
+            long_tok = out9.items[0].output_tokens[0]
+            long_logit = captured_logits[-1][0]
+
         if rank == output_rank:
-            torch.save({"tokens": got_tokens, "logits": step_logits}, f"{out_path}.dp{ps.dp_rank}.pt")
+            torch.save(
+                {"tokens": got_tokens, "logits": step_logits, "long_tok": long_tok, "long_logit": long_logit},
+                f"{out_path}.dp{ps.dp_rank}.pt",
+            )
     finally:
         if runner is not None:
             runner.close()
@@ -272,6 +340,9 @@ def _tp2_ep2_worker(rank: int, port: int, ckpt_dir: str, out_path: str) -> None:
             ),
             output_rank=0,
         )
+        for moe in runner.model.modules():
+            if isinstance(moe, LatentMoE):
+                assert not moe.shard_shared_over_ep
         spec = runner.probe_worker_spec()
         runner.init_kv(
             KVInitPlan(
@@ -384,8 +455,15 @@ def _verify_dp2_result(
     assert min(cos_a) > 0.93 and (sum(cos_a) / len(cos_a)) > 0.975 and min(cos_b) > 0.985, (
         f"{label} logits cosine too low: A={cos_a}, B={cos_b}"
     )
+    long_prompt = [(i * 13 + 7) % 250 + 1 for i in range(200)]
+    ref_long = reference_mini_k31p_logits(cfg, weights, long_prompt, dev)[-1].cpu()
+    cos_long = float(F.cosine_similarity(res_a["long_logit"].float(), ref_long.float(), dim=0))
+    assert res_a["long_tok"] == int(ref_long.argmax().item()) and cos_long > 0.90, (
+        f"{label} Weight-AG long prefill mismatch: tok={res_a['long_tok']} vs {int(ref_long.argmax().item())}, cos={cos_long}"
+    )
     print(
-        f"[PASS] {label}: A={tok_a} (min_cos={min(cos_a):.5f}), B={tok_b} (min_cos={min(cos_b):.5f})"
+        f"[PASS] {label}: A={tok_a} (min_cos={min(cos_a):.5f}), B={tok_b} (min_cos={min(cos_b):.5f}), "
+        f"Weight-AG-200={res_a['long_tok']} (cos={cos_long:.5f})"
     )
 
 

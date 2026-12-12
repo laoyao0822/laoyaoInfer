@@ -149,6 +149,8 @@ class ModelRunner:
             self.attn_backends = list(self.target_attn_backends)
 
         self._ep_symm_buffers: list[Any] = []
+        self._ep_shared_stream: Optional[torch.cuda.Stream] = None
+        self._ep_shared_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
         self._init_ep_buffers()
 
         self.sampler = Sampler()
@@ -227,6 +229,10 @@ class ModelRunner:
             decode_tok_budget = self.config.max_reqs * self.decode_tokens_per_req
             max_tokens = min(self.max_model_len, max(decode_tok_budget, self.config.profile_num_tokens, 512), max(2048, decode_tok_budget))
 
+        if any(moe.shard_shared_over_ep for moe in moe_layers):
+            self._ep_shared_stream = torch.cuda.Stream(device=self.device)
+            self._ep_shared_events = (torch.cuda.Event(), torch.cuda.Event())
+
         by_shape: dict[tuple[int, int, int, int], Any] = {}
         for moe in moe_layers:
             key = (moe.latent_size, moe.moe_intermediate_size, moe.num_local_experts, moe.top_k)
@@ -243,7 +249,7 @@ class ModelRunner:
                 )
                 by_shape[key] = buf
                 self._ep_symm_buffers.append(buf)
-            moe.bind_symm_buffer(buf)
+            moe.bind_symm_buffer(buf, aux_stream=self._ep_shared_stream, aux_events=self._ep_shared_events)
 
     def _group_pool_specs(self, page_size: int) -> list[GroupPoolSpec]:
         return [
@@ -380,6 +386,10 @@ class ModelRunner:
         if self.cuda_graph_runner is not None:
             self.cuda_graph_runner.close()
             self.cuda_graph_runner = None
+        if self._ep_shared_stream is not None:
+            self._ep_shared_stream.synchronize()
+            self._ep_shared_stream = None
+            self._ep_shared_events = None
         if self._ep_symm_buffers:
             torch.cuda.synchronize(self.device)
             for module in self.model.modules():

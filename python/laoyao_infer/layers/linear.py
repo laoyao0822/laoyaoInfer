@@ -91,7 +91,7 @@ class ColumnParallelLinear(nn.Module):
 
 
 class MergedColumnParallelLinear(nn.Module):
-    """Fused column-parallel projections (e.g. gate_proj + up_proj), sharding each sub-matrix by tp_size."""
+    """Fused column-parallel projections (e.g. gate_proj + up_proj), sharding each sub-matrix across a shard group."""
 
     def __init__(
         self,
@@ -99,15 +99,18 @@ class MergedColumnParallelLinear(nn.Module):
         output_sizes: Sequence[int],
         dtype: torch.dtype,
         device: torch.device,
+        *,
+        shard_rank: Optional[int] = None,
+        shard_size: Optional[int] = None,
     ) -> None:
         super().__init__()
         ps = get_parallel_state()
-        self.tp_rank = ps.tp_rank
-        self.tp_size = ps.tp_size
+        self.tp_rank = ps.tp_rank if shard_rank is None else shard_rank
+        self.tp_size = ps.tp_size if shard_size is None else shard_size
         for sz in output_sizes:
-            if sz % ps.tp_size != 0:
-                raise ValueError(f"merged output size ({sz}) must be divisible by tp_size ({ps.tp_size})")
-        self.shard_sizes = [sz // ps.tp_size for sz in output_sizes]
+            if sz % self.tp_size != 0:
+                raise ValueError(f"merged output size ({sz}) must be divisible by shard_size ({self.tp_size})")
+        self.shard_sizes = [sz // self.tp_size for sz in output_sizes]
         self.offsets: list[int] = []
         off = 0
         for s in self.shard_sizes:
@@ -235,14 +238,19 @@ class RowParallelLinear(nn.Module):
         device: torch.device,
         bias: bool = False,
         reduce_results: bool = True,
+        *,
+        shard_rank: Optional[int] = None,
+        shard_size: Optional[int] = None,
     ) -> None:
         super().__init__()
         ps = get_parallel_state()
-        if in_features % ps.tp_size != 0:
-            raise ValueError(f"in_features ({in_features}) must be divisible by tp_size ({ps.tp_size})")
-        self.tp_rank = ps.tp_rank
-        self.tp_size = ps.tp_size
-        self.in_per_rank = in_features // ps.tp_size
+        self.tp_rank = ps.tp_rank if shard_rank is None else shard_rank
+        self.tp_size = ps.tp_size if shard_size is None else shard_size
+        if reduce_results and (shard_rank is not None or shard_size is not None) and self.tp_size != ps.tp_size:
+            raise ValueError("RowParallelLinear with custom shard_size requires reduce_results=False")
+        if in_features % self.tp_size != 0:
+            raise ValueError(f"in_features ({in_features}) must be divisible by shard_size ({self.tp_size})")
+        self.in_per_rank = in_features // self.tp_size
         self.reduce_results = reduce_results
         self.weight = nn.Parameter(torch.empty((out_features, self.in_per_rank), dtype=dtype, device=device), requires_grad=False)
         self.bias = (

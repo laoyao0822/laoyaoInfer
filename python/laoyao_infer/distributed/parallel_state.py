@@ -55,6 +55,24 @@ class ParallelState:
             dist.broadcast(tensor, src=src_global_rank, group=self.tp_group)
         return tensor
 
+    def ep_all_gather(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self.ep_size == 1:
+            return tensor
+        src = tensor.contiguous()
+        out = torch.empty((self.ep_size * src.shape[0], *src.shape[1:]), dtype=src.dtype, device=src.device)
+        dist.all_gather_single(out, src, group=self.ep_group)
+        return out
+
+    def ep_reduce_scatter(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self.ep_size == 1:
+            return tensor
+        src = tensor.contiguous()
+        if src.shape[0] % self.ep_size != 0:
+            raise ValueError(f"ep_reduce_scatter dim 0 ({src.shape[0]}) must be divisible by ep_size ({self.ep_size})")
+        out = torch.empty((src.shape[0] // self.ep_size, *src.shape[1:]), dtype=src.dtype, device=src.device)
+        dist.reduce_scatter_single(out, src, op=dist.ReduceOp.SUM, group=self.ep_group)
+        return out
+
     def destroy(self) -> None:
         if self.is_distributed and dist.is_initialized():
             dist.destroy_process_group()
