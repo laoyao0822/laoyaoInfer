@@ -100,7 +100,8 @@ def _dp2_ep_worker(
             ),
             output_rank=output_rank,
         )
-        # Verify Shared Experts are statically sharded by ep_size (1/ep_size weight per GPU).
+        # Verify Shared Experts are statically sharded by ep_size (1/ep_size weight per GPU) and bound to Lamport comm.
+        assert ps.ep_comm_buf is not None and ps.ep_comm_buf.world_size == ep_size
         moe_layers = [m for m in runner.model.modules() if isinstance(m, LatentMoE)]
         assert moe_layers
         for moe in moe_layers:
@@ -340,6 +341,7 @@ def _tp2_ep2_worker(rank: int, port: int, ckpt_dir: str, out_path: str) -> None:
             ),
             output_rank=0,
         )
+        assert ps.ep_comm_buf is None
         for moe in runner.model.modules():
             if isinstance(moe, LatentMoE):
                 assert not moe.shard_shared_over_ep

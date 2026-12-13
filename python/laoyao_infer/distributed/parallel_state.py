@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
+import laoyao_ops
 import torch
 import torch.distributed as dist
 
@@ -28,6 +29,7 @@ class ParallelState:
     tp_ranks: tuple[int, ...] = (0,)
     ep_group: Optional[dist.ProcessGroup] = None
     ep_ranks: tuple[int, ...] = (0,)
+    ep_comm_buf: Optional[Any] = None
 
     @property
     def is_distributed(self) -> bool:
@@ -55,25 +57,27 @@ class ParallelState:
             dist.broadcast(tensor, src=src_global_rank, group=self.tp_group)
         return tensor
 
+    def bind_ep_comm_buffer(self, comm_buf: Optional[Any]) -> None:
+        self.ep_comm_buf = comm_buf
+
     def ep_all_gather(self, tensor: torch.Tensor) -> torch.Tensor:
         if self.ep_size == 1:
             return tensor
-        src = tensor.contiguous()
-        out = torch.empty((self.ep_size * src.shape[0], *src.shape[1:]), dtype=src.dtype, device=src.device)
-        dist.all_gather_single(out, src, group=self.ep_group)
-        return out
+        if self.ep_comm_buf is None:
+            raise RuntimeError("ep_all_gather requires a bound LamportCommBuffer on ParallelState")
+        return laoyao_ops.lamport_all_gather(tensor.contiguous(), self.ep_comm_buf)
 
     def ep_reduce_scatter(self, tensor: torch.Tensor) -> torch.Tensor:
         if self.ep_size == 1:
             return tensor
-        src = tensor.contiguous()
-        if src.shape[0] % self.ep_size != 0:
-            raise ValueError(f"ep_reduce_scatter dim 0 ({src.shape[0]}) must be divisible by ep_size ({self.ep_size})")
-        out = torch.empty((src.shape[0] // self.ep_size, *src.shape[1:]), dtype=src.dtype, device=src.device)
-        dist.reduce_scatter_single(out, src, op=dist.ReduceOp.SUM, group=self.ep_group)
-        return out
+        if self.ep_comm_buf is None:
+            raise RuntimeError("ep_reduce_scatter requires a bound LamportCommBuffer on ParallelState")
+        return laoyao_ops.lamport_reduce_scatter(tensor.contiguous(), self.ep_comm_buf)
 
     def destroy(self) -> None:
+        if self.ep_comm_buf is not None:
+            torch.cuda.synchronize(self.ep_comm_buf.device)
+            self.ep_comm_buf = None
         if self.is_distributed and dist.is_initialized():
             dist.destroy_process_group()
 

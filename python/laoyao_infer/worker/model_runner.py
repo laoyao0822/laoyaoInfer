@@ -232,6 +232,8 @@ class ModelRunner:
         if any(moe.shard_shared_over_ep for moe in moe_layers):
             self._aux_stream = torch.cuda.Stream(device=self.device)
             self._aux_events = (torch.cuda.Event(), torch.cuda.Event())
+            assert ps.ep_group is not None
+            ps.bind_ep_comm_buffer(laoyao_ops.create_lamport_comm_buffer(ps.ep_group, device=self.device))
 
         by_shape: dict[tuple[int, int, int, int], Any] = {}
         for moe in moe_layers:
@@ -399,6 +401,10 @@ class ModelRunner:
             self._aux_stream.synchronize()
             self._aux_stream = None
             self._aux_events = None
+        ps = get_parallel_state()
+        if ps.ep_comm_buf is not None:
+            torch.cuda.synchronize(self.device)
+            ps.bind_ep_comm_buffer(None)
         if self._ep_symm_buffers:
             torch.cuda.synchronize(self.device)
             for module in self.model.modules():
