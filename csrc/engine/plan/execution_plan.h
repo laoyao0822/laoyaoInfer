@@ -36,6 +36,14 @@ struct EpStepMeta {
     bool operator==(const EpStepMeta&) const = default;
 };
 
+// CpPlanner 预计算的单步上下文并行可选元信息；未挂载 CpPlanner 或非 Prefill 步时 ExecutionPlan::cp_meta 为空。
+struct CpStepMeta {
+    std::size_t active_cp_size = 1;       // 本步参与切分的有效 CP 并行度。
+    std::size_t padded_local_tokens = 0;  // 跨 CP 组对齐后的单卡本地 token 数（含尾部 padding）。
+
+    bool operator==(const CpStepMeta&) const = default;
+};
+
 // 某个 rank 首次见到该请求时下发的全量初态（非首 PP stage 的 prompt_token_ids 为空）。
 struct NewRequestExec {
     std::string request_id;
@@ -85,6 +93,7 @@ struct ExecutionPlan {
     std::vector<KVTransferOp> transfers = {};            // 可选本地池间搬运指令，无搬运时为空。
     std::optional<GraphStepMeta> graph_meta = std::nullopt;  // 可选执行形态元信息，未挂载 CudaGraphPlanner 时为空。
     std::optional<EpStepMeta> ep_meta = std::nullopt;        // 可选 EP 对齐元信息，未挂载 EpMetaPlanner 时为空。
+    std::optional<CpStepMeta> cp_meta = std::nullopt;        // 可选 CP 切分元信息，未挂载 CpPlanner 时为空。
 
     bool operator==(const ExecutionPlan&) const = default;
 };

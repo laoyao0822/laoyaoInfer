@@ -49,14 +49,25 @@ void KvTransferPlanner::plan_step(StepPlanDraft& draft) {
             const auto& dst = dst_pages[i];
             if (dst.pool_id >= metas.size()) throw std::out_of_range("MigrationLease dst pool_id out of range");
             const auto src = resolve_src_page(src_pages, dst, i, dst_pages.size(), metas);
+            const auto& pargs = draft.topology->args();
             const bool dst_tp_shared = metas[dst.pool_id].tp_shared;
+            const bool check_cp0_owner =
+                pargs.cp_size > 1 && metas[src.pool_id].shard_size == pargs.tp_size &&
+                metas[dst.pool_id].shard_size == pargs.tp_size;
 
             bool dispatched = false;
             for (auto& rank_draft : draft.ranks) {
                 const auto src_local = bindings_.find_local_pool(rank_draft.rank, src.pool_id);
                 const auto dst_local = bindings_.find_local_pool(rank_draft.rank, dst.pool_id);
                 if (!src_local || !dst_local) continue;
-                if (dst_tp_shared && draft.topology->coord_of(rank_draft.rank).tp_rank != 0) continue;
+                const auto coord = draft.topology->coord_of(rank_draft.rank);
+                if (dst_tp_shared && coord.tp_rank != 0) continue;
+                if (check_cp0_owner && coord.cp_rank != 0) {
+                    const auto cp0 = draft.topology->rank_of(coord.dp_rank, coord.pp_rank, 0, coord.tp_rank);
+                    if (bindings_.find_local_pool(cp0, src.pool_id) && bindings_.find_local_pool(cp0, dst.pool_id)) {
+                        continue;
+                    }
+                }
                 rank_draft.transfers.push_back(
                     {lease->migration_id(), *src_local, src.page_id, *dst_local, dst.page_id});
                 dispatched = true;

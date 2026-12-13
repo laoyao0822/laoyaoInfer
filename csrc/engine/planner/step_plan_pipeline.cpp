@@ -65,6 +65,7 @@ std::vector<ExecutionPlan> StepPlanPipeline::freeze(StepPlanDraft&& draft) {
             .transfers = std::move(rank_draft.transfers),
             .graph_meta = frozen_kind == ExecutionKind::Cleanup ? std::nullopt : rank_draft.graph_meta,
             .ep_meta = frozen_kind == ExecutionKind::Cleanup ? std::nullopt : rank_draft.ep_meta,
+            .cp_meta = frozen_kind == ExecutionKind::Cleanup ? std::nullopt : rank_draft.cp_meta,
         };
         for (auto& req : rank_draft.requests) {
             if (req.is_new) {

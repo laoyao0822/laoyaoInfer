@@ -8,10 +8,14 @@
 namespace laoyao::infer::detail {
 
 KVPoolMap KVPoolMap::build(std::size_t group_count, std::size_t pool_count,
-                           std::vector<std::vector<PoolId>> group_pools, std::span<const PoolMeta> pool_metas) {
+                           std::vector<std::vector<PoolId>> group_pools, std::span<const PoolMeta> pool_metas,
+                           std::vector<bool> group_striped) {
     KVPoolMap map;
     if (!pool_metas.empty() && pool_metas.size() != pool_count) {
         throw std::invalid_argument("KV pool_metas count must match pool_sizes count");
+    }
+    if (!group_striped.empty() && group_striped.size() != group_count) {
+        throw std::invalid_argument("KV group_striped count must match group_count");
     }
     if (pool_count == 0) {
         if (!group_pools.empty()) throw std::invalid_argument("KV group pools require physical pools");
@@ -57,6 +61,7 @@ KVPoolMap KVPoolMap::build(std::size_t group_count, std::size_t pool_count,
         }
     }
     map.group_pools_ = std::move(group_pools);
+    map.group_striped_ = group_striped.empty() ? std::vector<bool>(group_count, false) : std::move(group_striped);
     return map;
 }
 

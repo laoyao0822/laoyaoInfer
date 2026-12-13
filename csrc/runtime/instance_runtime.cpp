@@ -1,5 +1,6 @@
 #include "runtime/instance_runtime.h"
 
+#include "engine/planner/cp_planner.h"
 #include "engine/planner/cuda_graph_planner.h"
 #include "engine/planner/ep_meta_planner.h"
 #include "engine/planner/kv_delta_planner.h"
@@ -16,13 +17,6 @@
 namespace laoyao::infer {
 namespace {
 
-void validate_runtime_parallel(const ParallelArgs& parallel) {
-    validate_parallel_args(parallel);
-    if (parallel.dp_size > 1 && parallel.lockstep_group_size() <= 1) {
-        throw std::invalid_argument("multi-DP requires ep_size > 1 or cross-DP kda_tp_size > tp_size");
-    }
-}
-
 Engine::PlannerFactory resolve_planner_factory(const ServerArgs& args, Engine::PlannerFactory custom) {
     validate_cuda_graph_args(args.engine, args.scheduler.max_batch_size);
     const auto decode_tokens_per_req = 1 + args.engine.num_speculative_tokens;
@@ -35,6 +29,9 @@ Engine::PlannerFactory resolve_planner_factory(const ServerArgs& args, Engine::P
     return [enable_cg, sizes = std::move(sizes), decode_tokens_per_req](const ParallelTopology& topo,
                                                                         PoolBindingTable bindings) {
         std::vector<std::unique_ptr<StepPlanner>> planners;
+        if (topo.args().cp_size > 1) {
+            planners.push_back(std::make_unique<CpPlanner>());
+        }
         planners.push_back(std::make_unique<KvDeltaPlanner>(bindings));
         planners.push_back(std::make_unique<KvTransferPlanner>(std::move(bindings)));
         if (enable_cg) {
@@ -63,7 +60,7 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, KVManager* kv_manager)
       server_(io_),
       monitor_(args_.parallel.dp_size, args_.monitor.enable_metrics),
       kv_manager_(kv_manager) {
-    validate_runtime_parallel(args_.parallel);
+    validate_runtime_topology(args_);
     validate_kv_manager_args(args_.kv_manager);
     validate_kv_transfer_args(args_.kv_transfer);
     SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
@@ -81,7 +78,7 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, std::unique_ptr<WorkerChannel>
       engine_(std::make_unique<Engine>(ParallelTopology(args_.parallel), std::move(worker_channel),
                                        std::move(cache_namespace),
                                        resolve_planner_factory(args_, std::move(planner_factory)), &monitor_)) {
-    validate_runtime_parallel(args_.parallel);
+    validate_runtime_topology(args_);
     validate_kv_manager_args(args_.kv_manager);
     validate_kv_transfer_args(args_.kv_transfer);
     engine_->set_wakeup([this] {
@@ -264,7 +261,11 @@ bool InstanceRuntime::drive_once() {
 
 void InstanceRuntime::sync_monitor() {
     if (scheduler_) monitor_.update_scheduler_load(scheduler_->load());
-    if (kv_manager_) monitor_.update_kv_load(kv_manager_->capacities(/*include_reclaimable=*/true), kv_manager_->pool_metas());
+    if (kv_manager_) {
+        const auto striped_groups = kv_manager_->striped_pool_groups();
+        monitor_.update_kv_load(kv_manager_->capacities(/*include_reclaimable=*/true), kv_manager_->pool_metas(),
+                                striped_groups);
+    }
     if (engine_) monitor_.update_engine_load(engine_->healthy(), engine_->in_flight_count());
     monitor_.publish();
 }

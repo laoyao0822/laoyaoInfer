@@ -1,5 +1,6 @@
 #include "engine/engine.h"
 
+#include "engine/planner/cp_planner.h"
 #include "engine/planner/ep_meta_planner.h"
 #include "engine/planner/kv_delta_planner.h"
 #include "engine/planner/kv_transfer_planner.h"
@@ -38,6 +39,9 @@ KVLayout Engine::start() {
     if (planner_factory_) {
         planners = planner_factory_(topology_, std::move(built.bindings));
     } else {
+        if (topology_.args().cp_size > 1) {
+            planners.push_back(std::make_unique<CpPlanner>());
+        }
         planners.push_back(std::make_unique<KvDeltaPlanner>(built.bindings));
         planners.push_back(std::make_unique<KvTransferPlanner>(std::move(built.bindings)));
         if (topology_.lockstep_group_size() > 1) {

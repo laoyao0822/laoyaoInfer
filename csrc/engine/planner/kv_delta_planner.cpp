@@ -17,7 +17,8 @@ std::optional<PageId> find_pool_page(std::span<const PhysicalPage> pages, PoolId
     return std::nullopt;
 }
 
-std::vector<PageId> collect_slot_pages(const GroupKV& group_kv, PoolId pool_id, std::size_t begin, std::size_t end) {
+std::vector<PageId> collect_slot_pages(const GroupKV& group_kv, PoolId pool_id, std::size_t begin, std::size_t end,
+                                       bool allow_missing = false) {
     std::vector<PageId> pages;
     if (end <= begin) return pages;
     pages.reserve(end - begin);
@@ -25,7 +26,10 @@ std::vector<PageId> collect_slot_pages(const GroupKV& group_kv, PoolId pool_id, 
         const auto slot_pages = group_kv.slot(idx);
         if (slot_pages.empty()) continue;
         const auto page = find_pool_page(slot_pages, pool_id);
-        if (!page) throw std::logic_error("missing physical page for bound global_pool_id");
+        if (!page) {
+            if (allow_missing) continue;
+            throw std::logic_error("missing physical page for bound global_pool_id");
+        }
         pages.push_back(*page);
     }
     return pages;
@@ -82,7 +86,7 @@ std::optional<GroupSlotDelta> KvDeltaPlanner::diff_group(const RankGroupBinding&
     switch (binding.kind) {
     case CacheGroupKind::Full: {
         const auto start = is_new ? base : std::max(base, cursor.synced_end);
-        auto pages = collect_slot_pages(group_kv, binding.global_pool_id, start, end);
+        auto pages = collect_slot_pages(group_kv, binding.global_pool_id, start, end, binding.striped);
         cursor = {base, end, std::nullopt, std::nullopt};
         if (pages.empty()) return std::nullopt;
         return GroupSlotDelta{binding.local_group_id, binding.local_pool_id, FullSlotDelta{std::move(pages)}};

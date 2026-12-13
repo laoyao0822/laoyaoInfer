@@ -203,6 +203,12 @@ class EpStepMeta:
 
 
 @dataclass
+class CpStepMeta:
+    active_cp_size: int = 1
+    padded_local_tokens: int = 0
+
+
+@dataclass
 class ExecutionPlan:
     step_id: int = 0
     rank: int = 0
@@ -213,6 +219,7 @@ class ExecutionPlan:
     transfers: list[KVTransferOp] = field(default_factory=list)
     graph_meta: Optional[GraphStepMeta] = None
     ep_meta: Optional[EpStepMeta] = None
+    cp_meta: Optional[CpStepMeta] = None
 
 
 @dataclass
@@ -539,9 +546,12 @@ def decode_execution_plan(payload: bytes | memoryview) -> ExecutionPlan:
     ep_meta: Optional[EpStepMeta] = (
         EpStepMeta(padded_tokens=r.u64(), is_decode=r.flag()) if r.flag() else None
     )
+    cp_meta: Optional[CpStepMeta] = (
+        CpStepMeta(active_cp_size=r.u32(), padded_local_tokens=r.u64()) if r.flag() else None
+    )
     r.expect_eof()
     return ExecutionPlan(
-        step_id, rank, kind, new_requests, cached_requests, finished_ids, transfers, graph_meta, ep_meta
+        step_id, rank, kind, new_requests, cached_requests, finished_ids, transfers, graph_meta, ep_meta, cp_meta
     )
 
 

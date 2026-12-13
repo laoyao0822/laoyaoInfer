@@ -74,7 +74,7 @@ class DraftSwaAttnBackend(AttentionBackend, PagedBlockTableMixin):
         block_offset = safe_pos % self.page_size
         phys_block = block_table[row_indices, logical_block]
         slots = (phys_block * self.page_size + block_offset).to(torch.int32)
-        return torch.where(valid_mask, slots, -1).contiguous()
+        return torch.where(valid_mask & (phys_block > 0), slots, -1).contiguous()
 
     def prepare_metadata(self, batch: StepBatch) -> Any:
         raise RuntimeError("DraftSwaAttnBackend is driven directly by DSparkSpeculator")

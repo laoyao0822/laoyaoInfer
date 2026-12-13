@@ -35,7 +35,8 @@ public:
 
     // 以下写方法与 Observer 回调均仅在控制线程调用：无锁更新 working_，再由 publish() 对外发布。
     void update_scheduler_load(const SchedulerLoad& load);
-    void update_kv_load(std::span<const PoolCapacity> capacities, std::span<const PoolMeta> pool_metas);
+    void update_kv_load(std::span<const PoolCapacity> capacities, std::span<const PoolMeta> pool_metas,
+                        std::span<const std::vector<PoolId>> striped_groups = {});
     void update_engine_load(bool healthy, std::size_t in_flight_steps);
     void publish();
 

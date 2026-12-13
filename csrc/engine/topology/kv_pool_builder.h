@@ -20,6 +20,7 @@ struct RankGroupBinding {
     PoolId local_pool_id = 0;
     CacheGroupKind kind = CacheGroupKind::Full;
     PoolTier tier = PoolTier::DeviceHBM;
+    bool striped = false;
 
     bool operator==(const RankGroupBinding&) const = default;
 };

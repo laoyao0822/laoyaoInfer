@@ -17,7 +17,9 @@ public:
     // 登记已就绪的前缀或异步生产资源，返回是否接管及需释放的旧快照。
     [[nodiscard]] PrefixApplyResult apply_prefix(std::size_t end, std::span<const PhysicalPage> pages,
                                                  std::size_t page_size);
-    // 统计从 confirmed_tokens 推进到 target_tokens 仍需新分配的槽位数。
+    // 统计从 confirmed_tokens 推进到 target_tokens 仍需新分配的逻辑页号列表与数量。
+    [[nodiscard]] std::vector<std::size_t> missing_slot_indices(std::size_t confirmed_tokens, std::size_t target_tokens,
+                                                                std::size_t page_size) const;
     [[nodiscard]] std::size_t missing_slots(std::size_t confirmed_tokens, std::size_t target_tokens,
                                             std::size_t page_size) const;
     // 将新分配的独占物理页按序填入当前缺口槽位。

@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
             std::clog << " model=" << args.engine.model_path << " dp=" << args.parallel.dp_size
                       << " tp=" << args.parallel.tp_size << " ep=" << args.parallel.ep_size
                       << " kda_tp=" << args.parallel.resolved_kda_tp_size();
+            if (args.parallel.cp_size > 1) std::clog << " cp=" << args.parallel.cp_size;
             if (args.engine.kv_cache_dtype != "auto") std::clog << " kv=" << args.engine.kv_cache_dtype;
             if (args.engine.indexer_kv_dtype != "auto") std::clog << " idx=" << args.engine.indexer_kv_dtype;
             if (args.engine.linear_state_dtype != "auto") std::clog << " state=" << args.engine.linear_state_dtype;

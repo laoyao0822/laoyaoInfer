@@ -138,6 +138,19 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dp_size=3", "--ep_size=1", "--kda_tp_size=3"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dp_size=4", "--tp_size=2", "--ep_size=4", "--kda_tp_size=1"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dp_size=4", "--tp_size=1", "--ep_size=4", "--kda_tp_size=6"}); }));
+    // PCP (Prefill Context Parallelism) 配置校验与 fail-fast。
+    const auto pcp8 = parse({"infer", "--role=prefill", "--dp_size=1", "--cp_size=8", "--tp_size=1", "--ep_size=8"});
+    CHECK(pcp8.parallel.cp_size == 8 && pcp8.parallel.resolved_kda_tp_size() == 8 &&
+          pcp8.parallel.lockstep_group_size() == 8);
+    const auto pcp4_no_ep = parse({"infer", "--role=prefill", "--dp_size=1", "--cp_size=4", "--tp_size=1", "--ep_size=1"});
+    CHECK(pcp4_no_ep.parallel.resolved_kda_tp_size() == 4 && pcp4_no_ep.parallel.lockstep_group_size() == 4);
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role=decode", "--cp_size=2"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role=hybrid", "--cp_size=2"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role=prefill", "--cp_size=2", "--tp_size=2"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role=prefill", "--cp_size=2", "--pp_size=2"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role=prefill", "--cp_size=16"}); }));
+    CHECK(rejects<std::invalid_argument>(
+        [] { parse({"infer", "--role=prefill", "--cp_size=2", "--enable_cuda_graph=true"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--page_size=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--gpu_memory_utilization=1.5"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--gpu_memory_utilization=0"}); }));

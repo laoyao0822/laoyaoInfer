@@ -79,7 +79,8 @@ void TieredMigrator::commit_promotions(RequestKV& req, std::span<const PromoteSl
 
     for (std::size_t i = 0; i < slots.size(); ++i) {
         const auto& ps = slots[i];
-        SlotPages dst_pages = reserver_.acquire_slot(per_group_pools[ps.group_id], reservation);
+        SlotPages dst_pages = reserver_.acquire_slot(
+            reserver_.slot_pools(ps.group_id, per_group_pools[ps.group_id], ps.page_idx), reservation);
         std::vector<PhysicalPage> dst_copy(dst_pages.begin(), dst_pages.end());
         // Promote 租约与 RequestKV 各自独立持有目标 HBM 页引用（零额外显存），保证跨步异步回执在请求提前退场时仍保活。
         reserver_.acquire_pages(dst_copy);

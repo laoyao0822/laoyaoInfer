@@ -23,7 +23,7 @@ flowchart TD
 ```
 
 - **租约归属**：已就绪资源的 `PrefixPin` 由 `KVManager` 在 `RequestKV` 中托管，随裁剪或 `exchange(..., released)` 自动归还；登记异步或共享生产目标（`targets`）时外部持有 `PendingKV`；实例内部 L1↔L2 水位迁址时外部持有 `MigrationLease` 作为在途搬运与 RAII 回滚凭证。[请求账本](request-kv.md) · [前缀保护](prefix-pin.md) · [待发布租约](pending-kv.md) · [迁址租约](migration-lease.md)
-- **内部协作者拆解（高内聚、按需装配）**：`KVManager` 门面仅管请求账本与 6 个对外入口编排，内部拆分为两块独立组件——[PoolReserver](../../../csrc/kv_manager/pool_reserver.h) 统一承接多池目标解析、淘汰兜底原子预留与物理页批量增减引用；[TieredMigrator](../../../csrc/kv_manager/tiered_migrator.h) 专管 L1↔L2 双向迁址（Demote / Drop / Promote / 结算），仅在 `KVLayout` 含 `HostDRAM` 池时实例化，未开启 L2 时为 `nullopt` 零开销跳过。
+- **内部协作者拆解（高内聚、按需装配）**：`KVManager` 门面仅管请求账本与 6 个对外入口编排，内部拆分为两块独立组件——[PoolReserver](../../../csrc/kv_manager/pool_reserver.h) 统一承接多池目标解析（含拓扑无关的 `KVLayout::group_striped` 条带轮询 `pools[idx % N]`，见 [PCP 设计](../worker/pcp.md)）、淘汰兜底原子预留与物理页批量增减引用；[TieredMigrator](../../../csrc/kv_manager/tiered_migrator.h) 专管 L1↔L2 双向迁址（Demote / Drop / Promote / 结算），仅在 `KVLayout` 含 `HostDRAM` 池时实例化，未开启 L2 时为 `nullopt` 零开销跳过。
 
 ## 对外 6 个接口
 

@@ -354,6 +354,11 @@ std::vector<std::uint8_t> encode_execution_plan(const ExecutionPlan& plan) {
         w.u64(plan.ep_meta->padded_tokens);
         w.flag(plan.ep_meta->is_decode);
     }
+    w.flag(plan.cp_meta.has_value());
+    if (plan.cp_meta) {
+        w.u32(static_cast<std::uint32_t>(plan.cp_meta->active_cp_size));
+        w.u64(plan.cp_meta->padded_local_tokens);
+    }
     return w.finish();
 }
 
@@ -581,6 +586,11 @@ ExecutionPlan decode_execution_plan(std::span<const std::uint8_t> payload) {
         const auto padded_tokens = static_cast<std::size_t>(r.u64());
         const auto is_decode = r.flag();
         plan.ep_meta = EpStepMeta{.padded_tokens = padded_tokens, .is_decode = is_decode};
+    }
+    if (r.flag()) {
+        const auto active_cp_size = r.u32();
+        const auto padded_local_tokens = static_cast<std::size_t>(r.u64());
+        plan.cp_meta = CpStepMeta{.active_cp_size = active_cp_size, .padded_local_tokens = padded_local_tokens};
     }
     r.expect_eof();
     return plan;

@@ -39,6 +39,7 @@ struct RankPlanDraft {
     std::vector<KVTransferOp> transfers = {};
     std::optional<GraphStepMeta> graph_meta = std::nullopt;
     std::optional<EpStepMeta> ep_meta = std::nullopt;
+    std::optional<CpStepMeta> cp_meta = std::nullopt;
 };
 
 // 单步全实例草稿：贯穿 StepPlanPipeline，连接各可选 StepPlanner 与最终 ExecutionPlan。

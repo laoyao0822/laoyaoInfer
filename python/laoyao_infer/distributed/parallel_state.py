@@ -29,6 +29,9 @@ class ParallelState:
     kda_tp_rank: int = 0
     tp_group: Optional[dist.ProcessGroup] = None
     tp_ranks: tuple[int, ...] = (0,)
+    cp_group: Optional[dist.ProcessGroup] = None
+    cp_ranks: tuple[int, ...] = (0,)
+    cp_comm_buf: Optional[Any] = None
     ep_group: Optional[dist.ProcessGroup] = None
     ep_ranks: tuple[int, ...] = (0,)
     ep_comm_buf: Optional[Any] = None
@@ -46,7 +49,7 @@ class ParallelState:
 
     @property
     def kda_dp_windows(self) -> int:
-        return self.kda_tp_size // self.tp_size
+        return max(1, self.kda_tp_size // (self.cp_size * self.tp_size))
 
     @property
     def lockstep_group_size(self) -> int:
@@ -79,6 +82,9 @@ class ParallelState:
 
     def bind_kda_comm_buffer(self, comm_buf: Optional[Any]) -> None:
         self.kda_comm_buf = comm_buf
+
+    def bind_cp_comm_buffer(self, comm_buf: Optional[Any]) -> None:
+        self.cp_comm_buf = comm_buf
 
     @staticmethod
     def _lamport_op(
@@ -156,6 +162,54 @@ class ParallelState:
     def kda_all_gather_int32(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
         return self._lamport_ag_int32(tensor, self.kda_comm_buf, self.kda_tp_size, "kda_all_gather_int32", out=out)
 
+    def cp_all_gather(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """AllGather along dim 0 across CP ranks: uses Lamport for 16B-aligned float activations, NCCL otherwise."""
+        if self.cp_size == 1:
+            if out is not None:
+                out.copy_(tensor)
+                return out
+            return tensor
+        src = tensor.contiguous()
+        use_lamport = (
+            self.cp_comm_buf is not None
+            and src.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and (src.nbytes % 16) == 0
+            and (src.numel() == 0 or (src.data_ptr() & 15) == 0)
+            and (out is None or (out.is_contiguous() and (out.numel() == 0 or (out.data_ptr() & 15) == 0)))
+        )
+        if use_lamport:
+            return laoyao_ops.lamport_all_gather(src, self.cp_comm_buf, out=out)
+        out_shape = (self.cp_size * src.shape[0], *src.shape[1:])
+        out_buf = torch.empty(out_shape, dtype=src.dtype, device=src.device) if out is None else out
+        if src.numel() > 0:
+            dist.all_gather_single(out_buf, src, group=self.cp_group)
+        return out_buf
+
+    def cp_reduce_scatter(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """ReduceScatter(SUM) along dim 0 across CP ranks: Lamport when 16B-aligned float, NCCL otherwise."""
+        if self.cp_size == 1:
+            if out is not None:
+                out.copy_(tensor)
+                return out
+            return tensor
+        src = tensor.contiguous()
+        shard_nbytes = src.nbytes // self.cp_size
+        use_lamport = (
+            self.cp_comm_buf is not None
+            and src.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and (src.shape[0] % self.cp_size) == 0
+            and (shard_nbytes % 16) == 0
+            and (src.numel() == 0 or (src.data_ptr() & 15) == 0)
+            and (out is None or (out.is_contiguous() and (out.numel() == 0 or (out.data_ptr() & 15) == 0)))
+        )
+        if use_lamport:
+            return laoyao_ops.lamport_reduce_scatter(src, self.cp_comm_buf, out=out)
+        out_shape = (src.shape[0] // self.cp_size, *src.shape[1:])
+        out_buf = torch.empty(out_shape, dtype=src.dtype, device=src.device) if out is None else out
+        if src.numel() > 0:
+            dist.reduce_scatter_tensor(out_buf, src, op=dist.ReduceOp.SUM, group=self.cp_group)
+        return out_buf
+
     def ep_token_slice(
         self,
         t_dp: int,
@@ -189,11 +243,12 @@ class ParallelState:
         return chunk_len, lo, hi, valid_len, is_padding
 
     def destroy(self) -> None:
-        bufs = [b for b in (self.ep_comm_buf, self.kda_comm_buf) if b is not None]
+        bufs = [b for b in (self.ep_comm_buf, self.kda_comm_buf, self.cp_comm_buf) if b is not None]
         if bufs:
             torch.cuda.synchronize(bufs[0].device)
         self.ep_comm_buf = None
         self.kda_comm_buf = None
+        self.cp_comm_buf = None
         if self.is_distributed and dist.is_initialized():
             dist.destroy_process_group()
 
@@ -225,27 +280,32 @@ def init_parallel_state(
         )
     if ep_size < 1:
         raise ValueError(f"ep_size must be positive, got {ep_size}")
+    if cp_size < 1:
+        raise ValueError(f"cp_size must be positive, got {cp_size}")
+    if cp_size > 8:
+        raise ValueError(f"single-node NVLink CP requires cp_size <= 8, got {cp_size}")
     if kda_tp_size < 0:
         raise ValueError(f"kda_tp_size must be non-negative, got {kda_tp_size}")
-    stage_size = dp_size * tp_size
+    cp_tp = cp_size * tp_size
+    stage_size = dp_size * cp_tp
     if ep_size > 1:
         if ep_size > 8:
             raise ValueError(f"single-node NVLink EP requires ep_size <= 8, got {ep_size}")
         if stage_size % ep_size != 0 or ep_size % tp_size != 0:
             raise ValueError(
-                f"ep_size ({ep_size}) must divide dp_size*tp_size ({stage_size}) "
+                f"ep_size ({ep_size}) must divide dp_size*cp_size*tp_size ({stage_size}) "
                 f"and be divisible by tp_size ({tp_size})"
             )
 
-    resolved_kda_tp = kda_tp_size if kda_tp_size > 0 else max(tp_size, ep_size)
+    resolved_kda_tp = kda_tp_size if kda_tp_size > 0 else max(tp_size, ep_size, cp_tp)
     if resolved_kda_tp < tp_size or (resolved_kda_tp % tp_size) != 0 or (stage_size % resolved_kda_tp) != 0:
         raise ValueError(
             f"kda_tp_size ({resolved_kda_tp}) must be divisible by tp_size ({tp_size}) "
-            f"and divide dp_size*tp_size ({stage_size})"
+            f"and divide dp_size*cp_size*tp_size ({stage_size})"
         )
     if resolved_kda_tp > tp_size:
         if resolved_kda_tp > 8 or (resolved_kda_tp % 2) != 0:
-            raise ValueError(f"cross-DP kda_tp_size must be in {{2, 4, 6, 8}}, got {resolved_kda_tp}")
+            raise ValueError(f"cross-rank kda_tp_size must be in {{2, 4, 6, 8}}, got {resolved_kda_tp}")
         if ep_size > 1 and (ep_size % resolved_kda_tp) != 0 and (resolved_kda_tp % ep_size) != 0:
             raise ValueError(
                 f"kda_tp_size ({resolved_kda_tp}) and ep_size ({ep_size}) must be mutually divisible"
@@ -264,9 +324,17 @@ def init_parallel_state(
     def _rank_of(d: int, p: int, c: int, t: int) -> int:
         return ((d * pp_size + p) * cp_size + c) * tp_size + t
 
-    stage_idx = dp_rank * tp_size + tp_rank
+    def _stage_rank(p: int, idx: int) -> int:
+        d = idx // cp_tp
+        rem = idx % cp_tp
+        return _rank_of(d, p, rem // tp_size, rem % tp_size)
+
+    stage_idx = (dp_rank * cp_size + cp_rank) * tp_size + tp_rank
     tp_group = None
     tp_ranks = tuple(_rank_of(dp_rank, pp_rank, cp_rank, t) for t in range(tp_size))
+
+    cp_group = None
+    cp_ranks = tuple(_rank_of(dp_rank, pp_rank, c, tp_rank) for c in range(cp_size))
 
     ep_group = None
     ep_rank = 0
@@ -274,17 +342,12 @@ def init_parallel_state(
     if ep_size > 1:
         ep_base = (stage_idx // ep_size) * ep_size
         ep_rank = stage_idx % ep_size
-        ep_ranks = tuple(
-            _rank_of((ep_base + i) // tp_size, pp_rank, cp_rank, (ep_base + i) % tp_size) for i in range(ep_size)
-        )
+        ep_ranks = tuple(_stage_rank(pp_rank, ep_base + i) for i in range(ep_size))
 
     kda_tp_group = None
     kda_tp_rank = stage_idx % resolved_kda_tp
     kda_base = (stage_idx // resolved_kda_tp) * resolved_kda_tp
-    kda_tp_ranks = tuple(
-        _rank_of((kda_base + i) // tp_size, pp_rank, cp_rank, (kda_base + i) % tp_size)
-        for i in range(resolved_kda_tp)
-    )
+    kda_tp_ranks = tuple(_stage_rank(pp_rank, kda_base + i) for i in range(resolved_kda_tp))
 
     if world_size > 1:
         if master_addr is not None:
@@ -302,25 +365,36 @@ def init_parallel_state(
                 world_size=world_size,
                 device_id=torch.device("cuda", device_idx),
             )
-        # 所有 rank 必须按完全一致的顺序创建 TP / EP / KDA-TP 子通信组，避免 NCCL 初始化死锁。
+
+        # 所有 rank 必须按完全一致的顺序创建 TP / CP / EP / KDA-TP 子通信组，避免 NCCL 初始化死锁。
         def _new_stage_subgroups(group_size: int) -> Optional[dist.ProcessGroup]:
             mine: Optional[dist.ProcessGroup] = None
             for p in range(pp_size):
-                for c in range(cp_size):
-                    for base in range(0, stage_size, group_size):
-                        group_ranks = [
-                            _rank_of((base + i) // tp_size, p, c, (base + i) % tp_size) for i in range(group_size)
-                        ]
-                        grp = dist.new_group(ranks=group_ranks)
-                        if p == pp_rank and c == cp_rank and rank in group_ranks:
-                            mine = grp
+                for base in range(0, stage_size, group_size):
+                    group_ranks = [_stage_rank(p, base + i) for i in range(group_size)]
+                    grp = dist.new_group(ranks=group_ranks)
+                    if p == pp_rank and rank in group_ranks:
+                        mine = grp
             return mine
 
         tp_group = _new_stage_subgroups(tp_size)
+        if cp_size > 1:
+            for d in range(dp_size):
+                for p in range(pp_size):
+                    for t in range(tp_size):
+                        group_ranks = [_rank_of(d, p, c, t) for c in range(cp_size)]
+                        grp = dist.new_group(ranks=group_ranks)
+                        if d == dp_rank and p == pp_rank and t == tp_rank:
+                            cp_group = grp
         if ep_size > 1:
-            ep_group = _new_stage_subgroups(ep_size)
+            if cp_size > 1 and tp_size == 1 and ep_size == cp_size:
+                ep_group = cp_group
+            else:
+                ep_group = _new_stage_subgroups(ep_size)
         if resolved_kda_tp == tp_size:
             kda_tp_group = tp_group
+        elif cp_size > 1 and tp_size == 1 and resolved_kda_tp == cp_size:
+            kda_tp_group = cp_group
         elif resolved_kda_tp == ep_size:
             kda_tp_group = ep_group
         else:
@@ -343,6 +417,8 @@ def init_parallel_state(
         kda_tp_rank=kda_tp_rank,
         tp_group=tp_group,
         tp_ranks=tp_ranks,
+        cp_group=cp_group,
+        cp_ranks=cp_ranks,
         ep_group=ep_group,
         ep_ranks=ep_ranks,
         kda_tp_group=kda_tp_group,

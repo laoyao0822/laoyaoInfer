@@ -33,7 +33,8 @@ void InstanceMonitor::update_scheduler_load(const SchedulerLoad& load) {
     }
 }
 
-void InstanceMonitor::update_kv_load(std::span<const PoolCapacity> capacities, std::span<const PoolMeta> pool_metas) {
+void InstanceMonitor::update_kv_load(std::span<const PoolCapacity> capacities, std::span<const PoolMeta> pool_metas,
+                                     std::span<const std::vector<PoolId>> striped_groups) {
     const auto dp_count = working_load_.domains.size();
     for (auto& d : working_load_.domains) {
         d.hbm_free_pages = 0;
@@ -42,8 +43,43 @@ void InstanceMonitor::update_kv_load(std::span<const PoolCapacity> capacities, s
     std::size_t dram_free = 0;
     std::size_t dram_total = 0;
 
+    auto consider_domain = [&](std::size_t dp, std::size_t avail, std::size_t total) {
+        auto& dom = working_load_.domains[dp];
+        // 同一 DP 域若含多个 HBM 池（如 KDA 槽池 + MLA 页池），按最高使用率选真实瓶颈池；
+        // 使用率相同时优先容量更大的池，避免空闲期小槽池数量掩盖页池容量。
+        const double cand_used = total == 0 ? 0.0 : 1.0 - static_cast<double>(avail) / static_cast<double>(total);
+        const double cur_used = dom.hbm_used_ratio();
+        constexpr double kEps = 1e-12;
+        if (dom.hbm_total_pages == 0 || cand_used > cur_used + kEps ||
+            (std::abs(cand_used - cur_used) <= kEps && total > dom.hbm_total_pages)) {
+            dom.hbm_free_pages = avail;
+            dom.hbm_total_pages = total;
+        }
+    };
+
     const auto pool_count = std::min(capacities.size(), pool_metas.size());
+    std::vector<bool> in_striped(pool_count, false);
+    for (const auto& group : striped_groups) {
+        std::vector<std::size_t> dom_avail(dp_count, 0);
+        std::vector<std::size_t> dom_total(dp_count, 0);
+        for (const PoolId p : group) {
+            if (p >= pool_count) continue;
+            const auto& meta = pool_metas[p];
+            if (meta.tier != PoolTier::DeviceHBM || meta.domain_id >= dp_count) continue;
+            in_striped[p] = true;
+            const auto dp_end = std::min(dp_count, meta.domain_id + std::max<std::size_t>(1, meta.domain_count));
+            for (std::size_t dp = meta.domain_id; dp < dp_end; ++dp) {
+                dom_avail[dp] += capacities[p].available();
+                dom_total[dp] += capacities[p].total;
+            }
+        }
+        for (std::size_t dp = 0; dp < dp_count; ++dp) {
+            if (dom_total[dp] > 0) consider_domain(dp, dom_avail[dp], dom_total[dp]);
+        }
+    }
+
     for (std::size_t p = 0; p < pool_count; ++p) {
+        if (in_striped[p]) continue;
         const auto& cap = capacities[p];
         const auto& meta = pool_metas[p];
         const auto avail = cap.available();
@@ -54,19 +90,8 @@ void InstanceMonitor::update_kv_load(std::span<const PoolCapacity> capacities, s
         }
         if (meta.domain_id >= dp_count) continue;
         const auto dp_end = std::min(dp_count, meta.domain_id + std::max<std::size_t>(1, meta.domain_count));
-        const double cand_used =
-            cap.total == 0 ? 0.0 : 1.0 - static_cast<double>(avail) / static_cast<double>(cap.total);
-        constexpr double kEps = 1e-12;
         for (std::size_t dp = meta.domain_id; dp < dp_end; ++dp) {
-            auto& dom = working_load_.domains[dp];
-            // 同一 DP 域若含多个 HBM 池（如 KDA 槽池 + MLA 页池），按最高使用率选真实瓶颈池；
-            // 使用率相同时优先容量更大的池，避免空闲期小槽池数量掩盖页池容量。
-            const double cur_used = dom.hbm_used_ratio();
-            if (dom.hbm_total_pages == 0 || cand_used > cur_used + kEps ||
-                (std::abs(cand_used - cur_used) <= kEps && cap.total > dom.hbm_total_pages)) {
-                dom.hbm_free_pages = avail;
-                dom.hbm_total_pages = cap.total;
-            }
+            consider_domain(dp, avail, cap.total);
         }
     }
     working_load_.dram_free_pages = dram_free;

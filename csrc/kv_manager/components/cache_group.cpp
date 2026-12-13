@@ -8,6 +8,13 @@ PrefixApplyResult GroupKV::apply_prefix(std::size_t end, std::span<const Physica
     return std::visit([&](auto& state) { return state.apply_prefix(end, pages, page_size); }, state_);
 }
 
+std::vector<std::size_t> GroupKV::missing_slot_indices(std::size_t confirmed_tokens, std::size_t target_tokens,
+                                                       std::size_t page_size) const {
+    return std::visit(
+        [&](const auto& state) { return state.missing_slot_indices(confirmed_tokens, target_tokens, page_size); },
+        state_);
+}
+
 std::size_t GroupKV::missing_slots(std::size_t confirmed_tokens, std::size_t target_tokens,
                                    std::size_t page_size) const {
     return std::visit([&](const auto& state) { return state.missing_slots(confirmed_tokens, target_tokens, page_size); },

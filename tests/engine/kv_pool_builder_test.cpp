@@ -364,6 +364,73 @@ void cross_dp_shard_size_global_pool_and_prefix_reuse() {
     CHECK(r_a->groups[0].slot(0)[0].page_id != r_b->groups[0].slot(0)[0].page_id);
 }
 
+void pcp_striped_full_kda_and_swa_layout() {
+    const ParallelTopology topo({.tp_size = 1, .pp_size = 1, .cp_size = 8, .dp_size = 1, .ep_size = 8});
+    CHECK(topo.world_size() == 8 && topo.resolved_kda_tp_size() == 8 && topo.lockstep_group_size() == 8);
+    CHECK(topo.ep_group_of(0) == (std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+    CHECK(topo.ep_group_of(5) == (std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+
+    const std::vector<CacheGroupSpec> groups{
+        {.kind = CacheGroupKind::Full},
+        {.kind = CacheGroupKind::LinearState, .checkpoint_interval = 16},
+        {.kind = CacheGroupKind::Swa, .window_tokens = 32},
+    };
+    std::vector<WorkerSpec> specs;
+    for (std::size_t r = 0; r < 8; ++r) {
+        specs.push_back(WorkerSpec{
+            .rank = r,
+            .page_size = 16,
+            .groups = groups,
+            .pools = {
+                {0, 100 + r, {0}, PoolTier::DeviceHBM, true, 4096, 1},
+                {1, 64 + r, {1}, PoolTier::DeviceHBM, false, 8192, 8},
+                {2, 32 + r, {2}, PoolTier::DeviceHBM, false, 2048, 1},
+            },
+        });
+    }
+    const auto built = KVPoolBuilder::build(topo, "pcp-k31p", specs);
+    // Group 0 (Full) 8 个有序条带 HBM 池，Group 1 (KDA) 1 个全局池 (shard_size=8)，Group 2 (SWA) 1 个共享池。
+    CHECK(built.kv_layout.group_striped == (std::vector<bool>{true, false, false}));
+    CHECK(built.kv_layout.group_pools[0].size() == 8);
+    CHECK(built.kv_layout.group_pools[1].size() == 1);
+    CHECK(built.kv_layout.group_pools[2].size() == 1);
+    CHECK(built.kv_layout.pool_sizes.size() == 10);
+    for (const PoolId p : built.kv_layout.group_pools[0]) CHECK(built.kv_layout.pool_sizes[p] == 100);
+    const PoolId kda_p = built.kv_layout.group_pools[1][0];
+    const PoolId swa_p = built.kv_layout.group_pools[2][0];
+    CHECK(built.kv_layout.pool_sizes[kda_p] == 64 && built.kv_layout.pool_metas[kda_p].shard_size == 8);
+    CHECK(built.kv_layout.pool_sizes[swa_p] == 32 && built.kv_layout.pool_metas[swa_p].shard_size == 1);
+
+    for (std::size_t cp = 0; cp < 8; ++cp) {
+        CHECK(built.bindings.by_rank[cp].size() == 3);
+        CHECK(built.bindings.by_rank[cp][0].striped);
+        CHECK(built.bindings.by_rank[cp][0].global_pool_id == built.kv_layout.group_pools[0][cp]);
+        CHECK(!built.bindings.by_rank[cp][1].striped && built.bindings.by_rank[cp][1].global_pool_id == kda_p);
+        CHECK(!built.bindings.by_rank[cp][2].striped && built.bindings.by_rank[cp][2].global_pool_id == swa_p);
+    }
+
+    // 分块 Prefill [0, 80) -> [80, 160) 发布 80 与 160 两处 KDA 快照，验证单页（5 页条带）与全长前缀命中。
+    KVManager kv(built.kv_layout);
+    std::vector<std::int32_t> tok(160);
+    for (std::size_t i = 0; i < tok.size(); ++i) tok[i] = static_cast<std::int32_t>(i + 1);
+    (void)kv.exchange(std::array{KVManager::Request{"r1", tok}});
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{.request_id = "r1", .begin = 0, .end = 80, .is_prefill = true}})
+              .admitted == 1);
+    kv.confirm("r1", std::span<const std::int32_t>(tok).first(80), false);
+    CHECK(
+        kv.prepare(std::array{KVManager::StepRequest{.request_id = "r1", .begin = 80, .end = 160, .is_prefill = true}})
+            .admitted == 1);
+    kv.confirm("r1", tok, true);
+    (void)kv.exchange({}, {}, std::array<std::string, 1>{"r1"});
+    // 新请求前 80 tokens（5 页条带分布在 cp 0..4）应精确命中 80 tokens；前 160 tokens 命中 160 tokens。
+    std::vector<std::int32_t> q80(tok.begin(), tok.begin() + 80);
+    q80.push_back(99999);
+    CHECK(kv.exchange(std::array{KVManager::Request{"r2", q80}}).grants[0].matched_tokens == 80);
+    std::vector<std::int32_t> q160(tok.begin(), tok.end());
+    q160.push_back(88888);
+    CHECK(kv.exchange(std::array{KVManager::Request{"r3", q160}}).grants[0].matched_tokens == 160);
+}
+
 }  // namespace
 
 int main() {
@@ -374,5 +441,6 @@ int main() {
     multi_dp_topology_and_shared_dram_pool_builder();
     shared_dram_region_planning_tp_shared_and_sharded();
     cross_dp_shard_size_global_pool_and_prefix_reuse();
+    pcp_striped_full_kda_and_swa_layout();
     return 0;
 }

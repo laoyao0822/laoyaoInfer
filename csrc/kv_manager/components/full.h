@@ -38,14 +38,19 @@ public:
         return {.retained = true};
     }
 
-    // 统计覆盖 [0, target_tokens) 仍缺失的逻辑页数。
-    std::size_t missing_slots(std::size_t, std::size_t target_tokens, std::size_t page_size) const {
+    // 统计覆盖 [0, target_tokens) 仍缺失的逻辑页号列表。
+    std::vector<std::size_t> missing_slot_indices(std::size_t, std::size_t target_tokens, std::size_t page_size) const {
         const auto target_pages = pages_for_tokens(target_tokens, page_size);
-        std::size_t missing = 0;
+        std::vector<std::size_t> missing;
         for (std::size_t i = 0; i < target_pages; ++i) {
-            if (i >= pages_.size() || pages_[i].empty()) ++missing;
+            if (i >= pages_.size() || pages_[i].empty()) missing.push_back(i);
         }
         return missing;
+    }
+
+    // 统计覆盖 [0, target_tokens) 仍缺失的逻辑页数。
+    std::size_t missing_slots(std::size_t confirmed_tokens, std::size_t target_tokens, std::size_t page_size) const {
+        return missing_slot_indices(confirmed_tokens, target_tokens, page_size).size();
     }
 
     // 将新分配的物理页按逻辑页号顺序填入空槽。

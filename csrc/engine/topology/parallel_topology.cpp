@@ -63,13 +63,16 @@ std::vector<std::size_t> ParallelTopology::tp_group_of(std::size_t rank) const {
 std::vector<std::size_t> ParallelTopology::ep_group_of(std::size_t rank) const {
     const auto coord = coord_of(rank);
     if (args_.ep_size == 1) return {rank};
-    const auto stage_idx = coord.dp_rank * args_.tp_size + coord.tp_rank;
+    const auto cp_tp = args_.cp_size * args_.tp_size;
+    const auto stage_idx = (coord.dp_rank * args_.cp_size + coord.cp_rank) * args_.tp_size + coord.tp_rank;
     const auto base = (stage_idx / args_.ep_size) * args_.ep_size;
     std::vector<std::size_t> group;
     group.reserve(args_.ep_size);
     for (std::size_t i = 0; i < args_.ep_size; ++i) {
         const auto idx = base + i;
-        group.push_back(rank_of(idx / args_.tp_size, coord.pp_rank, coord.cp_rank, idx % args_.tp_size));
+        const auto dp = idx / cp_tp;
+        const auto rem = idx % cp_tp;
+        group.push_back(rank_of(dp, coord.pp_rank, rem / args_.tp_size, rem % args_.tp_size));
     }
     return group;
 }

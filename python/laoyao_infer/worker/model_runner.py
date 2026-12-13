@@ -8,10 +8,13 @@ from typing import Any, Optional, Sequence, Union
 
 import laoyao_ops
 import torch
+import torch.distributed as dist
 
 from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase, CacheDtypeConfig
 from laoyao_infer.attention.kda_attn import KdaAttention, KdaBackend
+from laoyao_infer.attention.mla_dsa_attn import MlaDsaBackend
 from laoyao_infer.distributed.parallel_state import get_parallel_state
+from laoyao_infer.distributed.pcp_layout import PcpStepLayout, partition_step_batch
 from laoyao_infer.ipc.wire_codec import (
     CachedRequestExec,
     EpStepMeta,
@@ -243,11 +246,20 @@ class ModelRunner:
             ps.bind_ep_comm_buffer(laoyao_ops.create_lamport_comm_buffer(ps.ep_group, device=self.device))
 
         if kda_cross_dp:
-            if ps.kda_tp_size == ps.ep_size and ps.ep_comm_buf is not None:
+            if ps.kda_tp_size == ps.ep_size and ps.ep_comm_buf is not None and ps.kda_tp_ranks == ps.ep_ranks:
                 ps.bind_kda_comm_buffer(ps.ep_comm_buf)
             else:
                 assert ps.kda_tp_group is not None
                 ps.bind_kda_comm_buffer(laoyao_ops.create_lamport_comm_buffer(ps.kda_tp_group, device=self.device))
+
+        if ps.cp_size > 1 and ps.cp_size in (2, 4, 6, 8):
+            if ps.ep_comm_buf is not None and ps.cp_ranks == ps.ep_ranks:
+                ps.bind_cp_comm_buffer(ps.ep_comm_buf)
+            elif ps.kda_comm_buf is not None and ps.cp_ranks == ps.kda_tp_ranks:
+                ps.bind_cp_comm_buffer(ps.kda_comm_buf)
+            else:
+                assert ps.cp_group is not None
+                ps.bind_cp_comm_buffer(laoyao_ops.create_lamport_comm_buffer(ps.cp_group, device=self.device))
 
         if ps.ep_size <= 1 or not moe_layers:
             return
@@ -427,10 +439,11 @@ class ModelRunner:
             self._aux_stream = None
             self._aux_events = None
         ps = get_parallel_state()
-        if ps.ep_comm_buf is not None or ps.kda_comm_buf is not None:
+        if ps.ep_comm_buf is not None or ps.kda_comm_buf is not None or ps.cp_comm_buf is not None:
             torch.cuda.synchronize(self.device)
             ps.bind_ep_comm_buffer(None)
             ps.bind_kda_comm_buffer(None)
+            ps.bind_cp_comm_buffer(None)
         if self._ep_symm_buffers:
             torch.cuda.synchronize(self.device)
             for module in self.model.modules():
@@ -448,32 +461,44 @@ class ModelRunner:
         self,
         batch: StepBatch,
         *,
+        local_batch: Optional[StepBatch] = None,
+        pcp_layout: Optional[PcpStepLayout] = None,
         ep_meta: Optional[EpStepMeta] = None,
         is_dummy: bool = False,
         aux_hidden_out: Optional[torch.Tensor] = None,
         layer_ready_events: Optional[dict[tuple[int, int], torch.cuda.Event]] = None,
     ) -> torch.Tensor:
         ps = get_parallel_state()
+        exec_batch = local_batch if local_batch is not None else batch
         if ps.lockstep_group_size > 1:
-            min_chunk = (batch.input_ids.shape[0] + ps.tp_size - 1) // ps.tp_size
+            min_chunk = (exec_batch.input_ids.shape[0] + ps.tp_size - 1) // ps.tp_size
             if ep_meta is None or ep_meta.padded_tokens < min_chunk:
                 raise ValueError(
                     f"ep_meta ({ep_meta}) missing or padded_tokens < required local chunk ({min_chunk}) on rank {self.rank}"
                 )
-        attn_meta = [b.prepare_metadata(batch) for b in self.target_attn_backends]
+        attn_meta = []
+        for b in self.target_attn_backends:
+            if pcp_layout is not None and isinstance(b, MlaDsaBackend):
+                attn_meta.append(b.prepare_pcp_metadata(batch, pcp_layout))
+            elif pcp_layout is not None and isinstance(b, KdaBackend):
+                attn_meta.append(b.prepare_metadata(batch, is_pcp=True))
+            else:
+                attn_meta.append(b.prepare_metadata(batch))
         ctx = ForwardContext(
             attn_backends=self.target_attn_backends,
             attn_metadata=attn_meta,
             is_profile=False,
             is_dummy=is_dummy,
+            is_padding=pcp_layout.local_is_padding if pcp_layout is not None else None,
             ep_meta=ep_meta if ps.lockstep_group_size > 1 else None,
+            cp_meta=pcp_layout,
             aux_hidden_out=aux_hidden_out,
             layer_ready_events=layer_ready_events,
             aux_stream=self._aux_stream,
             aux_events=self._aux_events,
         )
         with set_forward_context(ctx):
-            return self.model(batch.input_ids, batch.positions)
+            return self.model(exec_batch.input_ids, exec_batch.positions)
 
     def _build_step_batch(
         self, items: list[tuple[Union[NewRequestExec, CachedRequestExec], int]]
@@ -736,8 +761,15 @@ class ModelRunner:
             ]
             return self._build_step_output(plan, out_items, self._transfer_executor.poll_completed())
 
-        # 4b. 常规路径（非 MTP 全流程 & MTP 的 Prefill 步）：按控制面决策走 Full CUDA Graph 回放或 Eager 前向。
+        # 4b. 常规路径（非 MTP 全流程 & MTP 的 Prefill 步）：按控制面决策走 Full CUDA Graph 回放、PCP 或常规 Eager 前向。
         batch, sampled_req_slots, sampled_positions = self._build_step_batch(items)
+        local_batch: Optional[StepBatch] = None
+        pcp_layout: Optional[PcpStepLayout] = None
+        if plan.cp_meta is not None:
+            if use_graph:
+                raise RuntimeError("GraphMode.FULL cannot be combined with CpStepMeta")
+            local_batch, pcp_layout = partition_step_batch(batch, plan.cp_meta)
+
         aux_hidden_prefill: Optional[torch.Tensor] = None
         if use_graph:
             assert plan.graph_meta is not None and self.cuda_graph_runner is not None
@@ -748,14 +780,17 @@ class ModelRunner:
                 plan.graph_meta.padded_bs, len(items), batch, ep_meta=plan.ep_meta
             )
         else:
+            exec_tokens = local_batch.input_ids.shape[0] if local_batch is not None else batch.input_ids.shape[0]
             if self.speculator is not None and self.speculator.aux_hidden_size > 0:
                 aux_hidden_prefill = torch.empty(
-                    (batch.input_ids.shape[0], self.speculator.aux_hidden_size),
+                    (exec_tokens, self.speculator.aux_hidden_size),
                     dtype=self.dtype,
                     device=self.device,
                 )
             hidden_states = self._run_forward(
                 batch,
+                local_batch=local_batch,
+                pcp_layout=pcp_layout,
                 ep_meta=plan.ep_meta,
                 is_dummy=False,
                 aux_hidden_out=aux_hidden_prefill,
@@ -764,7 +799,21 @@ class ModelRunner:
 
         # 5. 仅对 sample=True 请求计算 logits、跨 TP 广播采样结果并原地写回 last_sampled_token。
         sampled_tokens_gpu: Optional[torch.Tensor] = None
-        if sampled_req_slots:
+        if pcp_layout is not None:
+            all_req_last = batch.cu_seqlens_q[1:].long() - 1
+            req_last_hidden = pcp_layout.gather_selected_global(hidden_states, all_req_last)
+            if sampled_req_slots:
+                sampled_item_idx = torch.tensor(
+                    [i for i, (req, _slot) in enumerate(items) if req.sample],
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                sampled_hidden = req_last_hidden.index_select(0, sampled_item_idx)
+                logits = self.model.compute_logits(sampled_hidden)
+                sampling_meta = self.request_slots.sampling_metadata(sampled_req_slots, sampled_positions)
+                sampled_tokens_gpu = self.sampler(logits, output_rank=self.output_rank, meta=sampling_meta)
+                self.request_slots.update_sampled_tokens(sampled_req_slots, sampled_tokens_gpu)
+        elif sampled_req_slots:
             sampled_hidden = hidden_states.index_select(0, batch.logits_indices)
             logits = self.model.compute_logits(sampled_hidden)
             sampling_meta = (
@@ -777,18 +826,39 @@ class ModelRunner:
 
         if self.speculator is not None:
             self._wait_h2d_done(xfer_handles)
-            self.speculator.on_prefill_step(
-                batch,
-                hidden_states,
-                aux_hidden_prefill,
-                sampled_req_slots,
-                sampled_tokens_gpu,
-                self.request_slots,
-            )
+            if pcp_layout is not None:
+                assert aux_hidden_prefill is not None
+                aux_hidden_global = pcp_layout.gather_to_global_on_root(
+                    aux_hidden_prefill, root_global_rank=self.output_rank
+                )
+                if self.rank == self.output_rank:
+                    self.speculator.on_prefill_step(
+                        batch,
+                        hidden_states,
+                        aux_hidden_global,
+                        sampled_req_slots,
+                        sampled_tokens_gpu,
+                        self.request_slots,
+                    )
+                else:
+                    self.request_slots.gpu_seq_len.index_copy_(0, batch.req_slots.long(), batch.seq_lens)
+            else:
+                self.speculator.on_prefill_step(
+                    batch,
+                    hidden_states,
+                    aux_hidden_prefill,
+                    sampled_req_slots,
+                    sampled_tokens_gpu,
+                    self.request_slots,
+                )
 
-        # 6. 跨实例 KV 传输启用时确保本卡写入的 KV 在前向返回前对 RDMA 可见（output_rank 有采样时由 tolist 隐式同步）。
-        if self._sync_after_step and (self.rank != self.output_rank or sampled_tokens_gpu is None):
-            torch.cuda.current_stream(self.device).synchronize()
+        # 6. 跨实例 KV 传输启用时确保本卡写入的 KV 在前向返回前对 RDMA 可见（PCP 下额外做 CP barrier 确保全卡落盘）。
+        if self._sync_after_step:
+            if pcp_layout is not None:
+                torch.cuda.current_stream(self.device).synchronize()
+                dist.barrier(group=get_parallel_state().cp_group)
+            elif self.rank != self.output_rank or sampled_tokens_gpu is None:
+                torch.cuda.current_stream(self.device).synchronize()
 
         # 7. output_rank 完成小张量 D2H 后顺路 poll 已完成搬运；非 output_rank 零同步仅回传已落盘搬运。
         if self.rank != self.output_rank:

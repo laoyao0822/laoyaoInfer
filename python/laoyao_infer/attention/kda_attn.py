@@ -55,6 +55,7 @@ class KdaMetadata:
     g_ckpt_offsets: Optional[torch.Tensor] = None
     g_ckpt_slots: Optional[torch.Tensor] = None
     prefill_valid_rows: Optional[torch.Tensor] = None        # int64 [T_valid], 非对称/TP>1 Prefill 压紧索引
+    is_pcp: bool = False                                     # PCP 模式下直接消费规范全局 meta，免 Layer 0 跨 DP 同步
 
 
 class KdaAttention(AttentionLayerBase):
@@ -210,6 +211,19 @@ class KdaAttention(AttentionLayerBase):
     def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         del positions
         ctx = get_forward_context()
+        if ctx.cp_meta is not None:
+            ps = get_parallel_state()
+            if ps.kda_tp_size != ps.cp_size:
+                raise RuntimeError(
+                    f"PCP KdaAttention requires kda_tp_size ({ps.kda_tp_size}) == cp_size ({ps.cp_size})"
+                )
+            pcp_layout = ctx.cp_meta
+            global_x = pcp_layout.gather_to_global(hidden_states)
+            backend: KdaBackend = ctx.attn_backends[self.local_group_id]
+            meta: KdaMetadata = ctx.attn_metadata[self.local_group_id]
+            partial_global = self._project_and_attend(global_x, ctx, backend, meta)
+            return pcp_layout.scatter_reduce_to_local(partial_global)
+
         if not self.cross_dp:
             if ctx.is_profile:
                 _ = self.in_proj(hidden_states)
@@ -295,7 +309,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         self.device = device
         self.shard_size = ps.kda_tp_size if shard_size is None else shard_size
         self.cross_dp = self.shard_size > ps.tp_size
-        self.dp_windows = self.shard_size // ps.tp_size
+        self.dp_windows = max(1, self.shard_size // (ps.cp_size * ps.tp_size))
         self.ssm_dtype = ssm_dtype
 
         self.max_decode_q = 1
@@ -443,7 +457,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
                 self._pending_restore_slots.discard(s)
         return restore
 
-    def prepare_metadata(self, batch: StepBatch) -> KdaMetadata:
+    def prepare_metadata(self, batch: StepBatch, *, is_pcp: bool = False) -> KdaMetadata:
         if batch.is_decode and self.max_decode_q > 1:
             assert self._commit_record_rows is not None
             req_slots = batch.req_slots.long()
@@ -486,7 +500,8 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             is_decode=batch.is_decode,
             checkpoint_offsets=ckpt_offs,
             checkpoint_state_indices=ckpt_slots,
-            local_q_lens_cpu=batch.q_lens_cpu if self.cross_dp else None,
+            local_q_lens_cpu=batch.q_lens_cpu if (self.cross_dp and not is_pcp) else None,
+            is_pcp=is_pcp,
         )
 
     def init_cuda_graph_state(self, max_bs: int, q_per_req: int = 1) -> None:
@@ -848,14 +863,15 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         ssm_state = self.ssm_states[layer.local_layer_idx]
         conv_state = self.conv_states[layer.local_layer_idx]
         num_tokens = qkv.shape[0]
-        is_decode = meta.g_is_decode if self.cross_dp else meta.is_decode
+        use_cross_dp = self.cross_dp and not meta.is_pcp
+        is_decode = meta.g_is_decode if use_cross_dp else meta.is_decode
 
         if is_decode:
             if self.max_decode_q > 1:
-                out_indices = meta.g_out_state if self.cross_dp else meta.out_state_indices
-                record_rows = meta.g_record_rows if self.cross_dp else meta.record_rows
-                qsl = meta.g_cu_seqlens_q if self.cross_dp else meta.cu_seqlens_q
-                tok_indx = meta.g_token_indx if self.cross_dp else None
+                out_indices = meta.g_out_state if use_cross_dp else meta.out_state_indices
+                record_rows = meta.g_record_rows if use_cross_dp else meta.record_rows
+                qsl = meta.g_cu_seqlens_q if use_cross_dp else meta.cu_seqlens_q
+                tok_indx = meta.g_token_indx if use_cross_dp else None
                 assert out_indices is not None and record_rows is not None
                 out = laoyao_ops.kda_recoverssm_verify(
                     qkv,
@@ -882,9 +898,9 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
                 )
                 return out.reshape(num_tokens, layer.local_d_proj)
 
-            in_indices = meta.g_in_state if self.cross_dp else meta.in_state_indices
-            out_indices = meta.g_out_state if self.cross_dp else meta.out_state_indices
-            has_init = meta.g_has_init if self.cross_dp else meta.has_initial_state
+            in_indices = meta.g_in_state if use_cross_dp else meta.in_state_indices
+            out_indices = meta.g_out_state if use_cross_dp else meta.out_state_indices
+            has_init = meta.g_has_init if use_cross_dp else meta.has_initial_state
             assert in_indices is not None and out_indices is not None and has_init is not None
             out = laoyao_ops.kda_fused_decode(
                 qkv,
@@ -907,12 +923,12 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             )
             return out.reshape(num_tokens, layer.local_d_proj)
 
-        in_indices = meta.g_in_state if self.cross_dp else meta.in_state_indices
-        out_indices = meta.g_out_state if self.cross_dp else meta.out_state_indices
-        has_init = meta.g_has_init if self.cross_dp else meta.has_initial_state
-        cu_seqlens = meta.g_cu_seqlens_q if self.cross_dp else meta.cu_seqlens_q
-        ckpt_offs = meta.g_ckpt_offsets if self.cross_dp else meta.checkpoint_offsets
-        ckpt_slots = meta.g_ckpt_slots if self.cross_dp else meta.checkpoint_state_indices
+        in_indices = meta.g_in_state if use_cross_dp else meta.in_state_indices
+        out_indices = meta.g_out_state if use_cross_dp else meta.out_state_indices
+        has_init = meta.g_has_init if use_cross_dp else meta.has_initial_state
+        cu_seqlens = meta.g_cu_seqlens_q if use_cross_dp else meta.cu_seqlens_q
+        ckpt_offs = meta.g_ckpt_offsets if use_cross_dp else meta.checkpoint_offsets
+        ckpt_slots = meta.g_ckpt_slots if use_cross_dp else meta.checkpoint_state_indices
         assert in_indices is not None and out_indices is not None and has_init is not None and cu_seqlens is not None
 
         q, k, v = laoyao_ops.kda_causal_conv1d_prefill(

@@ -131,9 +131,14 @@ class PagedBlockTableMixin:
         device: torch.device,
         *,
         max_extra_tokens: int = 16,
+        max_blocks_override: Optional[int] = None,
     ) -> None:
         self.page_size = page_size
-        self.max_blocks_per_req = max(1, math.ceil((max_model_len + max_extra_tokens) / page_size))
+        self.max_blocks_per_req = (
+            max_blocks_override
+            if max_blocks_override is not None
+            else max(1, math.ceil((max_model_len + max_extra_tokens) / page_size))
+        )
         self.block_table = torch.zeros((max_reqs + 1, self.max_blocks_per_req), dtype=torch.int32, device=device)
         self._req_base = [0] * (max_reqs + 1)
         self._req_num_blocks = [0] * (max_reqs + 1)

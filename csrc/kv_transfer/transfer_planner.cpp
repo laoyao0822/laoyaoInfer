@@ -10,7 +10,7 @@
 namespace laoyao::infer {
 namespace {
 
-using CoordKey = std::tuple<std::size_t, std::size_t, std::size_t>;  // (pp, cp, shard_rank)
+using CoordKey = std::pair<std::size_t, std::size_t>;  // (pp, shard_rank)
 
 std::size_t effective_shard_size(const PeerTransportInfo& info, const PoolRegionInfo& region) {
     return region.shard_size > 0 ? region.shard_size : info.tp_size;
@@ -20,15 +20,20 @@ std::size_t effective_shard_rank(const PoolRegionInfo& region) {
     return region.shard_size > 0 ? region.shard_rank : region.tp_rank;
 }
 
-// 按 (pp, cp, shard_rank) 收集指定全局池的物理区段；HostDRAM 多组共享同分片段时自动按 (pp, cp, shard_rank) 去重。
+// 按 (pp, shard_rank) 收集指定全局池的物理区段；共享 HostDRAM 或跨 CP 合并池（如 Draft SWA）自动去重并保留最小 cp_rank。
 std::map<CoordKey, const PoolRegionInfo*> collect_pool_regions(const PeerTransportInfo& info, PoolId global_pool_id) {
     std::map<CoordKey, const PoolRegionInfo*> by_coord;
     for (const auto& region : info.pools) {
         if (region.global_pool_id != global_pool_id) continue;
-        const CoordKey key{region.pp_rank, region.cp_rank, effective_shard_rank(region)};
+        const CoordKey key{region.pp_rank, effective_shard_rank(region)};
         auto [it, inserted] = by_coord.emplace(key, &region);
-        if (!inserted && region.tier != PoolTier::HostDRAM) {
-            throw std::invalid_argument("duplicate non-shared PoolRegionInfo for same (global_pool_id, pp, cp, shard)");
+        if (!inserted) {
+            if (region.tier == PoolTier::HostDRAM || (info.cp_size > 1 && region.cp_rank != it->second->cp_rank)) {
+                if (region.cp_rank < it->second->cp_rank) it->second = &region;
+            } else {
+                throw std::invalid_argument(
+                    "duplicate non-shared PoolRegionInfo for same (global_pool_id, pp, cp, shard)");
+            }
         }
     }
     return by_coord;
@@ -96,7 +101,8 @@ PeerTransportInfo build_peer_transport_info(
             const bool tp_shared = pm != nullptr ? pm->tp_shared : false;
             const std::size_t shard_size =
                 (pm != nullptr && pm->shard_size > 0) ? pm->shard_size : topology.args().tp_size;
-            const std::size_t stage_idx = coord.dp_rank * topology.args().tp_size + coord.tp_rank;
+            const std::size_t stage_idx =
+                (coord.dp_rank * topology.args().cp_size + coord.cp_rank) * topology.args().tp_size + coord.tp_rank;
             const std::size_t shard_rank = tp_shared ? coord.tp_rank : (stage_idx % shard_size);
             PoolRegionInfo region{
                 .rank = r,
@@ -137,7 +143,8 @@ void TransferPlanner::validate_compatible(const PeerTransportInfo& src, const Pe
     if (src.cache_namespace != dst.cache_namespace) {
         throw std::invalid_argument("incompatible cache_namespace between transfer peers");
     }
-    if (src.pp_size != dst.pp_size || src.cp_size != dst.cp_size) {
+    const bool cp_ok = src.cp_size == dst.cp_size || (src.cp_size > 1 && dst.cp_size == 1);
+    if (src.pp_size != dst.pp_size || !cp_ok) {
         throw std::invalid_argument("incompatible PP/CP topology between transfer peers");
     }
     if (src.groups != dst.groups) {
@@ -187,11 +194,11 @@ std::vector<RemoteCopyOp> TransferPlanner::plan(const PeerTransportInfo& src, co
 
         const auto block_bytes = src_sample->bytes_per_block;
         for (const auto& [dst_coord, dst_region] : dst_regions) {
-            const auto [pp, cp, dst_shard] = dst_coord;
+            const auto [pp, dst_shard] = dst_coord;
             const auto src_shard = src_sample->tp_shared ? (dst_shard % src_shard_size) : dst_shard;
-            const auto sit = src_regions.find(CoordKey{pp, cp, src_shard});
+            const auto sit = src_regions.find(CoordKey{pp, src_shard});
             if (sit == src_regions.end()) {
-                throw std::invalid_argument("missing matching source rank region for (pp, cp, shard)");
+                throw std::invalid_argument("missing matching source rank region for (pp, shard)");
             }
             const auto* src_region = sit->second;
             if (pair.src_page_id >= src_region->num_blocks || pair.dst_page_id >= dst_region->num_blocks) {

@@ -92,6 +92,10 @@ public:
     }
 
     // 无论序列多长，运行期硬准入仅需 1 份可写工作槽。
+    std::vector<std::size_t> missing_slot_indices(std::size_t, std::size_t target_tokens, std::size_t) const {
+        return (target_tokens > 0 && slot_.empty()) ? std::vector<std::size_t>{0} : std::vector<std::size_t>{};
+    }
+
     std::size_t missing_slots(std::size_t, std::size_t target_tokens, std::size_t) const {
         return (target_tokens > 0 && slot_.empty()) ? 1 : 0;
     }

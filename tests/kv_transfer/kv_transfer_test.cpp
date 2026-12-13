@@ -793,12 +793,91 @@ void test_ipc_transport_backend_round_trip() {
     CHECK(worker_ok.load());
 }
 
+// 9. 验证异构 PCP (DP=1, CP=4) -> Decode (DP=4, CP=1) TransferPlanner：MLA 4路并行、KDA 4->4 1:1、Draft SWA 仅读 cp_rank=0。
+void test_transfer_planner_hetero_cp_to_dp() {
+    constexpr std::size_t kN = 4;
+    const std::vector<CacheGroupSpec> groups{
+        {.kind = CacheGroupKind::Full},
+        {.kind = CacheGroupKind::LinearState, .checkpoint_interval = 16},
+        {.kind = CacheGroupKind::Swa, .window_tokens = 32},
+    };
+    auto make_specs = [&](std::size_t n) {
+        std::vector<WorkerSpec> specs;
+        for (std::size_t r = 0; r < n; ++r) {
+            specs.push_back(WorkerSpec{
+                .rank = r,
+                .page_size = 16,
+                .groups = groups,
+                .pools = {
+                    {0, 64, {0}, PoolTier::DeviceHBM, true, 4096, 1},
+                    {1, 32, {1}, PoolTier::DeviceHBM, false, 8192, kN},
+                    {2, 32, {2}, PoolTier::DeviceHBM, false, 2048, 1},
+                },
+            });
+        }
+        return specs;
+    };
+
+    const ParallelTopology p_topo({.tp_size = 1, .pp_size = 1, .cp_size = kN, .dp_size = 1, .ep_size = kN});
+    const auto p_built = KVPoolBuilder::build(p_topo, "k31p", make_specs(kN));
+    KVManager p_kv(p_built.kv_layout);
+    const auto p_info = build_peer_transport_info("p-cp4", p_topo, p_kv, p_built.bindings, p_built.worker_plans,
+                                                  p_built.group_specs, "p-cp4", TransferDirection::RdmaRead);
+
+    const ParallelTopology d_topo({.tp_size = 1, .pp_size = 1, .cp_size = 1, .dp_size = kN, .ep_size = kN});
+    const auto d_built = KVPoolBuilder::build(d_topo, "k31p", make_specs(kN));
+    KVManager d_kv(d_built.kv_layout);
+    const auto d_info = build_peer_transport_info("d-dp4", d_topo, d_kv, d_built.bindings, d_built.worker_plans,
+                                                  d_built.group_specs, "d-dp4", TransferDirection::RdmaRead);
+
+    // 1) MLA Full：8 页条带散落在 P 的 4 个 CP 池，全部搬向 D 的 dp=2 (rank 2)。
+    const PoolId d_mla_pool_dp2 = d_built.kv_layout.group_pools[0][2];
+    std::vector<PageCopyPair> mla_pairs;
+    for (std::size_t idx = 0; idx < 8; ++idx) {
+        mla_pairs.push_back({p_built.kv_layout.group_pools[0][idx % kN], idx / kN, d_mla_pool_dp2, idx});
+    }
+    const auto mla_ops = TransferPlanner::plan(p_info, d_info, mla_pairs, TransferDirection::RdmaRead);
+    CHECK(mla_ops.size() == 8);
+    std::array<std::size_t, kN> by_src_rank{};
+    for (const auto& op : mla_ops) {
+        CHECK(op.dst_rank == 2 && op.num_bytes == 4096);
+        ++by_src_rank.at(op.src_rank);
+    }
+    for (std::size_t r = 0; r < kN; ++r) CHECK(by_src_rank[r] == 2);
+
+    // 2) KDA LinearState：shard_size=4，P rank 0..3 -> D rank 0..3 精确 1:1。
+    const PageCopyPair kda_pair[1] = {{p_built.kv_layout.group_pools[1][0], 5, d_built.kv_layout.group_pools[1][0], 9}};
+    const auto kda_ops = TransferPlanner::plan(p_info, d_info, kda_pair, TransferDirection::RdmaRead);
+    CHECK(kda_ops.size() == kN);
+    for (std::size_t r = 0; r < kN; ++r) {
+        CHECK(kda_ops[r].src_rank == r && kda_ops[r].dst_rank == r && kda_ops[r].num_bytes == 8192);
+    }
+
+    // 3) Draft SWA：P 全 4 CP 合并单池但仅 cp_rank=0 有效，仅从 P rank 0 读取到 D rank 2（不重复 4 份）。
+    const PoolId p_swa_pool = p_built.kv_layout.group_pools[2][0];
+    const PoolId d_swa_pool_dp2 = d_built.kv_layout.group_pools[2][2];
+    const PageCopyPair swa_pairs[2] = {{p_swa_pool, 0, d_swa_pool_dp2, 10}, {p_swa_pool, 1, d_swa_pool_dp2, 11}};
+    const auto swa_ops = TransferPlanner::plan(p_info, d_info, swa_pairs, TransferDirection::RdmaRead);
+    // 2 个连续页会被 coalescing 合并成 1 条 4096B op，且 src_rank 必为 0。
+    CHECK(swa_ops.size() == 1 && swa_ops[0].src_rank == 0 && swa_ops[0].dst_rank == 2 && swa_ops[0].num_bytes == 4096);
+
+    // 4) 反向 CP=1 -> CP=4 必须 fail-fast。
+    bool threw = false;
+    try {
+        (void)TransferPlanner::plan(d_info, p_info, kda_pair, TransferDirection::RdmaRead);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
 }  // namespace
 
 int main() {
     test_kv_manager_unified_exchange_pending_kv();
     test_transfer_planner_topologies_and_fail_fast();
     test_transfer_planner_layer_first_and_coalescing();
+    test_transfer_planner_hetero_cp_to_dp();
     test_ipc_transport_backend_round_trip();
     test_e2e_pd_handoff(TransferDirection::RdmaRead);
     test_e2e_pd_handoff(TransferDirection::RdmaWrite);

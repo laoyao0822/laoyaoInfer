@@ -90,6 +90,7 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
     std::vector<std::size_t> global_pool_bytes_per_block;
     std::vector<PoolMeta> global_pool_metas;
     std::vector<std::vector<PoolId>> group_pools;
+    std::vector<bool> group_striped;
     PoolBindingTable bindings{.by_rank = std::vector<std::vector<RankGroupBinding>>(world_size)};
 
     // 按已排序的全局缓存组集合归并整机共享 HostDRAM 池，并按统一分片组键合并 DeviceHBM 池（常规池 shard_size=tp_size）。
@@ -144,25 +145,40 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                         global_keys.push_back(key);
                         global_groups.push_back(leader.groups[lg].to_cache_group());
                         group_pools.emplace_back();
+                        group_striped.push_back(false);
                     }
                 }
 
-                // DeviceHBM 按 (group_dp_base, pp, cp, groups) 合并（常规池 shard_size=tp_size 即每 DP 独立，跨 DP 池共享单池）；
+                // DeviceHBM 按 (group_dp_base, pp, cp_key, groups) 合并：
+                // - cp_size > 1 的 Full 池按 cp 拆分为条带池（group_striped=true），每 CP 独立池；
+                // - 跨秩分片池（如 KDA shard_size=CP*TP 或跨 DP）按分片组归并为单全局池；
+                // - cp_size > 1 的非条带本地池（如 Draft SWA）跨 CP 归并为单共享池（cp_key=0）；
                 // HostDRAM 按相同全局组集合合并为整机唯一共享池。
+                const std::size_t cp_tp = pargs.cp_size * pargs.tp_size;
+                const std::size_t stage_ranks = pargs.dp_size * cp_tp;
                 for (std::size_t p = 0; p < leader.pools.size(); ++p) {
                     const auto& pool_spec = leader.pools[p];
                     const std::size_t shard_size = pool_spec.shard_size > 0 ? pool_spec.shard_size : pargs.tp_size;
-                    const std::size_t stage_ranks = pargs.dp_size * pargs.tp_size;
                     if (shard_size < pargs.tp_size || shard_size % pargs.tp_size != 0 ||
                         stage_ranks % shard_size != 0) {
                         throw std::invalid_argument(
-                            "LocalPoolSpec shard_size must be divisible by tp_size and divide dp_size * tp_size");
+                            "LocalPoolSpec shard_size must be divisible by tp_size and divide dp_size * cp_size * tp_size");
+                    }
+                    if (shard_size > pargs.tp_size && shard_size % cp_tp != 0) {
+                        throw std::invalid_argument(
+                            "cross-rank LocalPoolSpec shard_size must be divisible by cp_size * tp_size");
                     }
                     if (pool_spec.tp_shared && shard_size != pargs.tp_size) {
-                        throw std::invalid_argument("tp_shared pool cannot use cross-DP shard_size");
+                        throw std::invalid_argument("tp_shared pool cannot use cross-rank shard_size");
                     }
-                    const std::size_t dp_span = shard_size / pargs.tp_size;
+                    const bool all_full = std::ranges::all_of(pool_spec.group_indices, [&](std::size_t lg) {
+                        return leader.groups[lg].kind == CacheGroupKind::Full;
+                    });
+                    const bool is_cp_striped = pargs.cp_size > 1 && pool_spec.tier == PoolTier::DeviceHBM &&
+                                               all_full && shard_size == pargs.tp_size;
+                    const std::size_t dp_span = shard_size > pargs.tp_size ? (shard_size / cp_tp) : std::size_t{1};
                     const std::size_t group_dp_base = (dp / dp_span) * dp_span;
+                    const std::size_t cp_key = is_cp_striped ? cp : std::size_t{0};
 
                     std::vector<std::size_t> global_group_sig;
                     global_group_sig.reserve(pool_spec.group_indices.size());
@@ -201,7 +217,7 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                             for (const auto gg : global_group_sig) group_pools[gg].push_back(global_pool_id);
                         }
                     } else {
-                        const HbmPoolKey hbm_key{group_dp_base, pp, cp, global_group_sig};
+                        const HbmPoolKey hbm_key{group_dp_base, pp, cp_key, global_group_sig};
                         if (auto it = hbm_by_key.find(hbm_key); it != hbm_by_key.end()) {
                             global_pool_id = it->second;
                             if (global_pool_metas[global_pool_id].tp_shared != pool_spec.tp_shared ||
@@ -226,7 +242,9 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                             pool_group_signatures.push_back(global_group_sig);
                             hbm_by_key.emplace(hbm_key, global_pool_id);
                             for (const auto lg : pool_spec.group_indices) {
-                                group_pools[local_to_global[lg]].push_back(global_pool_id);
+                                const auto gg = local_to_global[lg];
+                                group_pools[gg].push_back(global_pool_id);
+                                if (is_cp_striped) group_striped[gg] = true;
                             }
                         }
                     }
@@ -239,7 +257,7 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                              pool_spec.tp_shared, shard_size});
                         for (const auto lg : pool_spec.group_indices) {
                             bindings.by_rank[r].push_back({local_to_global[lg], global_pool_id, lg, local_pool_id,
-                                                           leader.groups[lg].kind, pool_spec.tier});
+                                                           leader.groups[lg].kind, pool_spec.tier, is_cp_striped});
                         }
                     }
                 }
@@ -281,8 +299,8 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
         }
     }
 
-    // 按 (global_pool_id, pp_rank, cp_rank, tp_shared ? 0 : tp_rank) 规划跨进程共享内存段。
-    using SharedRegionKey = std::tuple<PoolId, std::size_t, std::size_t, std::size_t>;
+    // 按 (global_pool_id, pp_rank, tp_shared ? 0 : stage_idx % shard_size) 规划跨进程共享内存段。
+    using SharedRegionKey = std::tuple<PoolId, std::size_t, std::size_t>;
     std::map<SharedRegionKey, std::size_t> region_by_key;
     std::vector<SharedRegionSpec> shared_regions;
 
@@ -300,8 +318,9 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                 if (num_blocks > std::numeric_limits<std::size_t>::max() / ref.bytes_per_block) {
                     throw std::overflow_error("HostDRAM shared region byte size overflow");
                 }
-                const std::size_t stage_idx = coord.dp_rank * pargs.tp_size + coord.tp_rank;
-                const SharedRegionKey key{ref.global_pool_id, coord.pp_rank, coord.cp_rank,
+                const std::size_t stage_idx =
+                    (coord.dp_rank * pargs.cp_size + coord.cp_rank) * pargs.tp_size + coord.tp_rank;
+                const SharedRegionKey key{ref.global_pool_id, coord.pp_rank,
                                           ref.tp_shared ? std::size_t{0} : (stage_idx % ref.shard_size)};
                 auto [it, inserted] = region_by_key.emplace(key, shared_regions.size());
                 if (inserted) {
@@ -316,7 +335,8 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
     }
 
     // 预先校验构造出的映射与池元数据合法，确保交回 KVManager 时无结构错误。
-    (void)detail::KVPoolMap::build(global_groups.size(), global_pool_sizes.size(), group_pools, global_pool_metas);
+    (void)detail::KVPoolMap::build(global_groups.size(), global_pool_sizes.size(), group_pools, global_pool_metas,
+                                   group_striped);
 
     std::vector<CacheGroupSpec> group_specs;
     group_specs.reserve(global_keys.size());
@@ -327,6 +347,7 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                        .groups = std::move(global_groups),
                        .pool_sizes = std::move(global_pool_sizes),
                        .group_pools = std::move(group_pools),
+                       .group_striped = std::move(group_striped),
                        .pool_metas = std::move(global_pool_metas)};
     return {std::move(kv_layout), std::move(worker_plans), std::move(bindings), std::move(shared_regions),
             std::move(group_specs)};

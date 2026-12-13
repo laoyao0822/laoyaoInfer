@@ -173,6 +173,46 @@ class KVPoolStore:
         linear_gids = [gid for gid, g in enumerate(group_specs) if g.cache_group.kind == CacheGroupKind.LINEAR_STATE]
         paged_gids = [gid for gid, g in enumerate(group_specs) if g.cache_group.kind != CacheGroupKind.LINEAR_STATE]
 
+        def _size_paged_groups(rem_bytes: int) -> dict[int, int]:
+            full_gids = [gid for gid in paged_gids if group_specs[gid].cache_group.kind == CacheGroupKind.FULL]
+            swa_gids = [gid for gid in paged_gids if group_specs[gid].cache_group.kind == CacheGroupKind.SWA]
+            paged_bpb = sum(group_specs[gid].bytes_per_block for gid in paged_gids)
+            equal_blocks = rem_bytes // paged_bpb - 1
+            if cp_size > 1 and full_gids and swa_gids:
+                full_bpb = sum(group_specs[gid].bytes_per_block for gid in full_gids)
+                swa_bpb = sum(group_specs[gid].bytes_per_block for gid in swa_gids)
+                max_win_pages = max(
+                    math.ceil((group_specs[gid].cache_group.window_tokens + 2 * page_size) / page_size)
+                    for gid in swa_gids
+                )
+                target_swa = max(max_reqs * max_win_pages, max_blocks_per_req)
+                if equal_blocks > target_swa:
+                    swa_blocks = target_swa
+                    full_blocks = (rem_bytes - (swa_blocks + 1) * swa_bpb) // full_bpb - 1
+                else:
+                    swa_blocks = equal_blocks
+                    full_blocks = equal_blocks
+                if max_blocks is not None:
+                    swa_blocks = min(swa_blocks, max_blocks)
+                    full_blocks = min(full_blocks, max_blocks)
+                if swa_blocks < 1 or full_blocks < 1:
+                    raise RuntimeError(
+                        f"insufficient GPU memory for paged KV cache on rank {rank}: "
+                        f"rem_for_paged={rem_bytes}, full_bpb={full_bpb}, swa_bpb={swa_bpb}"
+                    )
+                return {
+                    gid: int(swa_blocks if group_specs[gid].cache_group.kind == CacheGroupKind.SWA else full_blocks)
+                    for gid in paged_gids
+                }
+
+            paged_blocks = min(equal_blocks, max_blocks) if max_blocks is not None else equal_blocks
+            if paged_blocks < 1:
+                raise RuntimeError(
+                    f"insufficient GPU memory for paged KV cache on rank {rank}: "
+                    f"rem_for_paged={rem_bytes}, paged_bpb={paged_bpb}"
+                )
+            return {gid: int(paged_blocks) for gid in paged_gids}
+
         if linear_gids and paged_gids:
             # 混合模型（如 KDA + MLA）：按显式槽数或可用显存比例切分 LinearState 与页式 KV 池。
             if linear_state_slots < 0:
@@ -194,10 +234,10 @@ class KVPoolStore:
                 linear_blocks = linear_state_slots
             else:
                 dp_span = max(
-                    ((group_specs[gid].shard_size or tp_size) // tp_size for gid in linear_gids),
+                    (max(1, (group_specs[gid].shard_size or tp_size) // (cp_size * tp_size)) for gid in linear_gids),
                     default=1,
                 )
-                min_linear_reqs = max_reqs * max(1, dp_span)
+                min_linear_reqs = max_reqs * dp_span
                 if linear_state_memory_fraction == 0.0:
                     desired_linear = min_linear_reqs
                 else:
@@ -212,20 +252,16 @@ class KVPoolStore:
                     f"avail_for_kv={avail_for_kv}, linear_bpb={linear_bpb}, paged_bpb={paged_bpb}"
                 )
             rem_for_paged = avail_for_kv - (linear_blocks + 1) * linear_bpb
-            paged_blocks = rem_for_paged // paged_bpb - 1
-            if max_blocks is not None:
-                paged_blocks = min(paged_blocks, max_blocks)
-            if paged_blocks < 1:
-                raise RuntimeError(
-                    f"insufficient GPU memory for paged KV cache on rank {rank}: "
-                    f"rem_for_paged={rem_for_paged}, paged_bpb={paged_bpb}"
-                )
+            paged_by_gid = _size_paged_groups(rem_for_paged)
             hbm_blocks_by_gid = [
-                int(linear_blocks if g.cache_group.kind == CacheGroupKind.LINEAR_STATE else paged_blocks)
-                for g in group_specs
+                int(linear_blocks) if g.cache_group.kind == CacheGroupKind.LINEAR_STATE else paged_by_gid[gid]
+                for gid, g in enumerate(group_specs)
             ]
+        elif paged_gids:
+            paged_by_gid = _size_paged_groups(avail_for_kv)
+            hbm_blocks_by_gid = [paged_by_gid[gid] for gid in range(len(group_specs))]
         else:
-            # 每个后端预留 1 块作 0 号 padding sink，因此净可上报块数减 1。
+            # 仅含 LinearState 组：每组预留 1 块作 0 号 padding sink，因此净可上报块数减 1。
             avail_blocks = avail_for_kv // total_bytes_per_block - 1
             if max_blocks is not None:
                 avail_blocks = min(avail_blocks, max_blocks)
@@ -253,12 +289,11 @@ class KVPoolStore:
 
         if dram_kv_gb > 0.0 or dram_kv_blocks > 0:
             if dram_kv_gb > 0.0:
-                # dram_kv_gb 表示整机共享 DRAM 总预算：按 (tp_shared ? 1 : shard_size) * pp * cp 折算，多 DP 共享不重复计费。
+                # dram_kv_gb 表示整机共享 DRAM 总预算：按 (tp_shared ? 1 : shard_size) * pp 折算（与 KVPoolBuilder SharedRegionKey 对齐）。
                 host_bytes_per_block = sum(
                     g.bytes_per_block
                     * (1 if g.tp_shared_dram else (g.shard_size if g.shard_size > 0 else tp_size))
                     * pp_size
-                    * cp_size
                     for g in group_specs
                 )
                 dram_blocks = int(dram_kv_gb * (1024**3)) // host_bytes_per_block

@@ -44,6 +44,8 @@ public:
     // 读取各物理池静态元信息（PoolTier、所属域、配对降级池与 TP 共享标记）。
     [[nodiscard]] std::span<const PoolMeta> pool_metas() const { return allocator_.metas(); }
     [[nodiscard]] PoolTier pool_tier(PoolId pool) const { return allocator_.tier(pool); }
+    // 返回所有启用条带轮询（group_striped）的缓存组各自关联的 HBM 池列表，供监控聚合容量。
+    [[nodiscard]] std::vector<std::vector<PoolId>> striped_pool_groups() const;
     // 按输入顺序返回近似前缀长度。可由控制线程或外部路由线程并发调用，不阻塞主流程。
     [[nodiscard]] std::vector<kv::SearchResult> search(std::span<const Request> requests,
                                                        bool include_potential = false) const;

@@ -38,6 +38,12 @@ std::vector<SlotPages> PoolReserver::acquire_slots(std::span<const PoolId> pools
     return allocated;
 }
 
+std::span<const PoolId> PoolReserver::slot_pools(std::size_t group_id, std::span<const PoolId> group_pools,
+                                                 std::size_t logical_idx) const {
+    if (!pool_map_.is_striped(group_id) || group_pools.size() <= 1) return group_pools;
+    return group_pools.subspan(logical_idx % group_pools.size(), 1);
+}
+
 std::vector<std::vector<PoolId>> PoolReserver::resolve_target_pools(std::span<const PoolId> target_pools,
                                                                     std::span<const std::size_t> needed) const {
     const auto group_count = needed.size();

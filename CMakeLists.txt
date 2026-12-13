@@ -32,6 +32,7 @@ add_library(laoyao_engine STATIC
     csrc/engine/engine.cpp
     csrc/engine/topology/parallel_topology.cpp
     csrc/engine/topology/kv_pool_builder.cpp
+    csrc/engine/planner/cp_planner.cpp
     csrc/engine/planner/cuda_graph_planner.cpp
     csrc/engine/planner/ep_meta_planner.cpp
     csrc/engine/planner/kv_delta_planner.cpp
@@ -108,6 +109,10 @@ if(BUILD_TESTING)
     add_executable(cuda_graph_planner_test tests/engine/cuda_graph_planner_test.cpp)
     target_link_libraries(cuda_graph_planner_test PRIVATE laoyao_engine)
     add_test(NAME engine.cuda_graph_planner COMMAND cuda_graph_planner_test)
+
+    add_executable(cp_planner_test tests/engine/cp_planner_test.cpp)
+    target_link_libraries(cp_planner_test PRIVATE laoyao_engine laoyao_monitor)
+    add_test(NAME engine.cp_planner COMMAND cp_planner_test)
 
     add_executable(engine_test tests/engine/engine_test.cpp)
     target_link_libraries(engine_test PRIVATE laoyao_engine)

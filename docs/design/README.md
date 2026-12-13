@@ -45,6 +45,7 @@ flowchart TD
 | | [dspark.md](worker/dspark.md) | Kimi K3.1 Pro DSpark 专有设计：5 层 Aux 隐态、KDA 副流 RecoverSSM 提交与 SWA+Markov Draft 流水线 |
 | | [kimi-k3.md](worker/kimi-k3.md) | Kimi K3.1 Pro 与 `laoyaoOps`（SM103 AOT）接入设计：KDA/MLA+DSA 池布局、Latent MXFP4 MoE 与 Block AttnRes |
 | | [kda-over-ep.md](worker/kda-over-ep.md) | KDA 独立 TP 并行（`parallel.kda_tp_size`）：权重切分、统一 `shard_size` 全局状态池、全路径元数据全局化与 DRAM/NIXL 联动 |
+| | [pcp.md](worker/pcp.md) | Prefill 上下文并行（`cp_size > 1`）：`KVManager` 拓扑无关条带池、`CpPlanner`、MLA+DSA 页级 AllGatherKV、Weight-AG 与异构 `PCP8 → DP8` PD |
 | **kv_manager** | [kv-cache.md](kv_manager/kv-cache.md) | 本地 KV Cache 总体分层、对外 6 个接口与主链路 |
 | | [request-kv.md](kv_manager/request-kv.md) | 每条请求的 `RequestKV` 账本与 Full/SWA/KDA 组件规则 |
 | | [linear-state-snapshot.md](kv_manager/linear-state-snapshot.md) | LinearState（KDA）前缀快照顺路导出、Decode 双槽 COW 轮转与满载 best-effort 策略 |

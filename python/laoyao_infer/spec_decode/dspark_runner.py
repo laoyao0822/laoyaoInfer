@@ -137,6 +137,10 @@ class DSparkSpeculator(Speculator):
 
     def profile_workspace_bytes(self, max_reqs: int, max_cg_bs: int) -> int:
         if self.context_kv_only:
+            ps = get_parallel_state()
+            if ps.cp_size > 1:
+                # PCP 下 cp_rank=0 单步收集 chunk 全局 aux_hidden 写入 SWA，按对称预算预留 16K token 峰值。
+                return min(self.max_model_len, 16384) * self._aux_hidden_size * 2
             return 0
         # 仅在 output_rank 计入 draft_logits 静态池及 DraftGraph base_logits 静态缓冲（~2B/elem BF16）。
         vocab = self.cfg.draft_vocab_size

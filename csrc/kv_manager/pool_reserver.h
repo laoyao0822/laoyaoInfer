@@ -21,6 +21,10 @@ public:
     PoolReserver& operator=(const PoolReserver&) = delete;
 
     [[nodiscard]] bool has_pools() const noexcept { return !pool_map_.empty(); }
+    [[nodiscard]] bool is_striped(std::size_t group_id) const { return pool_map_.is_striped(group_id); }
+    // 条带组按 logical_idx % N 返回单池切片，常规组返回组内全部池。
+    [[nodiscard]] std::span<const PoolId> slot_pools(std::size_t group_id, std::span<const PoolId> group_pools,
+                                                     std::size_t logical_idx) const;
     [[nodiscard]] std::vector<std::vector<PoolId>> resolve_target_pools(std::span<const PoolId> target_pools,
                                                                         std::span<const std::size_t> needed) const;
     // 先快路径预留；余量不足时预检各缺口池可达性，再按池精准淘汰兜底并重试预留。

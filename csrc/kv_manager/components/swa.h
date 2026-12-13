@@ -73,16 +73,22 @@ public:
         return {.retained = true};
     }
 
-    // 统计从已确认窗口起点到 target_tokens (+ extra_query_tokens_) 仍缺失的逻辑页数。
-    std::size_t missing_slots(std::size_t confirmed_tokens, std::size_t target_tokens, std::size_t page_size) const {
-        if (target_tokens == 0) return 0;
+    // 统计从已确认窗口起点到 target_tokens (+ extra_query_tokens_) 仍缺失的逻辑页号列表。
+    std::vector<std::size_t> missing_slot_indices(std::size_t confirmed_tokens, std::size_t target_tokens,
+                                                  std::size_t page_size) const {
+        if (target_tokens == 0) return {};
         const auto first = window_start(confirmed_tokens, page_size);
         const auto end = pages_for_tokens(target_tokens + extra_query_tokens_, page_size);
-        std::size_t missing = 0;
+        std::vector<std::size_t> missing;
         for (std::size_t idx = first; idx < end; ++idx) {
-            if (slot(idx).empty()) ++missing;
+            if (slot(idx).empty()) missing.push_back(idx);
         }
         return missing;
+    }
+
+    // 统计从已确认窗口起点到 target_tokens (+ extra_query_tokens_) 仍缺失的逻辑页数。
+    std::size_t missing_slots(std::size_t confirmed_tokens, std::size_t target_tokens, std::size_t page_size) const {
+        return missing_slot_indices(confirmed_tokens, target_tokens, page_size).size();
     }
 
     // 将新分配的物理页按逻辑页号顺序填入当前窗口内的空槽。

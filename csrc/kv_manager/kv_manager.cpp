@@ -13,7 +13,8 @@ KVManager::KVManager(KVLayout layout, KVObserver* observer)
       allocator_(layout.pool_sizes, layout.pool_metas),
       prefixes_(layout.page_size, std::move(layout.groups), std::move(layout.policy_factory)),
       pool_map_(detail::KVPoolMap::build(prefixes_.group_count(), layout.pool_sizes.size(),
-                                         std::move(layout.group_pools), allocator_.metas())),
+                                         std::move(layout.group_pools), allocator_.metas(),
+                                         std::move(layout.group_striped))),
       reserver_(allocator_, prefixes_, pool_map_),
       observer_(observer),
       page_rollback_(std::make_shared<detail::PageRollbackBridge>(
@@ -32,6 +33,17 @@ std::vector<PoolCapacity> KVManager::capacities(bool include_reclaimable) const 
         caps[p].free = std::min(caps[p].total, caps[p].free + reclaimable);
     }
     return caps;
+}
+
+std::vector<std::vector<PoolId>> KVManager::striped_pool_groups() const {
+    std::vector<std::vector<PoolId>> out;
+    if (pool_map_.empty()) return out;
+    for (std::size_t g = 0; g < prefixes_.group_count(); ++g) {
+        if (!pool_map_.is_striped(g)) continue;
+        const auto pools = pool_map_.alloc_pools_of(g);
+        if (pools.size() > 1) out.emplace_back(pools.begin(), pools.end());
+    }
+    return out;
 }
 
 std::size_t KVManager::prefill_match_limit(std::size_t prompt_size) const {
@@ -288,6 +300,9 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
         PlannedTarget item;
         item.publish = target.publish;
         if (!target.publish) {
+            item.page_index =
+                prefixes_.groups()[target.group_id].publishes_working_slot() ? (target.end - 1) / local.chain.page_size()
+                                                                             : std::size_t{0};
             item.key = {BlockHash{}, target.group_id};
             item.produces = true;
             ++slot_counts[target.group_id];
@@ -323,9 +338,12 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
             if (!reserver_.has_pools()) throw std::logic_error("KVManager has no physical pools configured");
             per_group_pools = reserver_.resolve_target_pools(request.target_pools, slot_counts);
             std::vector<std::size_t> counts(allocator_.pool_count(), 0);
-            for (std::size_t g = 0; g < group_count; ++g) {
-                if (slot_counts[g] == 0) continue;
-                for (const PoolId pool : per_group_pools[g]) counts[pool] += slot_counts[g];
+            for (std::size_t i = 0; i < request.targets.size(); ++i) {
+                if (!planned[i].produces) continue;
+                const auto g = request.targets[i].group_id;
+                for (const PoolId pool : reserver_.slot_pools(g, per_group_pools[g], planned[i].page_index)) {
+                    ++counts[pool];
+                }
             }
             reservation = reserver_.try_reserve(counts);
             if (!reservation) return nullptr;
@@ -359,7 +377,9 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
         std::vector<PhysicalPage> allocated;
         if (item.produces) {
             if (reservation) {
-                allocated = reserver_.acquire_slot(per_group_pools[target.group_id], *reservation);
+                allocated = reserver_.acquire_slot(
+                    reserver_.slot_pools(target.group_id, per_group_pools[target.group_id], item.page_index),
+                    *reservation);
                 segment->pools.reserve(allocated.size());
                 for (const auto& p : allocated) segment->pools.push_back(p.pool_id);
             }
@@ -444,11 +464,11 @@ bool KVManager::prepare_mandatory(RequestKV& req, std::size_t target_tokens, std
                                   std::vector<std::shared_ptr<const MigrationLease>>* promotions) {
     sync_pending_ready(req);
     const auto group_count = req.groups.size();
-    std::vector<std::size_t> missing(group_count, 0);
+    std::vector<std::vector<std::size_t>> missing_indices(group_count);
     std::size_t total_missing = 0;
     for (std::size_t g = 0; g < group_count; ++g) {
-        missing[g] = req.groups[g].missing_slots(req.confirmed_tokens, target_tokens, req.page_size());
-        total_missing += missing[g];
+        missing_indices[g] = req.groups[g].missing_slot_indices(req.confirmed_tokens, target_tokens, req.page_size());
+        total_missing += missing_indices[g].size();
     }
 
     std::vector<std::size_t> promote_counts(group_count, 0);
@@ -462,13 +482,24 @@ bool KVManager::prepare_mandatory(RequestKV& req, std::size_t target_tokens, std
     }
 
     std::vector<std::size_t> needed(group_count, 0);
-    for (std::size_t g = 0; g < group_count; ++g) needed[g] = missing[g] + promote_counts[g];
+    for (std::size_t g = 0; g < group_count; ++g) needed[g] = missing_indices[g].size() + promote_counts[g];
     const auto per_group_pools = reserver_.resolve_target_pools(target_pools, needed);
 
     std::vector<std::size_t> counts(allocator_.pool_count(), 0);
     for (std::size_t g = 0; g < group_count; ++g) {
-        if (needed[g] == 0) continue;
-        for (const PoolId pool : per_group_pools[g]) counts[pool] += needed[g];
+        if (missing_indices[g].empty()) continue;
+        if (!reserver_.is_striped(g)) {
+            for (const PoolId pool : per_group_pools[g]) counts[pool] += missing_indices[g].size();
+        } else {
+            for (const std::size_t idx : missing_indices[g]) {
+                for (const PoolId pool : reserver_.slot_pools(g, per_group_pools[g], idx)) ++counts[pool];
+            }
+        }
+    }
+    for (const auto& ps : promote_slots) {
+        for (const PoolId pool : reserver_.slot_pools(ps.group_id, per_group_pools[ps.group_id], ps.page_idx)) {
+            ++counts[pool];
+        }
     }
 
     const auto reservation = reserver_.try_reserve(counts);
@@ -478,8 +509,17 @@ bool KVManager::prepare_mandatory(RequestKV& req, std::size_t target_tokens, std
         migrator_->commit_promotions(req, promote_slots, *reservation, per_group_pools, *promotions);
     }
     for (std::size_t g = 0; g < group_count; ++g) {
-        if (missing[g] == 0) continue;
-        auto allocated = reserver_.acquire_slots(per_group_pools[g], *reservation, missing[g]);
+        if (missing_indices[g].empty()) continue;
+        std::vector<SlotPages> allocated;
+        if (!reserver_.is_striped(g)) {
+            allocated = reserver_.acquire_slots(per_group_pools[g], *reservation, missing_indices[g].size());
+        } else {
+            allocated.reserve(missing_indices[g].size());
+            for (const std::size_t idx : missing_indices[g]) {
+                allocated.push_back(
+                    reserver_.acquire_slot(reserver_.slot_pools(g, per_group_pools[g], idx), *reservation));
+            }
+        }
         req.groups[g].fill_missing(req.confirmed_tokens, target_tokens, req.page_size(), allocated);
     }
     return true;

@@ -12,7 +12,9 @@ import torch
 import torch.nn as nn
 
 from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase, PagedBlockTableMixin
+from laoyao_infer.attention.pcp_mla_dsa import PcpMlaDsaExecutor, PcpMlaDsaMetadata
 from laoyao_infer.distributed.parallel_state import get_parallel_state
+from laoyao_infer.distributed.pcp_layout import PcpStepLayout
 from laoyao_infer.ipc.wire_codec import CacheGroupKind, CacheGroupSpec, GroupSlotDelta
 from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
 from laoyao_infer.layers.linear import MergedColumnParallelLinear, RowParallelLinear
@@ -246,6 +248,23 @@ class MlaDsaAttention(AttentionLayerBase):
 
         backend: MlaDsaBackend = ctx.attn_backends[self.local_group_id]  # type: ignore[assignment]
         meta = ctx.attn_metadata[self.local_group_id]
+
+        if ctx.cp_meta is not None:
+            assert backend.pcp_executor is not None
+            idx_k_raw: Optional[torch.Tensor] = None
+            idx_weights_pcp: Optional[torch.Tensor] = None
+            if self.has_dsa:
+                assert self.idx_wk_idx is not None and self.idx_wp_idx is not None
+                wk_off = self.in_proj.offsets[self.idx_wk_idx]
+                wp_off = self.in_proj.offsets[self.idx_wp_idx]
+                idx_k_raw = in_out[:, wk_off : wk_off + self.index_head_dim]
+                idx_weights_pcp = in_out[:, wp_off : wp_off + self.index_num_heads]
+            latent_out = backend.pcp_executor.forward_layer(
+                self, q_a_raw, c_kv_raw, k_pe, idx_k_raw, idx_weights_pcp, meta, ctx.cp_meta
+            )
+            attn_out = laoyao_ops.mla_value_gate(latent_out, self.w_uv_t, gate, w_uv_transposed=True)
+            return self.o_proj(attn_out.reshape(num_tokens, self.local_num_heads * self.v_head_dim))
+
         mla_cache = backend.mla_caches[self.local_layer_idx]
 
         idx_q: Optional[torch.Tensor] = None
@@ -339,7 +358,11 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
 
         self.mla_caches: list[torch.Tensor] = []
         self.idx_caches: list[torch.Tensor] = []
+        self.raw_pools: list[torch.Tensor] = []
         self._q_offsets_cache: dict[int, torch.Tensor] = {}
+        self.pcp_executor: Optional[PcpMlaDsaExecutor] = (
+            PcpMlaDsaExecutor(self) if get_parallel_state().cp_size > 1 else None
+        )
 
     def cache_group_spec(self) -> CacheGroupSpec:
         return CacheGroupSpec(CacheGroupKind.FULL)
@@ -361,23 +384,35 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
         return mla_b + idx_b
 
     def profile_workspace_bytes(self, max_decode_bs: int, max_model_len: int, page_size: int) -> int:
+        ws = 0
+        if get_parallel_state().cp_size > 1:
+            # 24 层共享单块逻辑页 AllGatherKV 工作区。
+            ws += (math.ceil(max_model_len / page_size) + 1) * self.page_bytes_per_layer(page_size)
         if self.index_kv_format is None or max_decode_bs <= 0:
-            return 0
+            return ws
         max_logits_len = max(1, math.ceil(max_model_len / page_size)) * page_size
         if max_logits_len <= self.index_topk:
-            return 0
-        return min(max_decode_bs * max_logits_len * 2, _DSA_DECODE_LOGITS_BUDGET_BYTES)
+            return ws
+        return ws + min(max_decode_bs * max_logits_len * 2, _DSA_DECODE_LOGITS_BUDGET_BYTES)
 
     def init_pool(self, hbm_pool: PhysicalKVPool, page_size: int, max_reqs: int, max_model_len: int) -> None:
-        self._init_block_table(max_reqs, max_model_len, page_size, self.device)
+        ps = get_parallel_state()
+        max_blocks_override = (
+            max(1, math.ceil(math.ceil((max_model_len + 16) / page_size) / ps.cp_size))
+            if ps.cp_size > 1
+            else None
+        )
+        self._init_block_table(max_reqs, max_model_len, page_size, self.device, max_blocks_override=max_blocks_override)
         mla_page_bytes, _ = self._page_layout(page_size)
         stride_bytes = hbm_pool.page_bytes_per_layer
         num_slots = hbm_pool.total_slots
 
         self.mla_caches = []
         self.idx_caches = []
+        self.raw_pools = []
         for l_idx in range(self._num_layers):
             raw = hbm_pool.layer_tensor(l_idx)  # [num_slots, stride_bytes] uint8
+            self.raw_pools.append(raw)
             if self.mla_kv_format == KVCacheFormat.BF16:
                 raw_bf16 = raw.view(torch.bfloat16)
                 mla_view = torch.as_strided(
@@ -407,6 +442,13 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
     def release_pool(self) -> None:
         self.mla_caches = []
         self.idx_caches = []
+        self.raw_pools = []
+        if self.pcp_executor is not None:
+            self.pcp_executor.release()
+
+    def prepare_pcp_metadata(self, global_batch: StepBatch, pcp_layout: PcpStepLayout) -> PcpMlaDsaMetadata:
+        assert self.pcp_executor is not None
+        return self.pcp_executor.prepare_metadata(global_batch, pcp_layout, self.block_table)
 
     def free_slots(self, freed_slots: list[int]) -> None:
         self._free_block_table_slots(freed_slots)

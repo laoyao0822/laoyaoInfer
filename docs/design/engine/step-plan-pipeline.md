@@ -10,7 +10,7 @@
 ```mermaid
 flowchart TD
     IN["StepPlan<br/>items (compute_domains) + migrations (MigrationLease)"] --> INIT["StepPlanPipeline 初始化草稿<br/>退场 on_finish() · 按 DP 域分发 · EP 空闲域转 Dummy"]
-    INIT --> P1["Phase 1 · Topology（只写 requests 归属/区间与 kind）<br/>未来：PPPlanner / CPPlanner"]
+    INIT --> P1["Phase 1 · Topology（只写 requests 归属/区间、cp_meta 与 kind）<br/>CpPlanner（cp_size > 1）· 未来：PPPlanner"]
     P1 --> P2["Phase 2 · Resource（只写 slots 与 transfers，同级正交）<br/>KvDeltaPlanner · KvTransferPlanner"]
     P2 --> P3["Phase 3 · ExecutionMeta（只读前两阶段，只写执行控制元信息）<br/>CudaGraphPlanner · EpMetaPlanner"]
     P3 --> FREEZE["StepPlanPipeline::freeze()<br/>冻结为 per-rank ExecutionPlan[]"]
@@ -20,7 +20,7 @@ flowchart TD
 
 | 阶段 | 允许修改的草稿字段 | 典型 Planner | 约束 |
 | --- | --- | --- | --- |
-| **`Topology`** | `requests` 归属/区间、`include_prompt`、`sample`、`kind` | 未来 `PPPlanner` / `CPPlanner` | 结束后每个 rank 跑哪些请求彻底定型 |
+| **`Topology`** | `requests` 归属/区间、`include_prompt`、`sample`、`kind`、`cp_meta` | `CpPlanner`（[PCP 设计](../worker/pcp.md)）、未来 `PPPlanner` | 结束后每个 rank 跑哪些请求与切分彻底定型 |
 | **`Resource`** | `requests[].slots`、`transfers` | [KvDeltaPlanner](kv-delta-planner.md)、[KvTransferPlanner](kv-transfer-planner.md) | 仅做物理池/页号翻译，不增删请求 |
 | **`ExecutionMeta`** | 集合通信对齐与执行形态元信息（`graph_meta`、`ep_meta`） | [CudaGraphPlanner](cuda-graph-planner.md)、[EpMetaPlanner](../../../csrc/engine/planner/ep_meta_planner.h) | 只能 padding 或回退 Eager，**绝不踢出请求** |
 

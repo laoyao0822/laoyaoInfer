@@ -1,0 +1,385 @@
+"""Page-level AllGatherKV Prefill Context Parallelism executor for NoPE MLA + DSA."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import TYPE_CHECKING, Optional
+
+import laoyao_ops
+from laoyao_ops import KVCacheFormat
+import torch
+
+from laoyao_infer.distributed.parallel_state import get_parallel_state
+from laoyao_infer.distributed.pcp_layout import PcpStepLayout
+from laoyao_infer.worker.forward_context import StepBatch
+
+if TYPE_CHECKING:
+    from laoyao_infer.attention.mla_dsa_attn import MlaDsaAttention, MlaDsaBackend
+
+_MLA_LATENT_DIM = 576
+_DSA_FUSED_PREFILL_HEADS = 32
+_DSA_INDEX_HEAD_DIM = 128
+
+
+@dataclass
+class PcpMlaDsaMetadata:
+    """Per-step precomputed indices shared across all 24 MLA+DSA layers under PCP."""
+
+    total_ws_pages: int                  # logical workspace pages (slot 0 = sink, slots 1..total_ws_pages active)
+    max_seq_len_cpu: int
+    seq_lens: torch.Tensor               # int32 [B]
+    ws_bt: torch.Tensor                  # int32 [B, max_tot_pages] mapping logical page -> ws slot
+    # History page AllGather indices (hist_k_per_rank == 0 when all requests start at pos 0)
+    hist_k_per_rank: int
+    hist_local_phys: torch.Tensor        # int64 [n_local_hist] physical slots in this rank's pool
+    hist_gather_src: torch.Tensor        # int64 [H_pages] flat indices into [CP * hist_k_per_rank]
+    hist_ws_dst: torch.Tensor            # int64 [H_pages] workspace page slots
+    # New token scatter into logical workspace & owned-page persistence into local pool
+    new_ws_pages: torch.Tensor           # int64 [T_global] workspace page slot per global new token
+    new_tok_offsets: torch.Tensor        # int64 [T_global] intra-page offset per global new token
+    persist_src_ws: torch.Tensor         # int64 [n_owned_new_pages] workspace page slots owned by this CP rank
+    persist_dst_phys: torch.Tensor       # int64 [n_owned_new_pages] local physical pool slots for owned pages
+    # Local Zigzag query attention indices
+    local_positions: torch.Tensor        # int32 [local_valid]
+    local_q_token_to_seq: torch.Tensor   # int32 [local_valid]
+    cu_kv_lens: torch.Tensor             # int32 [B + 1]
+    kv_token_to_seq: torch.Tensor        # int32 [sum(seq_lens)]
+    local_cu_seqlen_ks: torch.Tensor     # int32 [local_valid]
+    local_cu_seqlen_ke: torch.Tensor     # int32 [local_valid]
+
+
+class PcpMlaDsaExecutor:
+    """Executes page-striped AllGatherKV MLA+DSA Prefill using existing SM103 AOT kernels."""
+
+    def __init__(self, backend: MlaDsaBackend) -> None:
+        self.backend = backend
+        self._ws_raw: Optional[torch.Tensor] = None
+        self._local_slots_cache: dict[int, torch.Tensor] = {}
+
+    def release(self) -> None:
+        self._ws_raw = None
+        self._local_slots_cache.clear()
+
+    def _get_local_slots(self, n: int) -> torch.Tensor:
+        t = self._local_slots_cache.get(n)
+        if t is None:
+            t = torch.arange(n, dtype=torch.int32, device=self.backend.device)
+            self._local_slots_cache[n] = t
+        return t
+
+    def _get_workspace(self, total_ws_pages: int, page_bytes: int) -> torch.Tensor:
+        need = total_ws_pages + 1
+        if self._ws_raw is None or self._ws_raw.shape[0] < need or self._ws_raw.shape[1] != page_bytes:
+            self._ws_raw = torch.empty((need, page_bytes), dtype=torch.uint8, device=self.backend.device)
+            self._ws_raw[0].zero_()
+        return self._ws_raw[:need]
+
+    def prepare_metadata(
+        self,
+        global_batch: StepBatch,
+        pcp_layout: PcpStepLayout,
+        block_table: torch.Tensor,
+    ) -> PcpMlaDsaMetadata:
+        dev = self.backend.device
+        page_size = self.backend.page_size
+        cp_size = pcp_layout.cp_size
+        cp_rank = pcp_layout.cp_rank
+        bs = len(global_batch.q_lens_cpu)
+        max_seq_len = max(global_batch.seq_lens_cpu) if global_batch.seq_lens_cpu else 0
+        max_tot_pages = max(1, math.ceil(max_seq_len / page_size))
+
+        ws_bt_cpu = [[0] * max_tot_pages for _ in range(bs)]
+        ws_cursor = 1  # slot 0 永久留作 padding sink
+
+        hist_owned_by_rank: list[list[tuple[int, int, int]]] = [[] for _ in range(cp_size)]
+        new_ws_pages_cpu: list[int] = []
+        new_tok_offsets_cpu: list[int] = []
+        persist_src_ws_cpu: list[int] = []
+        persist_req_slots_cpu: list[int] = []
+        persist_local_m_cpu: list[int] = []
+
+        cu_kv_cpu: list[int] = [0]
+
+        for req_i, (slot, ql, sl) in enumerate(
+            zip(global_batch.req_slots_cpu, global_batch.q_lens_cpu, global_batch.seq_lens_cpu)
+        ):
+            begin = sl - ql
+            tot_pages = math.ceil(sl / page_size)
+            hist_pages = math.ceil(begin / page_size)
+            first_new_page = begin // page_size
+            ws_base = ws_cursor
+            ws_cursor += tot_pages
+
+            for g in range(tot_pages):
+                ws_bt_cpu[req_i][g] = ws_base + g
+            for g in range(hist_pages):
+                hist_owned_by_rank[g % cp_size].append((ws_base + g, slot, g // cp_size))
+            for pos in range(begin, sl):
+                new_ws_pages_cpu.append(ws_base + pos // page_size)
+                new_tok_offsets_cpu.append(pos % page_size)
+            for g in range(first_new_page, tot_pages):
+                if g % cp_size == cp_rank:
+                    persist_src_ws_cpu.append(ws_base + g)
+                    persist_req_slots_cpu.append(slot)
+                    persist_local_m_cpu.append(g // cp_size)
+
+            cu_kv_cpu.append(cu_kv_cpu[-1] + sl)
+
+        hist_k = max((len(items) for items in hist_owned_by_rank), default=0)
+        if hist_k > 0:
+            my_hist = hist_owned_by_rank[cp_rank]
+            if my_hist:
+                r_idx = torch.tensor([s for _, s, _ in my_hist], dtype=torch.long, device=dev)
+                m_idx = torch.tensor([m for _, _, m in my_hist], dtype=torch.long, device=dev)
+                hist_local_phys = block_table[r_idx, m_idx].long()
+            else:
+                hist_local_phys = torch.empty((0,), dtype=torch.long, device=dev)
+            hist_gather_src_cpu: list[int] = []
+            hist_ws_dst_cpu: list[int] = []
+            for r in range(cp_size):
+                for j, (ws_slot, _, _) in enumerate(hist_owned_by_rank[r]):
+                    hist_gather_src_cpu.append(r * hist_k + j)
+                    hist_ws_dst_cpu.append(ws_slot)
+            hist_gather_src = torch.tensor(hist_gather_src_cpu, dtype=torch.long, device=dev)
+            hist_ws_dst = torch.tensor(hist_ws_dst_cpu, dtype=torch.long, device=dev)
+        else:
+            empty_l = torch.empty((0,), dtype=torch.long, device=dev)
+            hist_local_phys = empty_l
+            hist_gather_src = empty_l
+            hist_ws_dst = empty_l
+
+        if persist_src_ws_cpu:
+            pr_idx = torch.tensor(persist_req_slots_cpu, dtype=torch.long, device=dev)
+            pm_idx = torch.tensor(persist_local_m_cpu, dtype=torch.long, device=dev)
+            persist_dst_phys = block_table[pr_idx, pm_idx].long()
+            persist_src_ws = torch.tensor(persist_src_ws_cpu, dtype=torch.long, device=dev)
+        else:
+            empty_l = torch.empty((0,), dtype=torch.long, device=dev)
+            persist_dst_phys = empty_l
+            persist_src_ws = empty_l
+
+        cu_kv_t = torch.tensor(cu_kv_cpu, dtype=torch.int32, device=dev)
+        if pcp_layout.local_valid_tokens > 0:
+            local_ks = cu_kv_t.index_select(0, pcp_layout.local_q_token_to_seq.long())
+            local_ke = local_ks + pcp_layout.local_positions + 1
+        else:
+            empty_i32 = torch.empty((0,), dtype=torch.int32, device=dev)
+            local_ks = empty_i32
+            local_ke = empty_i32
+
+        kv_tok_to_seq = torch.repeat_interleave(
+            torch.arange(bs, dtype=torch.int32, device=dev), global_batch.seq_lens
+        )
+        return PcpMlaDsaMetadata(
+            total_ws_pages=ws_cursor - 1,
+            max_seq_len_cpu=max_seq_len,
+            seq_lens=global_batch.seq_lens,
+            ws_bt=torch.tensor(ws_bt_cpu, dtype=torch.int32, device=dev),
+            hist_k_per_rank=hist_k,
+            hist_local_phys=hist_local_phys,
+            hist_gather_src=hist_gather_src,
+            hist_ws_dst=hist_ws_dst,
+            new_ws_pages=torch.tensor(new_ws_pages_cpu, dtype=torch.long, device=dev),
+            new_tok_offsets=torch.tensor(new_tok_offsets_cpu, dtype=torch.long, device=dev),
+            persist_src_ws=persist_src_ws,
+            persist_dst_phys=persist_dst_phys,
+            local_positions=pcp_layout.local_positions,
+            local_q_token_to_seq=pcp_layout.local_q_token_to_seq,
+            cu_kv_lens=cu_kv_t,
+            kv_token_to_seq=kv_tok_to_seq,
+            local_cu_seqlen_ks=local_ks,
+            local_cu_seqlen_ke=local_ke,
+        )
+
+    def forward_layer(
+        self,
+        layer: MlaDsaAttention,
+        q_a_raw: torch.Tensor,
+        c_kv_raw: torch.Tensor,
+        k_pe: torch.Tensor,
+        idx_k_raw: Optional[torch.Tensor],
+        idx_weights: Optional[torch.Tensor],
+        meta: PcpMlaDsaMetadata,
+        pcp_layout: PcpStepLayout,
+    ) -> torch.Tensor:
+        ps = get_parallel_state()
+        backend = self.backend
+        dev = backend.device
+        page_size = backend.page_size
+        num_tokens = q_a_raw.shape[0]
+        raw_pool = backend.raw_pools[layer.local_layer_idx]
+        page_stride = raw_pool.shape[1]
+        mla_page_bytes, _ = backend._page_layout(page_size)
+        mla_row_b = backend._mla_row_bytes
+        idx_row_b = backend._idx_row_bytes
+        # 16B 对齐确保 dsa_fused_prologue 命中 4-CTA 快速路径（mla_ok_fast & idx_ok_fast）。
+        packed_row_b = (mla_row_b + idx_row_b + 15) & ~15
+
+        # 1. 本地 Zigzag prologue：1-token block 紧凑写入 [P, mla_row | idx_row]。
+        local_packed = torch.empty((num_tokens, packed_row_b), dtype=torch.uint8, device=dev)
+        local_slots = self._get_local_slots(num_tokens)
+        idx_q: Optional[torch.Tensor] = None
+        if layer.has_dsa:
+            assert idx_k_raw is not None and idx_weights is not None
+            mla_scratch = torch.as_strided(local_packed, (num_tokens, 1, mla_row_b), (packed_row_b, mla_row_b, 1))
+            idx_scratch = torch.as_strided(
+                local_packed,
+                (num_tokens, 1, idx_row_b),
+                (packed_row_b, idx_row_b, 1),
+                storage_offset=mla_row_b,
+            )
+            q_latent, _ = laoyao_ops.dsa_fused_prologue(
+                q_a_raw,
+                c_kv_raw,
+                k_pe,
+                idx_k_raw,
+                layer.q_a_layernorm.weight,
+                layer.kv_a_layernorm.weight,
+                layer.indexer_k_norm.weight,  # type: ignore[union-attr]
+                layer.indexer_k_norm.bias,  # type: ignore[union-attr]
+                layer.rms_norm_eps,
+                None,
+                mla_scratch,
+                local_slots,
+                idx_scratch,
+                local_slots,
+                mla_kv_format=backend.mla_kv_format,
+                index_kv_format=backend.index_kv_format,
+                mla_k_scale=backend.mla_k_scale,
+            )
+            q_out = layer.q_proj(q_latent)
+            q_full = q_out[:, : layer._local_q_dim].unflatten(1, (layer.local_num_heads, layer.qk_head_dim))
+            idx_q = q_out[:, layer._local_q_dim : layer._local_q_dim + layer._index_q_dim].unflatten(
+                1, (layer.index_num_heads, layer.index_head_dim)
+            )
+        else:
+            q_latent, c_kv = laoyao_ops.fused_q_kv_rmsnorm(
+                q_a_raw, c_kv_raw, layer.q_a_layernorm.weight, layer.kv_a_layernorm.weight, eps=layer.rms_norm_eps
+            )
+            if backend.mla_kv_format == KVCacheFormat.BF16:
+                mla_scratch = torch.as_strided(
+                    local_packed.view(torch.bfloat16),
+                    (num_tokens, 1, _MLA_LATENT_DIM),
+                    (packed_row_b // 2, _MLA_LATENT_DIM, 1),
+                )
+            else:
+                mla_scratch = torch.as_strided(local_packed, (num_tokens, 1, mla_row_b), (packed_row_b, mla_row_b, 1))
+            laoyao_ops.mla_kv_cache_insert(
+                c_kv,
+                k_pe,
+                mla_scratch,
+                local_slots,
+                kv_format=backend.mla_kv_format,
+                k_scale=backend.mla_k_scale,
+            )
+            q_full = layer.q_proj(q_latent).view(num_tokens, layer.local_num_heads, layer.qk_head_dim)
+
+        # 2. 构造共享逻辑页工作区：History 页 AllGather（若有前缀命中/前序 chunk）+ New token AllGather 写入。
+        ws_raw = self._get_workspace(meta.total_ws_pages, page_stride)
+        w_slots = ws_raw.shape[0]
+        if meta.hist_k_per_rank > 0:
+            n_my = meta.hist_local_phys.numel()
+            if n_my == meta.hist_k_per_rank:
+                local_hist = raw_pool.index_select(0, meta.hist_local_phys)
+            else:
+                local_hist = torch.zeros((meta.hist_k_per_rank, page_stride), dtype=torch.uint8, device=dev)
+                if n_my > 0:
+                    local_hist[:n_my].copy_(raw_pool.index_select(0, meta.hist_local_phys))
+            gathered_hist = ps.cp_all_gather(local_hist)
+            ws_raw.index_copy_(0, meta.hist_ws_dst, gathered_hist.index_select(0, meta.hist_gather_src))
+
+        global_packed = pcp_layout.gather_to_global(local_packed)
+        ws_mla_u8 = torch.as_strided(ws_raw, (w_slots, page_size, mla_row_b), (page_stride, mla_row_b, 1))
+        ws_mla_u8[meta.new_ws_pages, meta.new_tok_offsets] = global_packed[:, :mla_row_b]
+        if idx_row_b > 0:
+            idx_data_b = _DSA_INDEX_HEAD_DIM // 2 if backend.index_kv_format == KVCacheFormat.MXFP4 else _DSA_INDEX_HEAD_DIM
+            idx_scale_b = idx_row_b - idx_data_b
+            ws_idx_data = torch.as_strided(
+                ws_raw,
+                (w_slots, page_size, idx_data_b),
+                (page_stride, idx_data_b, 1),
+                storage_offset=mla_page_bytes,
+            )
+            ws_idx_scale = torch.as_strided(
+                ws_raw,
+                (w_slots, page_size, idx_scale_b),
+                (page_stride, idx_scale_b, 1),
+                storage_offset=mla_page_bytes + page_size * idx_data_b,
+            )
+            ws_idx_data[meta.new_ws_pages, meta.new_tok_offsets] = global_packed[:, mla_row_b : mla_row_b + idx_data_b]
+            ws_idx_scale[meta.new_ws_pages, meta.new_tok_offsets] = global_packed[
+                :, mla_row_b + idx_data_b : mla_row_b + idx_row_b
+            ]
+
+        # 3. 仅将归属本 CP rank 的新页（g % CP == cp_rank）持久化回本卡 PhysicalKVPool。
+        if meta.persist_dst_phys.numel() > 0:
+            raw_pool.index_copy_(0, meta.persist_dst_phys, ws_raw.index_select(0, meta.persist_src_ws))
+
+        # 4. 本地有效 Zigzag Query 执行 TopK + Sparse MLA（原生支持非连续 Zigzag 因果区间）。
+        local_valid = pcp_layout.local_valid_tokens
+        if local_valid == 0:
+            return torch.zeros((num_tokens, layer.local_num_heads, layer.kv_lora_rank), dtype=torch.bfloat16, device=dev)
+
+        q_nope, q_pe = q_full[:local_valid].split((layer.qk_nope_head_dim, layer.qk_rope_head_dim), dim=-1)
+        q_nope_abs = torch.bmm(q_nope.transpose(0, 1), layer.w_uk).transpose(0, 1)
+        q_mla = laoyao_ops.mla_q_concat_quant(q_nope_abs, q_pe, q_scale=backend.mla_q_scale)
+
+        if backend.mla_kv_format == KVCacheFormat.BF16:
+            ws_raw_bf16 = ws_raw.view(torch.bfloat16)
+            ws_mla = torch.as_strided(ws_raw_bf16, (w_slots, page_size, _MLA_LATENT_DIM), (page_stride // 2, _MLA_LATENT_DIM, 1))
+        else:
+            ws_mla = ws_mla_u8
+
+        use_dsa_sparse = layer.has_dsa and meta.max_seq_len_cpu > layer.index_topk
+        if not use_dsa_sparse:
+            cols = torch.arange(meta.max_seq_len_cpu, dtype=torch.int32, device=dev).unsqueeze(0)
+            topk = torch.where(cols <= meta.local_positions.unsqueeze(1), cols, -1)
+        else:
+            assert idx_q is not None and idx_weights is not None
+            ws_idx = torch.as_strided(
+                ws_raw,
+                (w_slots, page_size, idx_row_b),
+                (page_stride, idx_row_b, 1),
+                storage_offset=mla_page_bytes,
+            )
+            q_idx, q_sc, w_fold = backend._quant_indexer_q(
+                idx_q[:local_valid], idx_weights[:local_valid], layer.index_weight_scale
+            )
+            k_gath, k_sc = laoyao_ops.dsa_indexer_k_gather(
+                ws_idx, meta.ws_bt, meta.cu_kv_lens, meta.kv_token_to_seq, meta.seq_lens, kv_format=backend.index_kv_format  # type: ignore[arg-type]
+            )
+            if layer.index_num_heads == _DSA_FUSED_PREFILL_HEADS:
+                topk = laoyao_ops.dsa_fused_mqa_topk_prefill(
+                    q_idx,
+                    k_gath,
+                    k_sc,
+                    w_fold,
+                    meta.local_cu_seqlen_ks,
+                    meta.local_cu_seqlen_ke,
+                    q_scales=q_sc,
+                    kv_format=backend.index_kv_format,  # type: ignore[arg-type]
+                    top_k=layer.index_topk,
+                )
+            else:
+                logits = laoyao_ops.dsa_indexer_mqa_logits_prefill(
+                    q_idx,
+                    k_gath,
+                    k_sc,
+                    w_fold,
+                    meta.local_cu_seqlen_ks,
+                    meta.local_cu_seqlen_ke,
+                    q_scales=q_sc,
+                    kv_format=backend.index_kv_format,  # type: ignore[arg-type]
+                    max_seqlen_k=meta.max_seq_len_cpu,
+                )
+                row_starts = torch.zeros_like(meta.local_cu_seqlen_ks)
+                row_ends = meta.local_cu_seqlen_ke - meta.local_cu_seqlen_ks
+                topk = laoyao_ops.dsa_topk_select(logits, row_starts, row_ends, top_k=layer.index_topk)
+
+        valid_out = backend._run_sparse_mla(q_mla, ws_mla, meta.local_q_token_to_seq, meta.ws_bt, topk, layer.scale)
+        if local_valid == num_tokens:
+            return valid_out
+        full_out = torch.zeros((num_tokens, layer.local_num_heads, layer.kv_lora_rank), dtype=valid_out.dtype, device=dev)
+        full_out[:local_valid].copy_(valid_out)
+        return full_out
