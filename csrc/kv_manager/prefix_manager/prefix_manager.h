@@ -57,8 +57,8 @@ public:
     // 单次持锁按多个候选存储池集合并行统计各自已发布且可恢复的连续前缀长度（不加 pin、不刷新 LRU）。
     [[nodiscard]] std::vector<std::size_t> match_tokens_by_pools(
         const BlockHashChain& chain, std::span<const std::span<const PoolId>> pool_sets) const;
-    // 保护键对应的已发布槽位，缺失时返回空凭据。
-    [[nodiscard]] PrefixPin pin_ready(const PrefixKey& key);
+    // 保护键对应的已发布槽位，缺失或物理页不落入 allowed_pools（非空时）时返回空凭据。
+    [[nodiscard]] PrefixPin pin_ready(const PrefixKey& key, std::span<const PoolId> allowed_pools = {});
     // 只读判断指定键是否已发布进前缀索引（不加 pin、不刷新 LRU）。
     [[nodiscard]] bool contains(const PrefixKey& key) const;
     // 为后台原地迁址锁定一个当前无 pin 的已发布槽位（不刷新 LRU 访问时间）；缺失或已有活跃 pin 返回空凭据。

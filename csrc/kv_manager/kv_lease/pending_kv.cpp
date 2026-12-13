@@ -21,18 +21,40 @@ PendingKV::~PendingKV() {
     }
 }
 
-// 只有已经取得 pin 的结果可以转为 Ready。失败时级联关闭所有依赖它的在途下游段。
-void PendingKV::finish(Segment& segment, Producers* producers, PrefixPin pin) {
+PendingKV::Segment::~Segment() {
+    if (owned_resource && !owned_resource->pages.empty()) {
+        if (auto bridge = rollback.lock(); bridge && bridge->release_pages) {
+            bridge->release_pages(owned_resource->pages);
+        }
+    }
+}
+
+// 只有已经取得 pin 或本域独占资源的结果可以转为 Ready。失败时级联关闭所有依赖它的在途下游段。
+void PendingKV::finish(Segment& segment, Producers* producers, PrefixPin pin,
+                       std::optional<PrefixResource> owned_resource,
+                       std::weak_ptr<detail::PageRollbackBridge> rollback) {
+    auto erase_producer = [](Producers* p, const Segment& seg) {
+        if (!p) return;
+        const auto it = p->by_key.find(seg.key);
+        if (it == p->by_key.end()) return;
+        std::erase_if(it->second, [&seg](const auto& sp) { return sp.get() == &seg; });
+        if (it->second.empty()) p->by_key.erase(it);
+    };
+
     std::vector<std::shared_ptr<Segment>> owned;
     std::unique_lock<std::mutex> lock;
     if (producers) lock = std::unique_lock(producers->mutex);
     if (segment.state != State::Pending) return;
-    if (pin.size()) {
+    if (pin.size() || owned_resource) {
         segment.state = State::Ready;
         segment.pin = std::move(pin);
+        if (owned_resource) {
+            segment.owned_resource = std::move(owned_resource);
+            segment.rollback = std::move(rollback);
+        }
         segment.inputs.clear();
         segment.dependents.clear();
-        if (producers) producers->by_key.erase(segment.key);
+        erase_producer(producers, segment);
         return;
     }
 
@@ -43,7 +65,7 @@ void PendingKV::finish(Segment& segment, Producers* producers, PrefixPin pin) {
         if (current->state != State::Pending) continue;
         current->state = State::Failed;
         current->inputs.clear();
-        if (producers) producers->by_key.erase(current->key);
+        erase_producer(producers, *current);
         auto deps = std::move(current->dependents);
         for (const auto& weak : deps) {
             if (auto dep = weak.lock(); dep && dep->state == State::Pending) {

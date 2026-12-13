@@ -55,15 +55,49 @@ void KVManager::apply_prefix_resource(RequestKV& req, const PrefixResource& reso
     if (!result.replaced.empty()) reserver_.release_pages(result.replaced);
 }
 
+namespace {
+
+bool all_pools_allowed(std::span<const PoolId> pools, std::span<const PoolId> allowed_pools) {
+    return allowed_pools.empty() ||
+           (!pools.empty() && std::ranges::all_of(pools, [allowed_pools](PoolId p) {
+                return std::ranges::find(allowed_pools, p) != allowed_pools.end();
+            }));
+}
+
+bool all_pages_allowed(std::span<const PhysicalPage> pages, std::span<const PoolId> allowed_pools) {
+    return allowed_pools.empty() ||
+           (!pages.empty() && std::ranges::all_of(pages, [allowed_pools](const PhysicalPage& p) {
+                return std::ranges::find(allowed_pools, p.pool_id) != allowed_pools.end();
+            }));
+}
+
+}  // namespace
+
 void KVManager::sync_pending_ready(RequestKV& req) {
     const auto& pending = req.grant.pending;
     if (!pending) return;
+    bool all_ready = true;
+    std::vector<std::size_t> group_max_end(req.groups.size(), std::max(req.confirmed_tokens, req.grant.matched_tokens));
     for (std::size_t i = 0; i < pending->size(); ++i) {
-        if (!pending->publishes(i)) continue;
         const auto& segment = (*pending)[i];
-        if (segment.state == PendingKV::State::Ready && segment.pin.size() > 0) {
-            apply_prefix_resource(req, segment.pin[0]);
+        if (segment.state != PendingKV::State::Ready) {
+            all_ready = false;
+            continue;
         }
+        if (pending->publishes(i)) {
+            if (const auto* res = segment.ready_resource()) {
+                apply_prefix_resource(req, *res);
+                if (res->group_id < group_max_end.size()) {
+                    group_max_end[res->group_id] = std::max(group_max_end[res->group_id], res->end);
+                }
+            }
+        } else if (segment.key.group_id < group_max_end.size()) {
+            group_max_end[segment.key.group_id] = std::max(group_max_end[segment.key.group_id], segment.end);
+        }
+    }
+    if (all_ready && !group_max_end.empty()) {
+        const auto common_end = *std::ranges::min_element(group_max_end);
+        if (common_end > req.confirmed_tokens) trim_request(req, common_end);
     }
 }
 
@@ -262,11 +296,17 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
         }
         item.page_index = target.end / local.chain.page_size() - 1;
         item.key = PrefixKey{local.chain.pages()[item.page_index], target.group_id};
-        item.ready = prefixes_.pin_ready(item.key);
+        item.ready = prefixes_.pin_ready(item.key, request.allowed_pools);
         if (item.ready.size() == 0) {
             if (auto it = producers_->by_key.find(item.key); it != producers_->by_key.end()) {
-                item.existing = it->second;
-            } else if (!new_by_key.contains(item.key)) {
+                for (const auto& candidate : it->second) {
+                    if (all_pools_allowed(candidate->pools, request.allowed_pools)) {
+                        item.existing = candidate;
+                        break;
+                    }
+                }
+            }
+            if (!item.existing && !new_by_key.contains(item.key)) {
                 item.produces = true;
                 new_by_key.emplace(item.key, i);
                 ++slot_counts[target.group_id];
@@ -320,7 +360,10 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
         if (item.produces) {
             if (reservation) {
                 allocated = reserver_.acquire_slot(per_group_pools[target.group_id], *reservation);
+                segment->pools.reserve(allocated.size());
+                for (const auto& p : allocated) segment->pools.push_back(p.pool_id);
             }
+            segment->allowed_pools.assign(request.allowed_pools.begin(), request.allowed_pools.end());
             segment->production_id = next_production_id_++;
             std::lock_guard lock(producers_->mutex);
             for (auto index : target.after) {
@@ -328,7 +371,7 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
                 segment->inputs.push_back(input);
                 if (input->state == PendingKV::State::Pending) input->dependents.push_back(segment);
             }
-            if (item.publish) producers_->by_key.emplace(item.key, segment);
+            if (item.publish) producers_->by_key[item.key].push_back(segment);
         } else {
             segment->state = PendingKV::State::Ready;
             segment->pin = std::move(item.ready);
@@ -379,9 +422,21 @@ bool KVManager::settle(const Completion& completion) {
 
     auto published = prefixes_.publish_and_pin(
         segment.key, {segment.key.group_id, segment.end, SlotPages(pages.begin(), pages.end())}, segment.parent);
-    if (published.accepted) reserver_.acquire_pages(pages);
-    PendingKV::finish(segment, producers_.get(), std::move(published.pin));
-    return published.accepted;
+    if (published.accepted) {
+        reserver_.acquire_pages(pages);
+        PendingKV::finish(segment, producers_.get(), std::move(published.pin));
+        return true;
+    }
+    if (published.pin.size() > 0 && all_pages_allowed(published.pin[0].pages, segment.allowed_pools)) {
+        PendingKV::finish(segment, producers_.get(), std::move(published.pin));
+        return false;
+    }
+    // 全局前缀表已由其他不兼容池域（如多 DP 另一域）占用：保留本域自产物理页，经段内 RAII 交付给本域请求与搭便车方。
+    reserver_.acquire_pages(pages);
+    PendingKV::finish(segment, producers_.get(), {},
+                      PrefixResource{segment.key.group_id, segment.end, SlotPages(pages.begin(), pages.end())},
+                      page_rollback_);
+    return false;
 }
 
 // 为单条请求备齐到 target_tokens 的全部必选槽位：按需合并 L2 升迁与新增缺口做一次原子预留并写入块表。

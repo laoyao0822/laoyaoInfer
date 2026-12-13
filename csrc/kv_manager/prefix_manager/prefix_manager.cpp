@@ -268,8 +268,8 @@ std::vector<std::size_t> PrefixManager::match_tokens_by_pools(
     return hits;
 }
 
-// 只查指定哈希的组槽，并在索引锁内取得引用。
-PrefixPin PrefixManager::pin_ready(const PrefixKey& key) {
+// 只查指定哈希的组槽，并在索引锁内取得引用；allowed_pools 非空时校验全部物理页均落在该集合内。
+PrefixPin PrefixManager::pin_ready(const PrefixKey& key, std::span<const PoolId> allowed_pools) {
     auto& index = *index_;
     if (key.group_id >= index.groups.size()) return {};
     std::lock_guard lock(index.mutex);
@@ -277,6 +277,7 @@ PrefixPin PrefixManager::pin_ready(const PrefixKey& key) {
     if (it == index.entries.end()) return {};
     auto& slot = it->second.slots[key.group_id];
     if (!slot.key) return {};
+    if (!allowed_pools.empty() && !detail::all_pages_in_pools(slot.resource.pages, allowed_pools)) return {};
     PrefixPin pin;
     pin.slots_.push_back(&slot);
     pin.acquire(index_);

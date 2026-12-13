@@ -712,6 +712,99 @@ void kda_prefill_export_decode_cow_rotation_latest_only_and_full_pool() {
     CHECK(tight.find_request("R1")->groups[1].restore_from().empty());
 }
 
+// 多 DP 域 PendingKV 池隔离与同域去重：
+// 1) DP0 已发布前缀到 pool 0 时，DP1（allowed/target={1}）不跨池错绑 pool 0，且 settle 后不丢失自产 pool 1 页；
+// 2) 同域并发请求共享同一生产段，跨域并发请求各自独立生产，退出后零泄漏。
+void pending_kv_multi_domain_pool_isolation_and_dedup() {
+    KVManager kv({
+        .page_size = 4,
+        .cache_namespace = "dp-pending-iso",
+        .groups = {CacheGroup::full()},
+        .pool_sizes = {8, 8},
+        .group_pools = {{0, 1}},
+        .pool_metas = {PoolMeta{.tier = PoolTier::DeviceHBM, .domain_id = 0},
+                       PoolMeta{.tier = PoolTier::DeviceHBM, .domain_id = 1}},
+    });
+    const std::array<PoolId, 1> dp0{0};
+    const std::array<PoolId, 1> dp1{1};
+    const auto p8 = std::span(tokens).first(8);
+    const std::array targets{Target{0, 4}, Target{0, 8}};
+
+    // 1) DP0 先经 PendingKV 发布两页到 pool 0。
+    auto g0 = kv.exchange(std::array{Request{.request_id = "dp0-seed",
+                                             .token_ids = p8,
+                                             .targets = targets,
+                                             .allowed_pools = dp0,
+                                             .allocate_targets = true,
+                                             .target_pools = dp0}})
+                  .grants[0];
+    CHECK(g0.pending && g0.pending->produces(0) && g0.pending->produces(1));
+    CHECK(g0.pending->dst_pages(0)[0].pool_id == 0 && g0.pending->dst_pages(1)[0].pool_id == 0);
+    CHECK(kv.exchange({}, std::array{Completion::succeed(g0.pending, 0), Completion::succeed(g0.pending, 1)}).accepted ==
+          std::vector<bool>({true, true}));
+    g0.pending.reset();
+    (void)kv.exchange({}, {}, std::array<std::string, 1>{"dp0-seed"});
+    CHECK(kv.capacities()[0].free == 6 && kv.capacities()[1].free == 8);
+
+    // 2) DP1 拉取同前缀，且同域并发第二条请求搭便车：两者均须落入 pool 1，绝不拿到 DP0 的 pool 0！
+    auto g1a = kv.exchange(std::array{Request{.request_id = "dp1-a",
+                                              .token_ids = p8,
+                                              .targets = targets,
+                                              .allowed_pools = dp1,
+                                              .allocate_targets = true,
+                                              .target_pools = dp1}})
+                   .grants[0];
+    auto g1b = kv.exchange(std::array{Request{.request_id = "dp1-b",
+                                              .token_ids = p8,
+                                              .targets = targets,
+                                              .allowed_pools = dp1,
+                                              .allocate_targets = true,
+                                              .target_pools = dp1}})
+                   .grants[0];
+    CHECK(g1a.pending && g1a.pending->produces(0) && g1a.pending->produces(1));
+    CHECK(g1a.pending->dst_pages(0)[0].pool_id == 1 && g1a.pending->dst_pages(1)[0].pool_id == 1);
+    CHECK(g1b.pending && !g1b.pending->produces(0) && !g1b.pending->produces(1));
+    (void)kv.exchange({}, std::array{Completion::succeed(g1a.pending, 0), Completion::succeed(g1a.pending, 1)});
+    (void)kv.exchange(std::array{Request{"dp1-a", p8, {}, dp1}, Request{"dp1-b", p8, {}, dp1}});
+    g1a.pending.reset();
+    g1b.pending.reset();
+    for (const char* rid : {"dp1-a", "dp1-b"}) {
+        const auto* rkv = kv.find_request(rid);
+        CHECK(rkv != nullptr && rkv->confirmed_tokens == 8);
+        CHECK(rkv->groups[0].slot(0)[0].pool_id == 1 && rkv->groups[0].slot(1)[0].pool_id == 1);
+    }
+    (void)kv.exchange({}, {}, std::array<std::string, 2>{"dp1-a", "dp1-b"});
+    CHECK(kv.capacities()[0].free == 6 && kv.capacities()[1].free == 8);
+
+    // 3) 全新前缀在 DP0 / DP1 并发在途拉取：互不跨池搭便车，各自落入本域池且无泄漏。
+    const std::array<std::int32_t, 8> fresh{91, 92, 93, 94, 95, 96, 97, 98};
+    auto c0 = kv.exchange(std::array{Request{.request_id = "c-dp0",
+                                             .token_ids = fresh,
+                                             .targets = targets,
+                                             .allowed_pools = dp0,
+                                             .allocate_targets = true,
+                                             .target_pools = dp0}})
+                  .grants[0];
+    auto c1 = kv.exchange(std::array{Request{.request_id = "c-dp1",
+                                             .token_ids = fresh,
+                                             .targets = targets,
+                                             .allowed_pools = dp1,
+                                             .allocate_targets = true,
+                                             .target_pools = dp1}})
+                  .grants[0];
+    CHECK(c0.pending->produces(0) && c1.pending->produces(0));
+    CHECK(c0.pending->dst_pages(0)[0].pool_id == 0 && c1.pending->dst_pages(0)[0].pool_id == 1);
+    (void)kv.exchange({}, std::array{Completion::succeed(c0.pending, 0), Completion::succeed(c0.pending, 1),
+                                     Completion::succeed(c1.pending, 0), Completion::succeed(c1.pending, 1)});
+    (void)kv.exchange(std::array{Request{"c-dp0", fresh, {}, dp0}, Request{"c-dp1", fresh, {}, dp1}});
+    c0.pending.reset();
+    c1.pending.reset();
+    CHECK(kv.find_request("c-dp0")->groups[0].slot(0)[0].pool_id == 0);
+    CHECK(kv.find_request("c-dp1")->groups[0].slot(0)[0].pool_id == 1);
+    (void)kv.exchange({}, {}, std::array<std::string, 2>{"c-dp0", "c-dp1"});
+    CHECK(kv.capacities()[0].free == 4 && kv.capacities()[1].free == 8);
+}
+
 }  // namespace
 
 // 从 Scheduler 视角验证请求级分配/确认/复用/裁剪/释放闭环，以及批量租约交接与查询。
@@ -728,4 +821,5 @@ int main() {
     release_and_reuse_request_id();
     prefix_hits_by_pools_and_allowed_pools_isolation();
     kda_prefill_export_decode_cow_rotation_latest_only_and_full_pool();
+    pending_kv_multi_domain_pool_isolation_and_dedup();
 }
