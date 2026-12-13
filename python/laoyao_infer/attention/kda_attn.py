@@ -190,7 +190,7 @@ class KdaAttention(AttentionLayerBase):
             ssm_dtype=self.ssm_dtype,
         )
 
-    def _project_and_attend(
+    def _attend_before_out_proj(
         self,
         x_in: torch.Tensor,
         ctx: ForwardContext,
@@ -205,8 +205,16 @@ class KdaAttention(AttentionLayerBase):
         f_a = in_out[:, d4 : d4 + self.head_dim]
         raw_beta = in_out[:, d4 + self.head_dim : d4 + self.head_dim + self.local_num_heads]
         ctx.wait_layer_ready(self.local_group_id, self.local_layer_idx)
-        attn_out = backend.forward(qkv, raw_beta, f_a, o_gate, self, meta)
-        return self.o_proj(attn_out)
+        return backend.forward(qkv, raw_beta, f_a, o_gate, self, meta)
+
+    def _project_and_attend(
+        self,
+        x_in: torch.Tensor,
+        ctx: ForwardContext,
+        backend: KdaBackend,
+        meta: KdaMetadata,
+    ) -> torch.Tensor:
+        return self.o_proj(self._attend_before_out_proj(x_in, ctx, backend, meta))
 
     def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         del positions
@@ -219,10 +227,14 @@ class KdaAttention(AttentionLayerBase):
                 )
             pcp_layout = ctx.cp_meta
             global_x = pcp_layout.gather_to_global(hidden_states)
+            ctx.start_aux_prefetch()
             backend: KdaBackend = ctx.attn_backends[self.local_group_id]
             meta: KdaMetadata = ctx.attn_metadata[self.local_group_id]
-            partial_global = self._project_and_attend(global_x, ctx, backend, meta)
-            return pcp_layout.scatter_reduce_to_local(partial_global)
+            attn_out = self._attend_before_out_proj(global_x, ctx, backend, meta)
+            # o_proj 无 bias 且逐行线性：先在 local_d_proj (1536) 维重排到 CP 打包序再投影，搬运量缩小 4.67x。
+            partial_packed = self.o_proj(pcp_layout.pack_to_cp(attn_out))
+            ctx.wait_aux_prefetch()
+            return ps.cp_reduce_scatter(partial_packed)
 
         if not self.cross_dp:
             if ctx.is_profile:
@@ -234,6 +246,7 @@ class KdaAttention(AttentionLayerBase):
                         device=hidden_states.device,
                     )
                 )
+            ctx.start_aux_prefetch()
             backend = ctx.attn_backends[self.local_group_id]
             meta = ctx.attn_metadata[self.local_group_id]
             return self._project_and_attend(hidden_states, ctx, backend, meta)
@@ -264,6 +277,7 @@ class KdaAttention(AttentionLayerBase):
             meta: KdaMetadata = ctx.attn_metadata[self.local_group_id]
             if self.local_layer_idx == 0:
                 backend.sync_cross_dp_metadata(meta, ctx, t_dp)
+            ctx.start_aux_prefetch()
 
             valid_rows = meta.prefill_valid_rows
             if valid_rows is not None:
@@ -276,6 +290,7 @@ class KdaAttention(AttentionLayerBase):
                     partial.index_copy_(0, valid_rows, partial_valid)
             else:
                 partial = self._project_and_attend(gathered_x, ctx, backend, meta)
+            ctx.wait_aux_prefetch()
 
         out_ep = ps.kda_reduce_scatter(partial)
         if ps.tp_size > 1:

@@ -82,6 +82,11 @@ class DenseMLP(nn.Module):
             shard_rank=shard_rank,
             shard_size=shard_size,
         )
+        self._w_down_t: Optional[torch.Tensor] = None
+
+    def prepare_weight_ag(self) -> None:
+        """Pre-transpose down_proj weight `[H, I_local] -> [I_local, H]` once after load for zero-copy Weight-AG."""
+        self._w_down_t = self.down_proj.weight.t().contiguous()
 
     def forward(self, x: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
         return self.down_proj(self.act(self.gate_up_proj(x)), residual=residual)
@@ -210,6 +215,8 @@ class LatentMoE(nn.Module):
 
         self.shared_experts: Optional[DenseMLP] = None
         self.shard_shared_over_ep = self.use_ep and ps.ep_size > ps.tp_size and num_shared_experts > 0
+        self._shared_w_gu_buf: Optional[torch.Tensor] = None
+        self._shared_w_down_t_buf: Optional[torch.Tensor] = None
         if num_shared_experts > 0:
             self.shared_experts = DenseMLP(
                 hidden_size,
@@ -229,6 +236,37 @@ class LatentMoE(nn.Module):
 
     def bind_symm_buffer(self, symm_buf: Optional[Any]) -> None:
         self.symm_buf = symm_buf
+
+    def bind_shared_ag_buffers(
+        self,
+        w_gu_buf: Optional[torch.Tensor],
+        w_down_t_buf: Optional[torch.Tensor],
+    ) -> None:
+        self._shared_w_gu_buf = w_gu_buf
+        self._shared_w_down_t_buf = w_down_t_buf
+        if w_gu_buf is not None and self.shared_experts is not None:
+            self.shared_experts.prepare_weight_ag()
+
+    def should_use_weight_ag(self, ctx: ForwardContext, *, prefetched: bool = False) -> bool:
+        """Deterministic EP-wide rule selecting Weight-AG vs Token-AG (single source of truth for prefetch & MoE)."""
+        if not self.shard_shared_over_ep or self.shared_experts is None or ctx.ep_meta is None:
+            return False
+        t_ep = ctx.ep_meta.padded_tokens
+        i_local = self.shared_experts.local_intermediate_size
+        # 仅当外部（如 KDA 层）提供充裕的副流预取窗口时放宽至 t_ep >= I_local / 4；
+        # 其余路径（Decode / MLA / 无副流）严格按精确通信量交叉点 2 * t_ep > 3 * I_local 选择。
+        if prefetched and not ctx.is_profile and ctx.aux_stream is not None and not ctx.ep_meta.is_decode:
+            return 4 * t_ep >= i_local
+        return 2 * t_ep > 3 * i_local
+
+    def gather_shared_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.shared_experts is not None
+        ps = get_parallel_state()
+        shared = self.shared_experts
+        w_down_t = shared._w_down_t if shared._w_down_t is not None else shared.down_proj.weight.t().contiguous()
+        w_gu = ps.ep_all_gather(shared.gate_up_proj.weight, out=self._shared_w_gu_buf)
+        w_down = ps.ep_all_gather(w_down_t, out=self._shared_w_down_t_buf)
+        return w_gu, w_down
 
     def load_correction_bias(self, loaded: torch.Tensor) -> None:
         if self.e_score_correction_bias is None:
@@ -429,19 +467,19 @@ class LatentMoE(nn.Module):
         if aux_stream is not None:
             x_pad.record_stream(aux_stream)
 
-        # 精确通信交叉点 2 * t_ep > 3 * I_local（全 EP 组 ep_meta.padded_tokens 一致，确定性同分支零死锁）。
-        if 2 * t_ep > 3 * i_local:
+        # 全 EP 组 ep_meta 一致，has_aux_prefetch / should_use_weight_ag 确定性同分支零死锁。
+        if ctx.has_aux_prefetch() or self.should_use_weight_ag(ctx):
             shared_in = x_pad[:chunk_len]
 
-            def _gather_weights() -> tuple[torch.Tensor, torch.Tensor]:
-                w_gu = ps.ep_all_gather(shared.gate_up_proj.weight)
-                w_down_t = ps.ep_all_gather(shared.down_proj.weight.t().contiguous())
-                return w_gu, w_down_t
-
-            (latent_x, topk_ids, topk_weights), (w_gu, w_down_t) = ctx.fork_join(
-                lambda: self._route_and_down(x_pad, is_padding),
-                _gather_weights,
-            )
+            if ctx.has_aux_prefetch():
+                # 权重已在 Attention 期间经副流预取，直接消费即可。
+                latent_x, topk_ids, topk_weights = self._route_and_down(x_pad, is_padding)
+                w_gu, w_down_t = ctx.take_aux_prefetch()
+            else:
+                (latent_x, topk_ids, topk_weights), (w_gu, w_down_t) = ctx.fork_join(
+                    lambda: self._route_and_down(x_pad, is_padding),
+                    self.gather_shared_weights,
+                )
 
             def _shared_from_weights() -> torch.Tensor:
                 gu = laoyao_ops.skinny_bf16_gemm(shared_in, w_gu)

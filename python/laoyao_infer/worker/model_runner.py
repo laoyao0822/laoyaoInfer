@@ -244,6 +244,28 @@ class ModelRunner:
             self._aux_events = (torch.cuda.Event(), torch.cuda.Event())
             assert ps.ep_group is not None
             ps.bind_ep_comm_buffer(laoyao_ops.create_lamport_comm_buffer(ps.ep_group, device=self.device))
+            shared_bufs: dict[tuple[int, int, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+            for moe in moe_layers:
+                if not moe.shard_shared_over_ep or moe.shared_experts is None:
+                    continue
+                sh = moe.shared_experts
+                skey = (sh.local_intermediate_size, moe.hidden_size, sh.gate_up_proj.weight.dtype)
+                pair = shared_bufs.get(skey)
+                if pair is None:
+                    pair = (
+                        torch.empty(
+                            (ps.ep_size * 2 * sh.local_intermediate_size, moe.hidden_size),
+                            dtype=sh.gate_up_proj.weight.dtype,
+                            device=self.device,
+                        ),
+                        torch.empty(
+                            (ps.ep_size * sh.local_intermediate_size, moe.hidden_size),
+                            dtype=sh.down_proj.weight.dtype,
+                            device=self.device,
+                        ),
+                    )
+                    shared_bufs[skey] = pair
+                moe.bind_shared_ag_buffers(pair[0], pair[1])
 
         if kda_cross_dp:
             if ps.kda_tp_size == ps.ep_size and ps.ep_comm_buf is not None and ps.kda_tp_ranks == ps.ep_ranks:
@@ -269,7 +291,19 @@ class ModelRunner:
             max_tokens = self.config.ep_max_tokens
         else:
             decode_tok_budget = self.config.max_reqs * self.decode_tokens_per_req
-            max_tokens = min(self.max_model_len, max(decode_tok_budget, self.config.profile_num_tokens, 512), max(2048, decode_tok_budget))
+            if self.config.role == "prefill" or ps.cp_size > 1:
+                # Prefill/PCP 默认按单 chunk 本地 token 上限（最高 4096，对应 PCP8 chunk=32768）分配，避免 512 多次切分。
+                prefill_cap = min(4096, max(1, (self.max_model_len + ps.cp_size - 1) // ps.cp_size))
+                max_tokens = min(
+                    self.max_model_len,
+                    max(decode_tok_budget, self.config.profile_num_tokens, prefill_cap),
+                )
+            else:
+                max_tokens = min(
+                    self.max_model_len,
+                    max(decode_tok_budget, self.config.profile_num_tokens, 512),
+                    max(2048, decode_tok_budget),
+                )
 
         by_shape: dict[tuple[int, int, int, int], Any] = {}
         for moe in moe_layers:
@@ -449,6 +483,7 @@ class ModelRunner:
             for module in self.model.modules():
                 if isinstance(module, LatentMoE):
                     module.bind_symm_buffer(None)
+                    module.bind_shared_ag_buffers(None, None)
             self._ep_symm_buffers.clear()
         for backend in self.attn_backends:
             backend.release_pool()
@@ -771,6 +806,7 @@ class ModelRunner:
             local_batch, pcp_layout = partition_step_batch(batch, plan.cp_meta)
 
         aux_hidden_prefill: Optional[torch.Tensor] = None
+        spec_ctx_sel: Optional[torch.Tensor] = None
         if use_graph:
             assert plan.graph_meta is not None and self.cuda_graph_runner is not None
             if not batch.is_decode:
@@ -781,12 +817,17 @@ class ModelRunner:
             )
         else:
             exec_tokens = local_batch.input_ids.shape[0] if local_batch is not None else batch.input_ids.shape[0]
-            if self.speculator is not None and self.speculator.aux_hidden_size > 0:
-                aux_hidden_prefill = torch.empty(
-                    (exec_tokens, self.speculator.aux_hidden_size),
-                    dtype=self.dtype,
-                    device=self.device,
+            if self.speculator is not None:
+                spec_ctx_sel = self.speculator.select_prefill_context_indices(batch, self.request_slots)
+                need_aux = self.speculator.aux_hidden_size > 0 and (
+                    spec_ctx_sel is None or spec_ctx_sel.numel() > 0
                 )
+                if need_aux:
+                    aux_hidden_prefill = torch.empty(
+                        (exec_tokens, self.speculator.aux_hidden_size),
+                        dtype=self.dtype,
+                        device=self.device,
+                    )
             hidden_states = self._run_forward(
                 batch,
                 local_batch=local_batch,
@@ -827,18 +868,25 @@ class ModelRunner:
         if self.speculator is not None:
             self._wait_h2d_done(xfer_handles)
             if pcp_layout is not None:
-                assert aux_hidden_prefill is not None
-                aux_hidden_global = pcp_layout.gather_to_global_on_root(
-                    aux_hidden_prefill, root_global_rank=self.output_rank
-                )
+                if aux_hidden_prefill is None:
+                    aux_hidden_root = None
+                elif spec_ctx_sel is None:
+                    aux_hidden_root = pcp_layout.gather_to_global_on_root(
+                        aux_hidden_prefill, root_global_rank=self.output_rank
+                    )
+                else:
+                    aux_hidden_root = pcp_layout.gather_selected_global_on_root(
+                        aux_hidden_prefill, spec_ctx_sel, root_global_rank=self.output_rank
+                    )
                 if self.rank == self.output_rank:
                     self.speculator.on_prefill_step(
                         batch,
                         hidden_states,
-                        aux_hidden_global,
+                        aux_hidden_root,
                         sampled_req_slots,
                         sampled_tokens_gpu,
                         self.request_slots,
+                        selected_indices=spec_ctx_sel,
                     )
                 else:
                     self.request_slots.gpu_seq_len.index_copy_(0, batch.req_slots.long(), batch.seq_lens)
@@ -850,6 +898,7 @@ class ModelRunner:
                     sampled_req_slots,
                     sampled_tokens_gpu,
                     self.request_slots,
+                    selected_indices=spec_ctx_sel,
                 )
 
         # 6. 跨实例 KV 传输启用时确保本卡写入的 KV 在前向返回前对 RDMA 可见（PCP 下额外做 CP barrier 确保全卡落盘）。

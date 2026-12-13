@@ -13,6 +13,11 @@ from laoyao_infer.ipc.wire_codec import CpStepMeta
 from laoyao_infer.worker.forward_context import StepBatch
 
 
+def _cat_to_dev(parts: list[torch.Tensor], device: torch.device) -> torch.Tensor:
+    t = parts[0] if len(parts) == 1 else torch.cat(parts)
+    return t.to(device, non_blocking=True)
+
+
 @dataclass(frozen=True)
 class CpSegment:
     """Single-request Zigzag DualChunkSwap interval pair owned by one CP rank."""
@@ -82,19 +87,52 @@ class PcpStepLayout:
         dist.gather(src, gather_list=None, dst=root_global_rank, group=ps.cp_group)
         return None
 
-    def scatter_reduce_to_local(self, global_x: torch.Tensor) -> torch.Tensor:
-        """Reorder canonical global `[T_global, ...]` into padded CP slots and ReduceScatter to `[P, ...]`."""
+    def gather_selected_global_on_root(
+        self,
+        local_x: torch.Tensor,
+        global_indices: torch.Tensor,
+        *,
+        root_global_rank: int,
+    ) -> Optional[torch.Tensor]:
+        """Gather only `global_indices` rows across CP ranks onto `root_global_rank` in canonical order."""
         ps = get_parallel_state()
+        k = int(global_indices.shape[0])
+        if k == 0:
+            return local_x[:0] if ps.rank == root_global_rank else None
+        flat = self.restore_idx.index_select(0, global_indices)
+        owners = flat // self.padded_local_tokens
+        local_rows = flat % self.padded_local_tokens
+        if self.cp_size == 1:
+            return local_x.index_select(0, local_rows) if ps.rank == root_global_rank else None
+        counts = torch.bincount(owners, minlength=self.cp_size)
+        max_k = int(counts.max().item())
+        mine = torch.nonzero(owners == self.cp_rank, as_tuple=False).squeeze(-1)
+        send = torch.empty((max_k, *local_x.shape[1:]), dtype=local_x.dtype, device=local_x.device)
+        if mine.numel() > 0:
+            send[: mine.numel()].copy_(local_x.index_select(0, local_rows.index_select(0, mine)))
+        if ps.rank == root_global_rank:
+            packed = torch.empty((self.cp_size * max_k, *local_x.shape[1:]), dtype=local_x.dtype, device=local_x.device)
+            dist.gather(send, gather_list=list(packed.chunk(self.cp_size, dim=0)), dst=root_global_rank, group=ps.cp_group)
+            out = torch.empty((k, *local_x.shape[1:]), dtype=local_x.dtype, device=local_x.device)
+            for r in range(self.cp_size):
+                dst_pos = torch.nonzero(owners == r, as_tuple=False).squeeze(-1)
+                if dst_pos.numel() > 0:
+                    out.index_copy_(0, dst_pos, packed[r * max_k : r * max_k + dst_pos.numel()])
+            return out
+        dist.gather(send, gather_list=None, dst=root_global_rank, group=ps.cp_group)
+        return None
+
+    def pack_to_cp(self, global_x: torch.Tensor) -> torch.Tensor:
+        """Reorder canonical global `[T_global, ...]` into padded CP slots `[CP * P, ...]`."""
         if self.inverse_restore_idx is not None:
-            packed = global_x.index_select(0, self.inverse_restore_idx)
-        else:
-            packed = torch.zeros(
-                (self.cp_size * self.padded_local_tokens, *global_x.shape[1:]),
-                dtype=global_x.dtype,
-                device=global_x.device,
-            )
-            packed.index_copy_(0, self.restore_idx, global_x)
-        return ps.cp_reduce_scatter(packed)
+            return global_x.index_select(0, self.inverse_restore_idx)
+        packed = torch.zeros(
+            (self.cp_size * self.padded_local_tokens, *global_x.shape[1:]),
+            dtype=global_x.dtype,
+            device=global_x.device,
+        )
+        packed.index_copy_(0, self.restore_idx, global_x)
+        return packed
 
     def gather_selected_global(self, local_x: torch.Tensor, global_indices: torch.Tensor) -> torch.Tensor:
         """Collect small set of global token rows `[K, ...]` across CP ranks without full-sequence AllGather."""
@@ -134,45 +172,53 @@ def partition_step_batch(global_batch: StepBatch, cp_meta: CpStepMeta) -> tuple[
         req_ranges.append((cu_q, sl - ql, sl))
         cu_q += ql
 
-    restore_idx_cpu = [0] * t_global
-    local_global_indices: list[int] = []
-    local_positions_cpu: list[int] = []
-    local_q_seq_cpu: list[int] = []
-    inverse_cpu: Optional[list[int]] = [0] * (cp_size * padded_local) if t_global == cp_size * padded_local else None
+    restore_idx_cpu = torch.empty((t_global,), dtype=torch.int64)
+    inverse_cpu = torch.empty((cp_size * padded_local,), dtype=torch.int64) if t_global == cp_size * padded_local else None
+    local_g_parts: list[torch.Tensor] = []
+    local_pos_parts: list[torch.Tensor] = []
+    local_seq_parts: list[torch.Tensor] = []
 
     for r in range(cp_size):
         local_cursor = 0
+        rank_base = r * padded_local
         for req_i, (g_base, begin, end) in enumerate(req_ranges):
             seg = zigzag_segment(begin, end, r, cp_size)
             for s_begin, s_end in ((seg.seg0_begin, seg.seg0_end), (seg.seg1_begin, seg.seg1_end)):
-                for pos in range(s_begin, s_end):
-                    g_idx = g_base + (pos - begin)
-                    flat_slot = r * padded_local + local_cursor
-                    restore_idx_cpu[g_idx] = flat_slot
-                    if inverse_cpu is not None:
-                        inverse_cpu[flat_slot] = g_idx
-                    if r == cp_rank:
-                        local_global_indices.append(g_idx)
-                        local_positions_cpu.append(pos)
-                        local_q_seq_cpu.append(req_i)
-                    local_cursor += 1
-        if local_cursor > padded_local:
-            raise ValueError(
-                f"CP rank {r} local tokens ({local_cursor}) exceed CpStepMeta padded_local_tokens ({padded_local})"
-            )
+                seg_len = s_end - s_begin
+                if seg_len <= 0:
+                    continue
+                if local_cursor + seg_len > padded_local:
+                    raise ValueError(
+                        f"CP rank {r} local tokens ({local_cursor + seg_len}) exceed CpStepMeta padded_local_tokens ({padded_local})"
+                    )
+                g_lo = g_base + (s_begin - begin)
+                g_hi = g_lo + seg_len
+                f_lo = rank_base + local_cursor
+                f_hi = f_lo + seg_len
+                restore_idx_cpu[g_lo:g_hi] = torch.arange(f_lo, f_hi, dtype=torch.int64)
+                if inverse_cpu is not None:
+                    inverse_cpu[f_lo:f_hi] = torch.arange(g_lo, g_hi, dtype=torch.int64)
+                if r == cp_rank:
+                    local_g_parts.append(torch.arange(g_lo, g_hi, dtype=torch.int64))
+                    local_pos_parts.append(torch.arange(s_begin, s_end, dtype=torch.int32))
+                    local_seq_parts.append(torch.full((seg_len,), req_i, dtype=torch.int32))
+                local_cursor += seg_len
 
-    local_valid = len(local_global_indices)
     local_input_ids = torch.zeros((padded_local,), dtype=global_batch.input_ids.dtype, device=dev)
     local_positions_padded = torch.zeros((padded_local,), dtype=torch.int32, device=dev)
     local_is_padding = torch.ones((padded_local,), dtype=torch.bool, device=dev)
-    if local_valid > 0:
-        sel = torch.tensor(local_global_indices, dtype=torch.long, device=dev)
+    if local_g_parts:
+        sel = _cat_to_dev(local_g_parts, dev)
+        local_valid = int(sel.shape[0])
         local_input_ids[:local_valid].copy_(global_batch.input_ids.index_select(0, sel))
-        local_positions_t = torch.tensor(local_positions_cpu, dtype=torch.int32, device=dev)
+        local_positions_t = _cat_to_dev(local_pos_parts, dev)
+        local_q_seq_t = _cat_to_dev(local_seq_parts, dev)
         local_positions_padded[:local_valid].copy_(local_positions_t)
         local_is_padding[:local_valid].fill_(False)
     else:
+        local_valid = 0
         local_positions_t = torch.empty((0,), dtype=torch.int32, device=dev)
+        local_q_seq_t = torch.empty((0,), dtype=torch.int32, device=dev)
 
     local_batch = StepBatch(
         input_ids=local_input_ids,
@@ -194,10 +240,8 @@ def partition_step_batch(global_batch: StepBatch, cp_meta: CpStepMeta) -> tuple[
         total_global_tokens=t_global,
         local_is_padding=local_is_padding,
         local_positions=local_positions_t,
-        local_q_token_to_seq=torch.tensor(local_q_seq_cpu, dtype=torch.int32, device=dev),
-        restore_idx=torch.tensor(restore_idx_cpu, dtype=torch.long, device=dev),
-        inverse_restore_idx=(
-            torch.tensor(inverse_cpu, dtype=torch.long, device=dev) if inverse_cpu is not None else None
-        ),
+        local_q_token_to_seq=local_q_seq_t,
+        restore_idx=restore_idx_cpu.to(dev, non_blocking=True),
+        inverse_restore_idx=(inverse_cpu.to(dev, non_blocking=True) if inverse_cpu is not None else None),
     )
     return local_batch, layout

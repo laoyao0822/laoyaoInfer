@@ -66,6 +66,15 @@ class Speculator(ABC):
     def on_dummy_decode_step(self) -> None:
         """Lockstep participation on Dummy ranks after a Decode target verify step (e.g. cross-DP KDA commit)."""
 
+    def select_prefill_context_indices(
+        self,
+        batch: StepBatch,
+        slots: RequestSlots,
+    ) -> Optional[torch.Tensor]:
+        """Optional subset of global prefill token indices needing draft context-KV (`None` = all tokens)."""
+        del batch, slots
+        return None
+
     @abstractmethod
     def on_prefill_step(
         self,
@@ -75,6 +84,8 @@ class Speculator(ABC):
         sampled_req_slots: list[int],
         sampled_tokens: Optional[torch.Tensor],
         slots: RequestSlots,
+        *,
+        selected_indices: Optional[torch.Tensor] = None,
     ) -> None:
         """Update draft context state after a Prefill chunk and optionally draft for finished prompts."""
 

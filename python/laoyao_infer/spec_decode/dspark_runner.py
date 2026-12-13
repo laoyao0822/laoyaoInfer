@@ -403,6 +403,45 @@ class DSparkSpeculator(Speculator):
         if write_logits and self.draft_logits is not None:
             self.draft_logits.index_copy_(0, req_slots_l, logits_buf)
 
+    def select_prefill_context_indices(
+        self,
+        batch: StepBatch,
+        slots: RequestSlots,
+    ) -> Optional[torch.Tensor]:
+        """Keep only Draft SWA tail-window tokens needed by prompt Decode or this step's KDA prefix checkpoint."""
+        # 无 KDA 时前缀命中可落在任意页边界，需保留全量 Draft SWA Context-KV；有 KDA 时命中严格受限于 KDA checkpoint。
+        if self.kda_backend is None:
+            return None
+        window = self.swa_backend.sliding_window
+        page_size = self.swa_backend.page_size
+        spans: list[tuple[int, int]] = []
+        total_q = 0
+        kept = 0
+        for req_slot, ql, sl in zip(batch.req_slots_cpu, batch.q_lens_cpu, batch.seq_lens_cpu):
+            begin = sl - ql
+            end = sl
+            p_len = slots.prompt_len(req_slot)
+            decode_lo = ((p_len - window) // page_size) * page_size if p_len > window else 0
+            ckpt_pos = self.kda_backend.step_checkpoint_pos(req_slot, begin, end)
+            if ckpt_pos > 0:
+                ckpt_lo = ((ckpt_pos - window) // page_size) * page_size if ckpt_pos > window else 0
+                lo = max(begin, min(ckpt_lo, decode_lo))
+            else:
+                lo = max(begin, decode_lo)
+            if lo < end:
+                s = total_q + (lo - begin)
+                e = total_q + ql
+                spans.append((s, e))
+                kept += e - s
+            total_q += ql
+        if kept == total_q:
+            return None
+        if kept == 0:
+            return self._empty_long
+        if len(spans) == 1:
+            return torch.arange(spans[0][0], spans[0][1], dtype=torch.long, device=self.device)
+        return torch.cat([torch.arange(s, e, dtype=torch.long, device=self.device) for s, e in spans])
+
     def on_prefill_step(
         self,
         batch: StepBatch,
@@ -411,16 +450,27 @@ class DSparkSpeculator(Speculator):
         sampled_req_slots: list[int],
         sampled_tokens: Optional[torch.Tensor],
         slots: RequestSlots,
+        *,
+        selected_indices: Optional[torch.Tensor] = None,
     ) -> None:
         del hidden_states
-        assert aux_hidden is not None and self.swa_backend.kv_cache is not None
+        assert self.swa_backend.kv_cache is not None
 
-        # 1. Prefill chunk 的 5 层 Target aux_hidden 写入 Draft SWA Context-KV 池。
-        q_lens = batch.cu_seqlens_q[1:] - batch.cu_seqlens_q[:-1]
-        row_idx = torch.repeat_interleave(batch.req_slots.long(), q_lens.long())
-        valid = torch.ones_like(batch.positions, dtype=torch.bool)
-        ctx_slots = self.swa_backend.compute_slot_mapping(self.swa_backend.block_table, row_idx, batch.positions, valid)
-        self.draft_model.prefill_context_kv(aux_hidden, ctx_slots, batch.positions, self.swa_backend.kv_cache)
+        # 1. Prefill chunk 的 5 层 Target aux_hidden 写入 Draft SWA Context-KV 池（仅保留尾部窗口内有效 token）。
+        if selected_indices is None or selected_indices.numel() > 0:
+            assert aux_hidden is not None
+            q_lens = batch.cu_seqlens_q[1:] - batch.cu_seqlens_q[:-1]
+            row_idx = torch.repeat_interleave(batch.req_slots.long(), q_lens.long())
+            pos = batch.positions
+            sel_aux = aux_hidden
+            if selected_indices is not None:
+                row_idx = row_idx.index_select(0, selected_indices)
+                pos = pos.index_select(0, selected_indices)
+                if sel_aux.shape[0] != selected_indices.shape[0]:
+                    sel_aux = sel_aux.index_select(0, selected_indices)
+            valid = torch.ones_like(pos, dtype=torch.bool)
+            ctx_slots = self.swa_backend.compute_slot_mapping(self.swa_backend.block_table, row_idx, pos, valid)
+            self.draft_model.prefill_context_kv(sel_aux, ctx_slots, pos, self.swa_backend.kv_cache)
 
         # 2. 更新 GPU 权威长度（支持多 chunk Prefill 累积）。
         slots.gpu_seq_len.index_copy_(0, batch.req_slots.long(), batch.seq_lens)

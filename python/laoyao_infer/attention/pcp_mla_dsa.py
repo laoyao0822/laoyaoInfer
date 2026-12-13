@@ -11,7 +11,7 @@ from laoyao_ops import KVCacheFormat
 import torch
 
 from laoyao_infer.distributed.parallel_state import get_parallel_state
-from laoyao_infer.distributed.pcp_layout import PcpStepLayout
+from laoyao_infer.distributed.pcp_layout import PcpStepLayout, _cat_to_dev
 from laoyao_infer.worker.forward_context import StepBatch
 
 if TYPE_CHECKING:
@@ -89,15 +89,16 @@ class PcpMlaDsaExecutor:
         max_seq_len = max(global_batch.seq_lens_cpu) if global_batch.seq_lens_cpu else 0
         max_tot_pages = max(1, math.ceil(max_seq_len / page_size))
 
-        ws_bt_cpu = [[0] * max_tot_pages for _ in range(bs)]
+        ws_bt_cpu = torch.zeros((bs, max_tot_pages), dtype=torch.int32)
         ws_cursor = 1  # slot 0 永久留作 padding sink
 
-        hist_owned_by_rank: list[list[tuple[int, int, int]]] = [[] for _ in range(cp_size)]
-        new_ws_pages_cpu: list[int] = []
-        new_tok_offsets_cpu: list[int] = []
-        persist_src_ws_cpu: list[int] = []
-        persist_req_slots_cpu: list[int] = []
-        persist_local_m_cpu: list[int] = []
+        ws_bases_cpu: list[int] = []
+        hist_ws_by_rank: list[list[torch.Tensor]] = [[] for _ in range(cp_size)]
+        my_hist_slots_parts: list[torch.Tensor] = []
+        my_hist_m_parts: list[torch.Tensor] = []
+        persist_src_ws_parts: list[torch.Tensor] = []
+        persist_req_slots_parts: list[torch.Tensor] = []
+        persist_local_m_parts: list[torch.Tensor] = []
 
         cu_kv_cpu: list[int] = [0]
 
@@ -110,54 +111,73 @@ class PcpMlaDsaExecutor:
             first_new_page = begin // page_size
             ws_base = ws_cursor
             ws_cursor += tot_pages
+            ws_bases_cpu.append(ws_base)
 
-            for g in range(tot_pages):
-                ws_bt_cpu[req_i][g] = ws_base + g
-            for g in range(hist_pages):
-                hist_owned_by_rank[g % cp_size].append((ws_base + g, slot, g // cp_size))
-            for pos in range(begin, sl):
-                new_ws_pages_cpu.append(ws_base + pos // page_size)
-                new_tok_offsets_cpu.append(pos % page_size)
-            for g in range(first_new_page, tot_pages):
-                if g % cp_size == cp_rank:
-                    persist_src_ws_cpu.append(ws_base + g)
-                    persist_req_slots_cpu.append(slot)
-                    persist_local_m_cpu.append(g // cp_size)
+            if tot_pages > 0:
+                ws_bt_cpu[req_i, :tot_pages] = torch.arange(ws_base, ws_base + tot_pages, dtype=torch.int32)
+            if hist_pages > 0:
+                for r in range(cp_size):
+                    if r >= hist_pages:
+                        break
+                    g_r = torch.arange(r, hist_pages, cp_size, dtype=torch.int64)
+                    hist_ws_by_rank[r].append(ws_base + g_r)
+                    if r == cp_rank:
+                        my_hist_slots_parts.append(torch.full((g_r.shape[0],), slot, dtype=torch.int64))
+                        my_hist_m_parts.append(torch.div(g_r, cp_size, rounding_mode="floor"))
+
+            first_owned = first_new_page + ((cp_rank - first_new_page) % cp_size)
+            if first_owned < tot_pages:
+                g_owned = torch.arange(first_owned, tot_pages, cp_size, dtype=torch.int64)
+                persist_src_ws_parts.append(ws_base + g_owned)
+                persist_req_slots_parts.append(torch.full((g_owned.shape[0],), slot, dtype=torch.int64))
+                persist_local_m_parts.append(torch.div(g_owned, cp_size, rounding_mode="floor"))
 
             cu_kv_cpu.append(cu_kv_cpu[-1] + sl)
 
-        hist_k = max((len(items) for items in hist_owned_by_rank), default=0)
+        empty_l = torch.empty((0,), dtype=torch.long, device=dev)
+        hist_rank_ws = [
+            (parts[0] if len(parts) == 1 else torch.cat(parts)) if parts else None
+            for parts in hist_ws_by_rank
+        ]
+        hist_k = max((int(t.shape[0]) for t in hist_rank_ws if t is not None), default=0)
         if hist_k > 0:
-            my_hist = hist_owned_by_rank[cp_rank]
-            if my_hist:
-                r_idx = torch.tensor([s for _, s, _ in my_hist], dtype=torch.long, device=dev)
-                m_idx = torch.tensor([m for _, _, m in my_hist], dtype=torch.long, device=dev)
-                hist_local_phys = block_table[r_idx, m_idx].long()
+            if my_hist_slots_parts:
+                hist_local_phys = block_table[_cat_to_dev(my_hist_slots_parts, dev), _cat_to_dev(my_hist_m_parts, dev)].long()
             else:
-                hist_local_phys = torch.empty((0,), dtype=torch.long, device=dev)
-            hist_gather_src_cpu: list[int] = []
-            hist_ws_dst_cpu: list[int] = []
-            for r in range(cp_size):
-                for j, (ws_slot, _, _) in enumerate(hist_owned_by_rank[r]):
-                    hist_gather_src_cpu.append(r * hist_k + j)
-                    hist_ws_dst_cpu.append(ws_slot)
-            hist_gather_src = torch.tensor(hist_gather_src_cpu, dtype=torch.long, device=dev)
-            hist_ws_dst = torch.tensor(hist_ws_dst_cpu, dtype=torch.long, device=dev)
+                hist_local_phys = empty_l
+            src_parts: list[torch.Tensor] = []
+            dst_parts: list[torch.Tensor] = []
+            for r, ws_t in enumerate(hist_rank_ws):
+                if ws_t is not None:
+                    src_parts.append(torch.arange(r * hist_k, r * hist_k + ws_t.shape[0], dtype=torch.int64))
+                    dst_parts.append(ws_t)
+            hist_gather_src = _cat_to_dev(src_parts, dev)
+            hist_ws_dst = _cat_to_dev(dst_parts, dev)
         else:
-            empty_l = torch.empty((0,), dtype=torch.long, device=dev)
             hist_local_phys = empty_l
             hist_gather_src = empty_l
             hist_ws_dst = empty_l
 
-        if persist_src_ws_cpu:
-            pr_idx = torch.tensor(persist_req_slots_cpu, dtype=torch.long, device=dev)
-            pm_idx = torch.tensor(persist_local_m_cpu, dtype=torch.long, device=dev)
-            persist_dst_phys = block_table[pr_idx, pm_idx].long()
-            persist_src_ws = torch.tensor(persist_src_ws_cpu, dtype=torch.long, device=dev)
+        if persist_src_ws_parts:
+            persist_dst_phys = block_table[
+                _cat_to_dev(persist_req_slots_parts, dev), _cat_to_dev(persist_local_m_parts, dev)
+            ].long()
+            persist_src_ws = _cat_to_dev(persist_src_ws_parts, dev)
         else:
-            empty_l = torch.empty((0,), dtype=torch.long, device=dev)
             persist_dst_phys = empty_l
             persist_src_ws = empty_l
+
+        if global_batch.positions.numel() > 0:
+            ws_bases_t = torch.tensor(ws_bases_cpu, dtype=torch.int64, device=dev)
+            q_lens_t = torch.tensor(global_batch.q_lens_cpu, dtype=torch.int64, device=dev)
+            pos_i64 = global_batch.positions.to(torch.int64)
+            new_ws_pages = torch.repeat_interleave(ws_bases_t, q_lens_t) + torch.div(
+                pos_i64, page_size, rounding_mode="floor"
+            )
+            new_tok_offsets = torch.remainder(pos_i64, page_size)
+        else:
+            new_ws_pages = empty_l
+            new_tok_offsets = empty_l
 
         cu_kv_t = torch.tensor(cu_kv_cpu, dtype=torch.int32, device=dev)
         if pcp_layout.local_valid_tokens > 0:
@@ -175,13 +195,13 @@ class PcpMlaDsaExecutor:
             total_ws_pages=ws_cursor - 1,
             max_seq_len_cpu=max_seq_len,
             seq_lens=global_batch.seq_lens,
-            ws_bt=torch.tensor(ws_bt_cpu, dtype=torch.int32, device=dev),
+            ws_bt=ws_bt_cpu.to(dev, non_blocking=True),
             hist_k_per_rank=hist_k,
             hist_local_phys=hist_local_phys,
             hist_gather_src=hist_gather_src,
             hist_ws_dst=hist_ws_dst,
-            new_ws_pages=torch.tensor(new_ws_pages_cpu, dtype=torch.long, device=dev),
-            new_tok_offsets=torch.tensor(new_tok_offsets_cpu, dtype=torch.long, device=dev),
+            new_ws_pages=new_ws_pages,
+            new_tok_offsets=new_tok_offsets,
             persist_src_ws=persist_src_ws,
             persist_dst_phys=persist_dst_phys,
             local_positions=pcp_layout.local_positions,

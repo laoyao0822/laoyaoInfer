@@ -239,13 +239,20 @@ class LinearStateTableMixin:
         self.restore_from = torch.zeros((max_reqs + 1,), dtype=torch.int32, device=device)
         self.checkpoint_pos = torch.zeros((max_reqs + 1,), dtype=torch.int32, device=device)
         self.checkpoint_slot = torch.zeros((max_reqs + 1,), dtype=torch.int32, device=device)
+        self._checkpoint_pos_cpu: list[int] = [0] * (max_reqs + 1)
         self._pending_restore_slots: set[int] = set()
         self._active_ckpt_slots: set[int] = set()
+
+    def step_checkpoint_pos(self, req_slot: int, begin: int, end: int) -> int:
+        """Return this step's in-chunk KDA checkpoint position `(begin, end]`, or 0 if none."""
+        pos = self._checkpoint_pos_cpu[req_slot]
+        return pos if (begin < pos <= end) else 0
 
     def _free_state_slots(self, freed_slots: list[int]) -> None:
         if not freed_slots:
             return
         for s in freed_slots:
+            self._checkpoint_pos_cpu[s] = 0
             self._pending_restore_slots.discard(s)
             self._active_ckpt_slots.discard(s)
         idx = torch.tensor(freed_slots, dtype=torch.long, device=self.working_slot.device)
@@ -275,11 +282,13 @@ class LinearStateTableMixin:
                 ckpt_rows.append(req_slot)
                 ckpt_pos_vals.append(p.checkpoint_pos)
                 ckpt_slots.append(p.checkpoint_slot + 1)
+                self._checkpoint_pos_cpu[req_slot] = p.checkpoint_pos
                 self._active_ckpt_slots.add(req_slot)
             elif is_new:
                 ckpt_rows.append(req_slot)
                 ckpt_pos_vals.append(0)
                 ckpt_slots.append(0)
+                self._checkpoint_pos_cpu[req_slot] = 0
                 self._active_ckpt_slots.discard(req_slot)
 
             if is_new:

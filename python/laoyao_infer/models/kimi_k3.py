@@ -181,6 +181,13 @@ class KimiLinearDecoderLayer(nn.Module):
             self.self_attention_res = AttnResidual(hidden_size, rms_eps, dtype, device)
             self.mlp_res = AttnResidual(hidden_size, rms_eps, dtype, device)
 
+    def _arm_shared_weight_prefetch(self) -> None:
+        # 仅在 KDA 层启用 Shared Weight-AG 副流预取；MLA+DSA 密集算力下预取会引发 SM 争抢。
+        if isinstance(self.self_attn, KdaAttention) and isinstance(self.mlp, LatentMoE):
+            ctx = get_forward_context()
+            if not ctx.is_profile and self.mlp.should_use_weight_ag(ctx, prefetched=True):
+                ctx.arm_aux_prefetch(self.mlp.gather_shared_weights)
+
     def forward_attn_res(
         self,
         positions: torch.Tensor,
@@ -204,6 +211,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 write_prefix=self.is_block_write_layer,
             )
 
+        self._arm_shared_weight_prefetch()
         attn_out = self.self_attn(attn_in, positions)
 
         if self.is_block_write_layer:
@@ -224,6 +232,7 @@ class KimiLinearDecoderLayer(nn.Module):
         return mlp_out, prefix_sum
 
     def forward_standard(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        self._arm_shared_weight_prefetch()
         hidden_states = hidden_states + self.self_attn(self.input_layernorm(hidden_states), positions)
         hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
         return hidden_states

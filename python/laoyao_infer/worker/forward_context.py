@@ -48,6 +48,10 @@ class ForwardContext:
     layer_ready_events: Optional[dict[tuple[int, int], torch.cuda.Event]] = None
     aux_stream: Optional[torch.cuda.Stream] = None
     aux_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
+    _prefetch_fn: Optional[Callable[[], Any]] = None
+    _prefetch_result: Any = None
+    _prefetch_started: bool = False
+    _prefetch_waited: bool = False
 
     def wait_layer_ready(self, local_group_id: int, local_layer_idx: int) -> None:
         """GPU-side wait for per-layer H2D Promote completion before accessing this layer's KV/State."""
@@ -55,6 +59,52 @@ class ForwardContext:
             ev = self.layer_ready_events.get((local_group_id, local_layer_idx))
             if ev is not None:
                 torch.cuda.current_stream().wait_event(ev)
+
+    def arm_aux_prefetch(self, fn: Callable[[], Any]) -> None:
+        """Arm a layer-scoped side-stream prefetch reusing aux_stream and aux_events."""
+        if self.aux_stream is None or self.aux_events is None:
+            return
+        self._prefetch_fn = fn
+        self._prefetch_result = None
+        self._prefetch_started = False
+        self._prefetch_waited = False
+
+    def start_aux_prefetch(self) -> None:
+        """Launch the armed prefetch on aux_stream upon entering a collective-free compute window."""
+        if self._prefetch_fn is None or self._prefetch_started:
+            return
+        assert self.aux_stream is not None and self.aux_events is not None
+        main_stream = torch.cuda.current_stream(self.aux_stream.device)
+        ev_fork, ev_join = self.aux_events
+        ev_fork.record(main_stream)
+        self.aux_stream.wait_event(ev_fork)
+        with torch.cuda.stream(self.aux_stream):
+            self._prefetch_result = self._prefetch_fn()
+        ev_join.record(self.aux_stream)
+        self._prefetch_started = True
+
+    def wait_aux_prefetch(self) -> None:
+        """Join aux_stream before main_stream starts a collective sharing the same comm buffer."""
+        if not self._prefetch_started or self._prefetch_waited:
+            return
+        assert self.aux_events is not None and self.aux_stream is not None
+        torch.cuda.current_stream(self.aux_stream.device).wait_event(self.aux_events[1])
+        self._prefetch_waited = True
+
+    def has_aux_prefetch(self) -> bool:
+        return self._prefetch_started
+
+    def take_aux_prefetch(self) -> Any:
+        """Consume the prefetched result (joining aux_stream if needed) and clear prefetch state."""
+        if not self._prefetch_started:
+            raise RuntimeError("take_aux_prefetch() called without an active prefetch")
+        self.wait_aux_prefetch()
+        res = self._prefetch_result
+        self._prefetch_fn = None
+        self._prefetch_result = None
+        self._prefetch_started = False
+        self._prefetch_waited = False
+        return res
 
     def fork_join(
         self,

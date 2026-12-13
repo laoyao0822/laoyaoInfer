@@ -140,6 +140,9 @@ class RequestSlots:
             raise KeyError(f"cached request_id not tracked in RequestSlots: {request_id}")
         return slot
 
+    def prompt_len(self, slot: int) -> int:
+        return self._prompt_lens[slot]
+
     def free_requests(self, finished_request_ids: Sequence[str]) -> list[int]:
         freed: list[int] = []
         for req_id in finished_request_ids:
