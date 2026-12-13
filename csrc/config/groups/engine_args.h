@@ -33,6 +33,10 @@ struct EngineArgs {
     std::size_t cuda_graph_max_bs = 0;                        // 0 表示沿用 scheduler.max_batch_size 自动解析档位。
     std::vector<std::size_t> cuda_graph_capture_sizes = {};   // 显式指定严格递增正整数采集列表（与 cuda_graph_max_bs 互斥）。
     std::string dtype = {};                                   // 留空沿用模型默认精度。
+    std::string kv_cache_dtype = "auto";                      // auto / bf16 / fp8_e4m3 / fp8_ds_mla（主 Attention KV）。
+    std::string indexer_kv_dtype = "auto";                    // auto / fp8_e4m3 / mxfp4（DSA Indexer KV）。
+    std::string linear_state_dtype = "auto";                  // auto / bf16 / fp32（KDA 等线性状态 ssm_state）。
+    std::string draft_kv_cache_dtype = "auto";                // auto / bf16 / fp8_e4m3（Draft/MTP SWA KV）。
     std::string speculative_model_path = {};                  // 留空关闭 MTP/投机解码；非空时加载指定 Draft 权重。
     std::size_t num_speculative_tokens = 0;                   // 0 表示关闭；开启时单步最大验证宽度为 1 + K。
     std::string cache_namespace = "default";
@@ -64,6 +68,23 @@ inline void validate_engine_args(const EngineArgs& args) {
     }
     if (!args.model_path.empty() && args.num_speculative_tokens > 0 && args.speculative_model_path.empty()) {
         throw std::invalid_argument("engine.speculative_model_path must be set when num_speculative_tokens > 0");
+    }
+    if (args.kv_cache_dtype != "auto" && args.kv_cache_dtype != "bf16" && args.kv_cache_dtype != "fp8_e4m3" &&
+        args.kv_cache_dtype != "fp8_ds_mla") {
+        throw std::invalid_argument("engine.kv_cache_dtype must be auto, bf16, fp8_e4m3, or fp8_ds_mla");
+    }
+    if (args.indexer_kv_dtype != "auto" && args.indexer_kv_dtype != "fp8_e4m3" && args.indexer_kv_dtype != "mxfp4") {
+        throw std::invalid_argument("engine.indexer_kv_dtype must be auto, fp8_e4m3, or mxfp4");
+    }
+    if (args.linear_state_dtype != "auto" && args.linear_state_dtype != "bf16" && args.linear_state_dtype != "fp32") {
+        throw std::invalid_argument("engine.linear_state_dtype must be auto, bf16, or fp32");
+    }
+    if (args.draft_kv_cache_dtype != "auto" && args.draft_kv_cache_dtype != "bf16" &&
+        args.draft_kv_cache_dtype != "fp8_e4m3") {
+        throw std::invalid_argument("engine.draft_kv_cache_dtype must be auto, bf16, or fp8_e4m3");
+    }
+    if (args.draft_kv_cache_dtype != "auto" && !args.model_path.empty() && args.speculative_model_path.empty()) {
+        throw std::invalid_argument("engine.speculative_model_path must be set when draft_kv_cache_dtype is not auto");
     }
     if (args.cache_namespace.empty()) throw std::invalid_argument("engine.cache_namespace must not be empty");
     if (args.worker_python.empty()) throw std::invalid_argument("engine.worker_python must not be empty");

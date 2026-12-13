@@ -151,6 +151,14 @@ def _start_server(args: argparse.Namespace) -> tuple[subprocess.Popen[str], int,
     ]
     if args.max_blocks > 0:
         cmd.append(f"--max_blocks={args.max_blocks}")
+    if args.kv_cache_dtype != "auto":
+        cmd.append(f"--kv_cache_dtype={args.kv_cache_dtype}")
+    if args.indexer_kv_dtype != "auto":
+        cmd.append(f"--indexer_kv_dtype={args.indexer_kv_dtype}")
+    if args.linear_state_dtype != "auto":
+        cmd.append(f"--linear_state_dtype={args.linear_state_dtype}")
+    if args.draft_kv_cache_dtype != "auto":
+        cmd.append(f"--draft_kv_cache_dtype={args.draft_kv_cache_dtype}")
     if args.spec_model_path is not None:
         cmd.append(f"--speculative_model_path={args.spec_model_path}")
         cmd.append(f"--num_speculative_tokens={args.num_spec_tokens}")
@@ -206,6 +214,10 @@ def main() -> None:
     parser.add_argument("--tp", type=int, default=8)
     parser.add_argument("--ep", type=int, default=8)
     parser.add_argument("--kda-tp", type=int, default=0)
+    parser.add_argument("--kv-cache-dtype", type=str, default="auto")
+    parser.add_argument("--indexer-kv-dtype", type=str, default="auto")
+    parser.add_argument("--linear-state-dtype", type=str, default="auto")
+    parser.add_argument("--draft-kv-cache-dtype", type=str, default="auto")
     parser.add_argument("--spec-model-path", type=Path, default=None)
     parser.add_argument("--num-spec-tokens", type=int, default=5)
     parser.add_argument("--page-size", type=int, default=16)

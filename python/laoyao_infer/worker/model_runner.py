@@ -9,7 +9,7 @@ from typing import Any, Optional, Sequence, Union
 import laoyao_ops
 import torch
 
-from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase
+from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase, CacheDtypeConfig
 from laoyao_infer.attention.kda_attn import KdaAttention, KdaBackend
 from laoyao_infer.distributed.parallel_state import get_parallel_state
 from laoyao_infer.ipc.wire_codec import (
@@ -59,6 +59,10 @@ class WorkerConfig:
     enable_cuda_graph: bool = False
     cuda_graph_capture_sizes: Optional[Sequence[int]] = None
     dtype: Optional[str] = None
+    kv_cache_dtype: str = "auto"
+    indexer_kv_dtype: str = "auto"
+    linear_state_dtype: str = "auto"
+    draft_kv_cache_dtype: str = "auto"
     role: str = "hybrid"
     speculative_model_path: str = ""
     num_speculative_tokens: int = 0
@@ -106,7 +110,12 @@ class ModelRunner:
         else:
             self.max_model_len = model_max_pos
 
-        self.model = build_model(self.model_config, self.device, config.dtype)
+        cache_dtypes = CacheDtypeConfig(
+            kv_cache_dtype=config.kv_cache_dtype,
+            indexer_kv_dtype=config.indexer_kv_dtype,
+            linear_state_dtype=config.linear_state_dtype,
+        )
+        self.model = build_model(self.model_config, self.device, config.dtype, cache_dtypes)
         self.model.eval()
         key_filter = getattr(self.model, "should_load_weight", None)
         self.model.load_weights(
@@ -136,6 +145,7 @@ class ModelRunner:
                 dtype=self.dtype,
                 device=self.device,
                 output_rank=output_rank,
+                draft_kv_cache_dtype=config.draft_kv_cache_dtype,
             )
             if self.speculator.aux_hidden_layer_ids:
                 setter = getattr(self.model, "set_aux_hidden_layer_ids", None)
@@ -146,6 +156,10 @@ class ModelRunner:
                 setter(self.speculator.aux_hidden_layer_ids)
             self.attn_backends = self.target_attn_backends + self.speculator.attention_backends()
         else:
+            if config.draft_kv_cache_dtype != "auto":
+                raise ValueError(
+                    f"draft_kv_cache_dtype={config.draft_kv_cache_dtype!r} requires speculative_model_path"
+                )
             self.attn_backends = list(self.target_attn_backends)
 
         self._ep_symm_buffers: list[Any] = []

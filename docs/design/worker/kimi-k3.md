@@ -38,13 +38,13 @@ python/laoyao_infer/
 两种新后端完全复用统一的 `Layer-First` 连续字节池 `[num_layers, num_blocks + 1, page_bytes_per_layer]`（0 号槽为 padding sink，C++ `PageId p -> p + 1`），确保 HBM ↔ HostDRAM `KVTransfer` 按页单次原子搬运：
 
 1. **`KdaBackend`（`CacheGroupKind.LINEAR_STATE`，`checkpoint_interval = 16`）**：
-   - 每层每槽连续打包 `[ssm_state | conv_state]`：
-     - `ssm_state`：`[H_local, 128, 128]` FP32（`H_local × 65536 B`）
-     - `conv_state`：`[3, 3 × H_local × 128]` BF16（`SD` 布局，`H_local × 2304 B`）
-   - `page_bytes_per_layer = H_local × 67840 B`（256B 对齐且 FP32 元素跨度 `H_local × 16960` 严格被 16 整除），`ssm_state[l]` 与 `conv_state[l]` 均为**零拷贝 strided 视图**。
+   - 每层每槽连续打包 `[ssm_state | conv_state]`（`ssm_state` 精度由 `engine.linear_state_dtype` 控制，`auto` 默认 `fp32`，支持 `bf16` 减半显存与读带宽并触发 Blackwell `tcgen05` BF16 Verify 核）：
+     - `ssm_state`：`[H_local, 128, 128]` FP32（`H_local × 65536 B`）或 BF16（`H_local × 32768 B`）
+     - `conv_state`：`[3, 3 × H_local × 128]` BF16（`SD` 布局，`H_local × 2304 B`；启用 MTP 时扩展为 `max_Q + 2`）
+   - `page_bytes_per_layer = H_local × (67840 B [FP32] | 35072 B [BF16])`（256B 对齐且元素跨度严格被 16 整除），`ssm_state[l]` 与 `conv_state[l]` 均为**零拷贝 strided 视图**。
    - **原生双槽 COW**：`LinearStateTableMixin` 维护 1D GPU `working_slot` / `restore_from` 表；首步命中快照时直接以 `in_state_indices = restore_from`、`out_state_indices = working_slot`、`has_initial_state = True` 传入 KDA 核，**无需额外拷贝核**；新请求 `start_pos == 0` 且无快照时 `has_initial_state = False`；`Dummy` 步槽 0 自动跳过写入。
 2. **`MlaDsaBackend`（`CacheGroupKind.FULL`，`tp_shared_kv() = True`）**：
-   - 每层每页按 16B 对齐连续打包 `[mla_page | idx_page]`，通过 `torch.as_strided`（`stride(0) = page_bytes_per_layer`）直接暴露零拷贝 3D 视图 `mla_caches[l]` 与 `idx_caches[l]` 供 SM103 AOT 核按 `block_stride_bytes` 寻址，**无需修改 C++ `KVManager`/`KVTransfer`**：
+   - 每层每页按 16B 对齐连续打包 `[mla_page | idx_page]`，由 `engine.kv_cache_dtype`（`auto`/`bf16`/`fp8_e4m3`/`fp8_ds_mla`）与 `engine.indexer_kv_dtype`（`auto`/`fp8_e4m3`/`mxfp4`）控制，通过 `torch.as_strided`（`stride(0) = page_bytes_per_layer`）直接暴露零拷贝 3D 视图 `mla_caches[l]` 与 `idx_caches[l]` 供 SM103 AOT 核按 `block_stride_bytes` 寻址，**无需修改 C++ `KVManager`/`KVTransfer`**：
      - `mla_page`：`[page_size, 576]` BF16（`1152 B/tok`）、`FP8_E4M3`（`576 B/tok`）或 `FP8_DS_MLA`（`656 B/tok`）
      - `idx_page`：block-planar 量化 Indexer K，`FP8_E4M3`（`132 B/tok`）或 `MXFP4`（`68 B/tok`，无 DSA 时 0 字节）
    - 跨 TP 共享完全一致的 KV 字节（HostDRAM `tp_shared = True` 不重复占内存），NIXL 跨实例按页搬运一次带走 MLA + Indexer 两段数据。

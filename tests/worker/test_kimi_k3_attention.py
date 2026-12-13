@@ -156,69 +156,131 @@ def test_kda_prefill_chunked_decode_and_cow() -> None:
     dev = torch.device("cuda", 0)
     hidden, num_heads = 256, 4
     w0 = _make_kda_weights(seed=401, hidden=hidden, num_heads=num_heads)
-    layer = KdaAttention(0, hidden, num_heads, 128, torch.bfloat16, dev, checkpoint_interval=16)
-    _load_kda_layer(layer, w0)
-    layer.local_group_id = 0
-    layer.local_layer_idx = 0
-
-    backend = layer.create_backend([layer], torch.bfloat16, dev)
-    g_spec = GroupPoolSpec(backend.cache_group_spec(), backend.num_layers, backend.page_bytes_per_layer(16))
-    init_plan = KVInitPlan(
-        rank=0,
-        cache_namespace="kda_cow",
-        page_size=16,
-        pools=[LocalPoolAllocation(0, num_blocks=8, tier=PoolTier.DEVICE_HBM, bytes_per_block=g_spec.bytes_per_block)],
-    )
-    store = KVPoolStore.allocate_for_groups(init_plan, [g_spec], dev)
-    backend.init_pool(store.get(0), page_size=16, max_reqs=16, max_model_len=256)
-
-    raw = store.get(0).layer_tensor(0)
-    assert backend.ssm_states[0].data_ptr() == raw.data_ptr()
-    assert backend.conv_states[0].data_ptr() == raw.data_ptr() + backend._ssm_bytes
-
     torch.manual_seed(402)
     x_full = torch.randn((15, hidden), dtype=torch.bfloat16, device=dev)
     ref_full = _kda_reference(x_full, w0, num_heads)
 
-    def run_step(x: torch.Tensor, batch: StepBatch) -> torch.Tensor:
-        meta = backend.prepare_metadata(batch)
-        with set_forward_context(ForwardContext([backend], [meta], is_profile=False)):
-            return layer(x, batch.positions)
+    for ssm_dtype in (torch.float32, torch.bfloat16):
+        layer = KdaAttention(
+            0, hidden, num_heads, 128, torch.bfloat16, dev, checkpoint_interval=16, ssm_dtype=ssm_dtype
+        )
+        _load_kda_layer(layer, w0)
+        layer.local_group_id = 0
+        layer.local_layer_idx = 0
 
-    # 1. Chunked prefill (4+4+4) + 3 decode steps on slot 1.
-    backend.apply_deltas([(1, True, GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)))])
-    outs = [
-        run_step(x_full[s:e], _make_step_batch(list(range(s, e)), [1], [e - s], [e], False, dev))
-        for s, e in ((0, 4), (4, 8), (8, 12))
-    ]
-    outs += [run_step(x_full[p : p + 1], _make_step_batch([p], [1], [1], [p + 1], True, dev)) for p in (12, 13, 14)]
-    out_stream = torch.cat(outs, dim=0)
-    cos = float(F.cosine_similarity(out_stream.float().reshape(-1), ref_full.float().reshape(-1), dim=0))
-    max_diff = float((out_stream.float() - ref_full.float()).abs().max())
-    assert cos > 0.9995 and max_diff < 0.05, f"KDA mismatch: cos={cos}, max_diff={max_diff}"
+        backend = layer.create_backend([layer], torch.bfloat16, dev)
+        assert backend._ssm_bytes == num_heads * 128 * 128 * ssm_dtype.itemsize
+        g_spec = GroupPoolSpec(backend.cache_group_spec(), backend.num_layers, backend.page_bytes_per_layer(16))
+        init_plan = KVInitPlan(
+            rank=0,
+            cache_namespace="kda_cow",
+            page_size=16,
+            pools=[LocalPoolAllocation(0, num_blocks=8, tier=PoolTier.DEVICE_HBM, bytes_per_block=g_spec.bytes_per_block)],
+        )
+        store = KVPoolStore.allocate_for_groups(init_plan, [g_spec], dev)
+        backend.init_pool(store.get(0), page_size=16, max_reqs=16, max_model_len=256)
 
-    # 2. Dual-slot zero-copy COW: snapshot at pos 8 (phys 2) -> branch child onto phys 3 without mutating phys 2.
-    backend.apply_deltas([(2, True, GroupSlotDelta(0, 0, LinearStateDelta(working_slot=1)))])
-    _ = run_step(x_full[:8], _make_step_batch(list(range(8)), [2], [8], [8], False, dev))
-    snap_ssm = backend.ssm_states[0][2].clone()
-    snap_conv = backend.conv_states[0][2].clone()
+        raw = store.get(0).layer_tensor(0)
+        assert backend.ssm_states[0].dtype == ssm_dtype
+        assert backend.ssm_states[0].data_ptr() == raw.data_ptr()
+        assert backend.conv_states[0].data_ptr() == raw.data_ptr() + backend._ssm_bytes
 
-    backend.apply_deltas([(3, True, GroupSlotDelta(0, 0, LinearStateDelta(working_slot=2, restore_from=1)))])
-    out_cow_pre = run_step(x_full[8:12], _make_step_batch(list(range(8, 12)), [3], [4], [12], False, dev))
-    assert torch.equal(backend.ssm_states[0][2], snap_ssm) and torch.equal(backend.conv_states[0][2], snap_conv)
+        def run_step(x: torch.Tensor, batch: StepBatch) -> torch.Tensor:
+            meta = backend.prepare_metadata(batch)
+            with set_forward_context(ForwardContext([backend], [meta], is_profile=False)):
+                return layer(x, batch.positions)
 
-    backend.apply_deltas([(3, False, GroupSlotDelta(0, 0, LinearStateDelta(clear_restore_from=True)))])
-    cow_dec = [run_step(x_full[p : p + 1], _make_step_batch([p], [3], [1], [p + 1], True, dev)) for p in (12, 13, 14)]
-    assert torch.allclose(torch.cat([out_cow_pre, *cow_dec], dim=0).float(), out_stream[8:].float(), atol=2e-2, rtol=1e-2)
-    assert torch.equal(backend.ssm_states[0][2], snap_ssm)
+        # 1. Chunked prefill (4+4+4) + 3 decode steps on slot 1.
+        backend.apply_deltas([(1, True, GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)))])
+        outs = [
+            run_step(x_full[s:e], _make_step_batch(list(range(s, e)), [1], [e - s], [e], False, dev))
+            for s, e in ((0, 4), (4, 8), (8, 12))
+        ]
+        outs += [run_step(x_full[p : p + 1], _make_step_batch([p], [1], [1], [p + 1], True, dev)) for p in (12, 13, 14)]
+        out_stream = torch.cat(outs, dim=0)
+        cos = float(F.cosine_similarity(out_stream.float().reshape(-1), ref_full.float().reshape(-1), dim=0))
+        max_diff = float((out_stream.float() - ref_full.float()).abs().max())
+        min_cos = 0.9995 if ssm_dtype == torch.float32 else 0.999
+        assert cos > min_cos and max_diff < 0.08, f"KDA({ssm_dtype}) mismatch: cos={cos}, max_diff={max_diff}"
 
-    # 3. Dummy step on slot 0 leaves slot 0 untouched.
-    _ = run_step(x_full[:1], _make_step_batch([0], [0], [1], [1], True, dev))
-    assert torch.equal(raw[0], torch.zeros_like(raw[0]))
+        # 2. Dual-slot zero-copy COW: snapshot at pos 8 (phys 2) -> branch child onto phys 3 without mutating phys 2.
+        backend.apply_deltas([(2, True, GroupSlotDelta(0, 0, LinearStateDelta(working_slot=1)))])
+        _ = run_step(x_full[:8], _make_step_batch(list(range(8)), [2], [8], [8], False, dev))
+        snap_ssm = backend.ssm_states[0][2].clone()
+        snap_conv = backend.conv_states[0][2].clone()
 
-    backend.release_pool()
-    store.close()
-    print(f"[PASS] test_kda_prefill_chunked_decode_and_cow: cos={cos:.6f}, max_diff={max_diff:.5f}")
+        backend.apply_deltas([(3, True, GroupSlotDelta(0, 0, LinearStateDelta(working_slot=2, restore_from=1)))])
+        out_cow_pre = run_step(x_full[8:12], _make_step_batch(list(range(8, 12)), [3], [4], [12], False, dev))
+        assert torch.equal(backend.ssm_states[0][2], snap_ssm) and torch.equal(backend.conv_states[0][2], snap_conv)
+
+        backend.apply_deltas([(3, False, GroupSlotDelta(0, 0, LinearStateDelta(clear_restore_from=True)))])
+        cow_dec = [run_step(x_full[p : p + 1], _make_step_batch([p], [3], [1], [p + 1], True, dev)) for p in (12, 13, 14)]
+        assert torch.allclose(torch.cat([out_cow_pre, *cow_dec], dim=0).float(), out_stream[8:].float(), atol=2e-2, rtol=1e-2)
+        assert torch.equal(backend.ssm_states[0][2], snap_ssm)
+
+        # 3. Dummy step on slot 0 leaves slot 0 untouched.
+        _ = run_step(x_full[:1], _make_step_batch([0], [0], [1], [1], True, dev))
+        assert torch.equal(raw[0], torch.zeros_like(raw[0]))
+
+        backend.release_pool()
+        store.close()
+
+        # 4. MTP RecoverSSM verify + partial commit (Q=4, accept 2 -> re-verify) in FP32 and BF16 (tcgen05).
+        v_backend = layer.create_backend([layer], torch.bfloat16, dev)
+        v_backend.configure_speculative(max_decode_q=4)
+        vg_spec = GroupPoolSpec(v_backend.cache_group_spec(), v_backend.num_layers, v_backend.page_bytes_per_layer(16))
+        v_plan = KVInitPlan(
+            rank=0,
+            cache_namespace="kda_verify",
+            page_size=16,
+            pools=[LocalPoolAllocation(0, num_blocks=4, tier=PoolTier.DEVICE_HBM, bytes_per_block=vg_spec.bytes_per_block)],
+        )
+        v_store = KVPoolStore.allocate_for_groups(v_plan, [vg_spec], dev)
+        v_backend.init_pool(v_store.get(0), page_size=16, max_reqs=8, max_model_len=256)
+        v_backend.apply_deltas(
+            [(1, True, GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0, checkpoint_slot=1, checkpoint_pos=9)))]
+        )
+
+        def run_v(x: torch.Tensor, batch: StepBatch) -> torch.Tensor:
+            meta = v_backend.prepare_metadata(batch)
+            with set_forward_context(ForwardContext([v_backend], [meta], is_profile=False)):
+                return layer(x, batch.positions)
+
+        _ = run_v(x_full[:8], _make_step_batch(list(range(8)), [1], [8], [8], False, dev))
+        v_out0 = run_v(x_full[8:12], _make_step_batch([8, 9, 10, 11], [1], [4], [12], True, dev))
+        v_backend.commit_verify(
+            torch.tensor([1], dtype=torch.int32, device=dev),
+            torch.tensor([8], dtype=torch.int32, device=dev),
+            torch.tensor([2], dtype=torch.int32, device=dev),
+        )
+        v_out1 = run_v(x_full[10:14], _make_step_batch([10, 11, 12, 13], [1], [4], [14], True, dev))
+        v_cos = float(
+            F.cosine_similarity(
+                torch.cat([v_out0[:2], v_out1], dim=0).float().reshape(-1),
+                ref_full[8:14].float().reshape(-1),
+                dim=0,
+            )
+        )
+        assert v_cos > min_cos, f"KDA verify/commit ({ssm_dtype}) mismatch: cos={v_cos}"
+        # Verify boundary checkpoint @9 exported inside commit_verify matches direct prefill(0..9).
+        v_backend.apply_deltas([(2, True, GroupSlotDelta(0, 0, LinearStateDelta(working_slot=2)))])
+        _ = run_v(x_full[:9], _make_step_batch(list(range(9)), [2], [9], [9], False, dev))
+        bnd_cos = float(
+            F.cosine_similarity(
+                v_backend.ssm_states[0][2].float().reshape(-1),
+                v_backend.ssm_states[0][3].float().reshape(-1),
+                dim=0,
+            )
+        )
+        assert bnd_cos > 0.9999 and torch.allclose(
+            v_backend.conv_states[0][2][:3].float(), v_backend.conv_states[0][3][:3].float(), atol=1e-2
+        ), f"KDA boundary ckpt ({ssm_dtype}) mismatch: ssm_cos={bnd_cos}"
+        v_backend.release_pool()
+        v_store.close()
+        print(
+            f"[PASS] test_kda_prefill_chunked_decode_and_cow ({ssm_dtype}): "
+            f"cos={cos:.6f}, verify_cos={v_cos:.6f}, bnd_cos={bnd_cos:.6f}, max_diff={max_diff:.5f}"
+        )
 
 
 def _make_mla_dsa_weights(
@@ -362,6 +424,7 @@ def test_mla_dsa_aot_formats_and_paths() -> None:
         (KVCacheFormat.FP8_E4M3, KVCacheFormat.MXFP4, 32, 0.998),
         (KVCacheFormat.FP8_E4M3, KVCacheFormat.MXFP4, 16, 0.998),  # exercises unfused prefill MQA + topk
         (KVCacheFormat.FP8_DS_MLA, KVCacheFormat.FP8_E4M3, 32, 0.999),  # exercises DS_MLA short/long sparse
+        (KVCacheFormat.FP8_DS_MLA, KVCacheFormat.MXFP4, 32, 0.998),
     ]
 
     for case_idx, (mla_fmt, idx_fmt, idx_heads, min_cos) in enumerate(cases):

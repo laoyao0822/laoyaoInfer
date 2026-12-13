@@ -17,6 +17,11 @@ if TYPE_CHECKING:
     from laoyao_infer.attention.base import AttentionBackend
 
 _DSPARK_ARCHITECTURES = {"DSparkDraftModel", "Qwen3DSparkForCausalLM"}
+_DRAFT_KV_DTYPES: dict[str, torch.dtype] = {
+    "auto": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "fp8_e4m3": torch.float8_e4m3fn,
+}
 
 
 @dataclass(frozen=True)
@@ -145,9 +150,13 @@ def create_speculator(
     dtype: torch.dtype,
     device: torch.device,
     output_rank: int,
+    draft_kv_cache_dtype: str = "auto",
 ) -> Speculator:
     from laoyao_infer.spec_decode.dspark_runner import DSparkSpeculator
 
+    kv_dtype = _DRAFT_KV_DTYPES.get(draft_kv_cache_dtype)
+    if kv_dtype is None:
+        raise ValueError(f"DSpark unsupported draft_kv_cache_dtype: {draft_kv_cache_dtype!r}")
     dspark_cfg = load_dspark_config(speculative_model_path, target_config, num_speculative_tokens)
     kda_backend: Optional[KdaBackend] = next(
         (b for b in target_attn_backends if isinstance(b, KdaBackend)), None
@@ -162,4 +171,5 @@ def create_speculator(
         dtype=dtype,
         device=device,
         output_rank=output_rank,
+        kv_cache_dtype=kv_dtype,
     )

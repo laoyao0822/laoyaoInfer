@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
@@ -14,6 +15,15 @@ from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
 
 if TYPE_CHECKING:
     from laoyao_infer.worker.forward_context import StepBatch
+
+
+@dataclass(frozen=True)
+class CacheDtypeConfig:
+    """Orthogonal target KV/state cache dtype overrides forwarded from C++ EngineArgs (`auto` keeps model defaults)."""
+
+    kv_cache_dtype: str = "auto"      # auto | bf16 | fp8_e4m3 | fp8_ds_mla
+    indexer_kv_dtype: str = "auto"    # auto | fp8_e4m3 | mxfp4
+    linear_state_dtype: str = "auto"  # auto | bf16 | fp32
 
 
 class AttentionLayerBase(nn.Module, ABC):

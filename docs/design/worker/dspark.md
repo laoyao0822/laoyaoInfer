@@ -53,10 +53,10 @@ DSpark 是 5 层 Causal SWA-2048 Qwen3 GQA 草稿模型（总权重 ~4.96 GB BF1
 
 ### 1. `DraftSwaAttnBackend`（标准 `CacheGroupKind::SWA`）
 
-- 布局：复现统一 `Layer-First` 字节池 `[num_layers=5, num_blocks + 1, page_bytes_per_layer]`，每层每页为 `[2, page_size, local_H_kv=2, D=64]` BF16（`page_size = 64` 时单层单页 `32 KiB`，5 层合计 `160 KiB/页`；2048 窗口仅 32 页 ≈ `5 MiB/请求/卡`）。
-- 算子：与 `attention/full_attn.py` 共用 `laoyaoOps` GQA 核：
-  - **KV 写入**：`laoyao_ops.paged_kv_cache_insert`（融合 `K-RMSNorm + RoPE` 单核直写统一 `[num_blocks, 2, page_size, H_kv, D]` 池）；
-  - **滑窗注意力**：`laoyao_ops.paged_gqa_fwd(causal=True, sliding_window=2048)`（SM103 `tcgen05` + 4D TMA + 窗口感知 Split-KV，支持均匀 `[B, Q, H_q, D]` 与变长 `cu_seqlens_q`）；
+- 布局：复现统一 `Layer-First` 字节池 `[num_layers=5, num_blocks + 1, page_bytes_per_layer]`，每层每页为 `[2, page_size, local_H_kv, D=64]`；精度由 `engine.draft_kv_cache_dtype` 控制（`auto` 默认 `bf16`，支持 `fp8_e4m3` 减半页字节与读带宽；`TP=1, H_kv=16, page_size=16` 下 5 层每页从 `320 KiB` 降至 `160 KiB`）。
+- 算子：与 `attention/full_attn.py` 共用 `laoyaoOps` GQA 核（BF16 与 FP8 E4M3 均原生直调，零回退）：
+  - **KV 写入**：`laoyao_ops.paged_kv_cache_insert`（融合 `K-RMSNorm + RoPE` 与可选 FP8 E4M3 量化单核直写统一 `[num_blocks, 2, page_size, H_kv, D]` 池）；
+  - **滑窗注意力**：`laoyao_ops.paged_gqa_fwd(causal=True, sliding_window=2048)`（SM103 `tcgen05` + 4D TMA + 窗口感知 Split-KV，原生支持 BF16 与 FP8 E4M3 KV cache、均匀 `[B, Q, H_q, D]` 与变长 `cu_seqlens_q`）；
   - **Q/K Norm**：`laoyao_ops.rmsnorm`（`D = 64` 256-bit 静态特化，原生零拷贝 strided 3D `[T, H, 64]`）。
 - **显存配额（`KVPoolStore`）**：混合池为 KDA 留定额槽位后，剩余 HBM 按每请求稳态比例分配给 MLA（Full）与 Draft SWA（每请求至多 33 页 ≈ 5.3 MiB，仅占总 HBM 极小比例，绝不挤压 MLA 容量）。
 

@@ -9,9 +9,11 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable, Optional, Sequence
 
+from laoyao_ops import KVCacheFormat
 import torch
 import torch.nn as nn
 
+from laoyao_infer.attention.base import CacheDtypeConfig
 from laoyao_infer.attention.kda_attn import KdaAttention
 from laoyao_infer.attention.mla_dsa_attn import MlaDsaAttention
 from laoyao_infer.layers.latent_moe import DenseMLP, LatentMoE
@@ -21,11 +23,54 @@ from laoyao_infer.worker.forward_context import get_forward_context
 
 _IGNORED_MM_PREFIXES = ("vision_tower.", "mm_projector.")
 
+_MLA_KV_FORMATS: dict[str, KVCacheFormat] = {
+    "auto": KVCacheFormat.BF16,
+    "bf16": KVCacheFormat.BF16,
+    "fp8_e4m3": KVCacheFormat.FP8_E4M3,
+    "fp8_ds_mla": KVCacheFormat.FP8_DS_MLA,
+}
+_INDEXER_KV_FORMATS: dict[str, KVCacheFormat] = {
+    "auto": KVCacheFormat.FP8_E4M3,
+    "fp8_e4m3": KVCacheFormat.FP8_E4M3,
+    "mxfp4": KVCacheFormat.MXFP4,
+}
+_KDA_SSM_DTYPES: dict[str, torch.dtype] = {
+    "auto": torch.float32,
+    "fp32": torch.float32,
+    "bf16": torch.bfloat16,
+}
+
+
+def _resolve_kimi_cache_dtypes(
+    cache_dtypes: Optional[CacheDtypeConfig],
+) -> tuple[KVCacheFormat, KVCacheFormat, torch.dtype]:
+    cfg = cache_dtypes or CacheDtypeConfig()
+    mla_fmt = _MLA_KV_FORMATS.get(cfg.kv_cache_dtype)
+    if mla_fmt is None:
+        raise ValueError(f"KimiLinearForCausalLM unsupported kv_cache_dtype: {cfg.kv_cache_dtype!r}")
+    idx_fmt = _INDEXER_KV_FORMATS.get(cfg.indexer_kv_dtype)
+    if idx_fmt is None:
+        raise ValueError(f"KimiLinearForCausalLM unsupported indexer_kv_dtype: {cfg.indexer_kv_dtype!r}")
+    ssm_dt = _KDA_SSM_DTYPES.get(cfg.linear_state_dtype)
+    if ssm_dt is None:
+        raise ValueError(f"KimiLinearForCausalLM unsupported linear_state_dtype: {cfg.linear_state_dtype!r}")
+    return mla_fmt, idx_fmt, ssm_dt
+
 
 class KimiLinearDecoderLayer(nn.Module):
     """One Kimi-K3.1 hybrid decoder layer: (KDA | MLA+DSA) + (Dense SiTU | Latent MXFP4 MoE) + Block AttnRes."""
 
-    def __init__(self, layer_id: int, config: dict[str, Any], dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(
+        self,
+        layer_id: int,
+        config: dict[str, Any],
+        dtype: torch.dtype,
+        device: torch.device,
+        *,
+        mla_kv_format: KVCacheFormat = KVCacheFormat.BF16,
+        index_kv_format: KVCacheFormat = KVCacheFormat.FP8_E4M3,
+        kda_ssm_dtype: torch.dtype = torch.float32,
+    ) -> None:
         super().__init__()
         self.layer_id = layer_id
         hidden_size = int(config["hidden_size"])
@@ -51,6 +96,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 use_full_rank_gate=bool(linear_cfg.get("use_full_rank_gate", True)),
                 rms_norm_eps=rms_eps,
                 checkpoint_interval=int(linear_cfg.get("checkpoint_interval", 16)),
+                ssm_dtype=kda_ssm_dtype,
             )
         elif not full_attn_layers or layer_num_1based in full_attn_layers:
             layer_dsa_cfg = dsa_cfg if (isinstance(dsa_cfg, dict) and layer_num_1based in dsa_layers) else None
@@ -69,6 +115,8 @@ class KimiLinearDecoderLayer(nn.Module):
                 mla_use_output_gate=bool(config.get("mla_use_output_gate", True)),
                 rms_norm_eps=rms_eps,
                 dsa_config=layer_dsa_cfg,
+                mla_kv_format=mla_kv_format,
+                index_kv_format=index_kv_format,
             )
         else:
             raise ValueError(f"layer {layer_num_1based} is in neither kda_layers nor full_attn_layers")
@@ -184,11 +232,18 @@ class KimiLinearDecoderLayer(nn.Module):
 class KimiLinearForCausalLM(nn.Module):
     """Kimi K3.1 Pro causal language model (handles both raw and `language_model.` prefixed checkpoints)."""
 
-    def __init__(self, config: dict[str, Any], dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any],
+        dtype: torch.dtype,
+        device: torch.device,
+        cache_dtypes: Optional[CacheDtypeConfig] = None,
+    ) -> None:
         super().__init__()
         self.config = config
         self.dtype = dtype
         self.device = device
+        mla_fmt, idx_fmt, kda_ssm_dt = _resolve_kimi_cache_dtypes(cache_dtypes)
         vocab_size = int(config["vocab_size"])
         self.hidden_size = int(config["hidden_size"])
         num_layers = int(config["num_hidden_layers"])
@@ -200,7 +255,20 @@ class KimiLinearForCausalLM(nn.Module):
         self.num_attn_res_blocks = math.ceil(num_layers / int(attn_res_block_size)) if self.use_attn_res else 0
 
         self.embed_tokens = VocabParallelEmbedding(vocab_size, self.hidden_size, dtype, device)
-        self.layers = nn.ModuleList([KimiLinearDecoderLayer(i, config, dtype, device) for i in range(num_layers)])
+        self.layers = nn.ModuleList(
+            [
+                KimiLinearDecoderLayer(
+                    i,
+                    config,
+                    dtype,
+                    device,
+                    mla_kv_format=mla_fmt,
+                    index_kv_format=idx_fmt,
+                    kda_ssm_dtype=kda_ssm_dt,
+                )
+                for i in range(num_layers)
+            ]
+        )
         self.norm = RMSNorm(self.hidden_size, rms_eps, dtype, device)
         self.output_attn_res = (
             AttnResidual(self.hidden_size, rms_eps, dtype, device) if self.use_attn_res else None

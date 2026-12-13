@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import torch
 import torch.nn as nn
 
+from laoyao_infer.attention.base import CacheDtypeConfig
 from laoyao_infer.models.kimi_k3 import KimiLinearForCausalLM
 from laoyao_infer.models.llama import LlamaForCausalLM
 
-ModelFactory = Callable[[dict[str, Any], torch.dtype, torch.device], nn.Module]
+ModelFactory = Callable[[dict[str, Any], torch.dtype, torch.device, Optional[CacheDtypeConfig]], nn.Module]
 
 _REGISTRY: dict[str, ModelFactory] = {
     "KimiK31ForConditionalGeneration": KimiLinearForCausalLM,
@@ -53,10 +54,15 @@ def load_model_config(model_path: str | Path) -> dict[str, Any]:
     return raw
 
 
-def build_model(config: dict[str, Any], device: torch.device, dtype_override: str | None = None) -> nn.Module:
+def build_model(
+    config: dict[str, Any],
+    device: torch.device,
+    dtype_override: str | None = None,
+    cache_dtypes: Optional[CacheDtypeConfig] = None,
+) -> nn.Module:
     archs = config.get("architectures") or []
     for arch in archs:
         if arch in _REGISTRY:
             dtype = resolve_dtype(config, dtype_override)
-            return _REGISTRY[arch](config, dtype, device)
+            return _REGISTRY[arch](config, dtype, device, cache_dtypes)
     raise ValueError(f"unsupported model architectures: {archs}")

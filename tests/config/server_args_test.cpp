@@ -143,6 +143,16 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--gpu_memory_utilization=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dram_kv_gb=-1"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dram_kv_hugepage_size=4MB"}); }));
+    const auto qkv = parse({"infer", "--kv_cache_dtype=fp8_ds_mla", "--indexer_kv_dtype=mxfp4",
+                            "--linear_state_dtype=bf16", "--draft_kv_cache_dtype=fp8_e4m3"});
+    CHECK(qkv.engine.kv_cache_dtype == "fp8_ds_mla" && qkv.engine.indexer_kv_dtype == "mxfp4" &&
+          qkv.engine.linear_state_dtype == "bf16" && qkv.engine.draft_kv_cache_dtype == "fp8_e4m3");
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--kv_cache_dtype=int8"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--indexer_kv_dtype=bf16"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--linear_state_dtype=fp16"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--draft_kv_cache_dtype=mxfp4"}); }));
+    CHECK(rejects<std::invalid_argument>(
+        [] { parse({"infer", "--model_path=/tmp/m", "--draft_kv_cache_dtype=fp8_e4m3"}); }));
     CHECK(rejects<std::invalid_argument>(
         [] { parse({"infer", "--enable_cuda_graph=true", "--cuda_graph_max_bs=16", "--cuda_graph_capture_sizes=[1,2]"}); }));
     CHECK(rejects<std::invalid_argument>(

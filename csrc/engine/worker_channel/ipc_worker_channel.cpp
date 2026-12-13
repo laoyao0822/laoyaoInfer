@@ -621,6 +621,22 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
         cfg.command.push_back("--dtype");
         cfg.command.push_back(e.dtype);
     }
+    if (e.kv_cache_dtype != "auto") {
+        cfg.command.push_back("--kv-cache-dtype");
+        cfg.command.push_back(e.kv_cache_dtype);
+    }
+    if (e.indexer_kv_dtype != "auto") {
+        cfg.command.push_back("--indexer-kv-dtype");
+        cfg.command.push_back(e.indexer_kv_dtype);
+    }
+    if (e.linear_state_dtype != "auto") {
+        cfg.command.push_back("--linear-state-dtype");
+        cfg.command.push_back(e.linear_state_dtype);
+    }
+    if (e.draft_kv_cache_dtype != "auto") {
+        cfg.command.push_back("--draft-kv-cache-dtype");
+        cfg.command.push_back(e.draft_kv_cache_dtype);
+    }
     if (!args.kv_transfer.backend.empty()) {
         cfg.enable_transfer_channel = true;
         cfg.command.push_back("--kv-transfer-backend");

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional
 
 import torch
 import torch.nn as nn
 
+from laoyao_infer.attention.base import CacheDtypeConfig
 from laoyao_infer.attention.full_attn import FullAttention
 from laoyao_infer.layers.activation import SiLUAndMul
 from laoyao_infer.layers.linear import (
@@ -79,8 +80,21 @@ class LlamaDecoderLayer(nn.Module):
 
 
 class LlamaForCausalLM(nn.Module):
-    def __init__(self, config: dict[str, Any], dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any],
+        dtype: torch.dtype,
+        device: torch.device,
+        cache_dtypes: Optional[CacheDtypeConfig] = None,
+    ) -> None:
         super().__init__()
+        if cache_dtypes is not None:
+            if cache_dtypes.kv_cache_dtype not in ("auto", "bf16"):
+                raise ValueError(f"LlamaForCausalLM does not support kv_cache_dtype={cache_dtypes.kv_cache_dtype!r}")
+            if cache_dtypes.indexer_kv_dtype != "auto":
+                raise ValueError(f"LlamaForCausalLM has no DSA indexer (indexer_kv_dtype={cache_dtypes.indexer_kv_dtype!r})")
+            if cache_dtypes.linear_state_dtype != "auto":
+                raise ValueError(f"LlamaForCausalLM has no linear state (linear_state_dtype={cache_dtypes.linear_state_dtype!r})")
         self.config = config
         self.dtype = dtype
         self.device = device

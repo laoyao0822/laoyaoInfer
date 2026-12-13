@@ -39,6 +39,7 @@ class DSparkSpeculator(Speculator):
         dtype: torch.dtype,
         device: torch.device,
         output_rank: int,
+        kv_cache_dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         ps = get_parallel_state()
         self.cfg = config
@@ -78,7 +79,7 @@ class DSparkSpeculator(Speculator):
             num_kv_heads=self.draft_model.local_num_kv_heads,
             head_dim=config.head_dim,
             sliding_window=config.sliding_window,
-            dtype=dtype,
+            dtype=kv_cache_dtype,
             device=device,
         )
 

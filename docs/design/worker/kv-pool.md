@@ -56,7 +56,7 @@ flowchart TD
 - **为什么统一 `Layer-First`（且单层单页字节连续）**：
   1. **算子与局部性友好**：第 `l` 层的 `data[l]` 是一段连续地址，单层计算只访问本层块区间，L2 / TLB 局部性最好；对 `FullAttnBackend` 而言，`view_as(dtype, (2, page_size, num_kv_heads, head_dim))` 得到的单层形状 `(num_blocks + 1, 2, page_size, num_kv_heads, head_dim)` 把同一页的 K/V 紧密打包，对齐 FlashInfer 标准布局且兼容 FlashAttention / Triton / Eager SDPA；
   2. **原生支撑逐层异步重叠（Per-Layer Overlap）**：H2D 升迁可按层 `l = 0..L-1` 依次拷入并记录 per-layer CUDA Event，前向算到第 `l` 层时 GPU 侧等待第 `l` 层 Event，实现后层 H2D 与前层计算完全重叠；
-  3. **HBM 与 DRAM 零转置同构**：无需 GPU staging 转置缓冲，全架构（Full / SWA / MLA / KDA 及 `laoyaoOps` 打包量化格式 `FP8_DS_MLA`、`MXFP4`）均以统一字节页槽表达。
+  3. **HBM 与 DRAM 零转置同构**：无需 GPU staging 转置缓冲，全架构（Full / SWA / MLA / KDA 及通过 `engine.kv_cache_dtype` / `engine.indexer_kv_dtype` / `engine.linear_state_dtype` / `engine.draft_kv_cache_dtype` 开启的 `FP8_E4M3` / `FP8_DS_MLA` / `MXFP4` / KDA `BF16` / Draft SWA `FP8_E4M3`）均以统一字节页槽表达。
 
 ## HBM ↔ 共享 Host DRAM 批量 DMA 搬运与 `laoyaoOps` 演进
 

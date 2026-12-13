@@ -74,6 +74,7 @@ class KdaAttention(AttentionLayerBase):
         use_full_rank_gate: bool = True,
         rms_norm_eps: float = 1e-5,
         checkpoint_interval: int = 16,
+        ssm_dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__(layer_id)
         if head_dim != _KDA_HEAD_DIM:
@@ -82,6 +83,8 @@ class KdaAttention(AttentionLayerBase):
             raise ValueError(f"KdaAttention requires conv_kernel_size={_KDA_CONV_WIDTH}, got {conv_kernel_size}")
         if not use_full_rank_gate:
             raise ValueError("KdaAttention only supports use_full_rank_gate=True (Kimi K3.1 Pro)")
+        if ssm_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(f"KdaAttention ssm_dtype must be float32 or bfloat16, got {ssm_dtype}")
 
         ps = get_parallel_state()
         shard_size = ps.kda_tp_size
@@ -101,6 +104,7 @@ class KdaAttention(AttentionLayerBase):
         self.gate_lower_bound = gate_lower_bound
         self.rms_norm_eps = float(rms_norm_eps)
         self.checkpoint_interval = checkpoint_interval
+        self.ssm_dtype = ssm_dtype
 
         # 单次合并投影 [q | k | v | g | f_a(replicated) | b]，16 元素对齐以零拷贝喂给 KDA 与 fused_rmsnorm_gated。
         self.in_proj = MergedColumnParallelLinear(
@@ -166,7 +170,7 @@ class KdaAttention(AttentionLayerBase):
         return CacheGroupSpec(CacheGroupKind.LINEAR_STATE, window_tokens=0, checkpoint_interval=self.checkpoint_interval)
 
     def backend_key(self) -> tuple[Any, ...]:
-        return (KdaBackend, self.local_num_heads, self.head_dim, self.checkpoint_interval, self.shard_size)
+        return (KdaBackend, self.local_num_heads, self.head_dim, self.checkpoint_interval, self.shard_size, self.ssm_dtype)
 
     def create_backend(
         self, layers: Sequence[AttentionLayerBase], dtype: torch.dtype, device: torch.device
@@ -182,6 +186,7 @@ class KdaAttention(AttentionLayerBase):
             gate_lower_bound=self.gate_lower_bound,
             device=device,
             shard_size=self.shard_size,
+            ssm_dtype=self.ssm_dtype,
         )
 
     def _project_and_attend(
@@ -265,7 +270,7 @@ class KdaAttention(AttentionLayerBase):
 
 
 class KdaBackend(AttentionBackend, LinearStateTableMixin):
-    """Packs `[ssm_state (FP32) | conv_state (BF16 SD)]` per slot as zero-copy views in PhysicalKVPool."""
+    """Packs `[ssm_state (FP32|BF16) | conv_state (BF16 SD)]` per slot as zero-copy views in PhysicalKVPool."""
 
     def __init__(
         self,
@@ -276,7 +281,10 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         *,
         gate_lower_bound: Optional[float] = -5.0,
         shard_size: Optional[int] = None,
+        ssm_dtype: torch.dtype = torch.float32,
     ) -> None:
+        if ssm_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(f"KdaBackend ssm_dtype must be float32 or bfloat16, got {ssm_dtype}")
         ps = get_parallel_state()
         self._layers = list(layers)
         self._num_layers = len(self._layers)
@@ -288,10 +296,11 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         self.shard_size = ps.kda_tp_size if shard_size is None else shard_size
         self.cross_dp = self.shard_size > ps.tp_size
         self.dp_windows = self.shard_size // ps.tp_size
+        self.ssm_dtype = ssm_dtype
 
         self.max_decode_q = 1
         self._conv_state_len = _KDA_CONV_STATE_LEN
-        self._ssm_bytes = local_num_heads * _KDA_HEAD_DIM * _KDA_HEAD_DIM * 4
+        self._ssm_bytes = local_num_heads * _KDA_HEAD_DIM * _KDA_HEAD_DIM * self.ssm_dtype.itemsize
         self._conv_bytes = self._conv_state_len * 3 * self.local_d_proj * 2
         self._slot_bytes = self._ssm_bytes + self._conv_bytes
 
@@ -351,7 +360,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         self._cg_cu_seqlens_by_bs.clear()
         for l_idx in range(self._num_layers):
             raw = hbm_pool.layer_tensor(l_idx)  # [B+1, _slot_bytes] uint8
-            ssm = raw[:, :ssm_end].view(torch.float32).unflatten(1, (self.local_num_heads, _KDA_HEAD_DIM, _KDA_HEAD_DIM))
+            ssm = raw[:, :ssm_end].view(self.ssm_dtype).unflatten(1, (self.local_num_heads, _KDA_HEAD_DIM, _KDA_HEAD_DIM))
             conv = raw[:, ssm_end:conv_end].view(torch.bfloat16).unflatten(
                 1, (self._conv_state_len, 3 * self.local_d_proj)
             )

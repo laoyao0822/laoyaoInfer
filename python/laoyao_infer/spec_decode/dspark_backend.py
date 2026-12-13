@@ -24,8 +24,8 @@ class DraftSwaAttnBackend(AttentionBackend, PagedBlockTableMixin):
         dtype: torch.dtype,
         device: torch.device,
     ) -> None:
-        if dtype != torch.bfloat16:
-            raise ValueError(f"DraftSwaAttnBackend requires torch.bfloat16, got {dtype}")
+        if dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+            raise ValueError(f"DraftSwaAttnBackend requires bfloat16 or float8_e4m3fn, got {dtype}")
         if head_dim not in (64, 128):
             raise ValueError(f"DraftSwaAttnBackend requires head_dim in (64, 128), got {head_dim}")
         self._num_layers = num_layers
@@ -44,7 +44,7 @@ class DraftSwaAttnBackend(AttentionBackend, PagedBlockTableMixin):
         return self._num_layers
 
     def page_bytes_per_layer(self, page_size: int) -> int:
-        return 2 * page_size * self.num_kv_heads * self.head_dim * 2  # BF16
+        return 2 * page_size * self.num_kv_heads * self.head_dim * self.dtype.itemsize
 
     def init_pool(self, hbm_pool: PhysicalKVPool, page_size: int, max_reqs: int, max_model_len: int) -> None:
         # 额外留 16 个 token 的块表列余量，确保满长序列末步 Draft scratch 查询不越界。

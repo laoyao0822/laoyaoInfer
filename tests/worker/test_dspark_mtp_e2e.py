@@ -343,6 +343,40 @@ def main() -> None:
         finally:
             cg.stop()
 
+        # 3d. Full-quantized stack (MLA FP8_DS_MLA + DSA MXFP4 + KDA BF16 + Draft SWA FP8_E4M3) with Full CG!
+        q_cg = _Server(
+            args.server_bin,
+            target_dir,
+            [
+                "--max_blocks=64",
+                "--kda_checkpoint_interval=64",
+                "--kda_decode_snapshot_mode=latest_only",
+                "--enable_cuda_graph=true",
+                "--cuda_graph_capture_sizes=[1,2,4]",
+                "--kv_cache_dtype=fp8_ds_mla",
+                "--indexer_kv_dtype=mxfp4",
+                "--linear_state_dtype=bf16",
+                "--draft_kv_cache_dtype=fp8_e4m3",
+                *mtp_flags,
+            ],
+        )
+        try:
+            q_s1 = _run_grpc(args.client_bin, q_cg.addr, [f"qs1\tprefill\t17\t\t0\t{ps_csv}"])["qs1"][1]
+            q_s2 = _run_grpc(args.client_bin, q_cg.addr, [f"qs2\tprefill\t17\t\t0\t{ps_csv}"])["qs2"][1]
+            assert len(q_s1) == 17 and q_s1 == q_s2 and all(0 <= tok < 256 for tok in q_s1)
+            q_l = _run_grpc(args.client_bin, q_cg.addr, [f"ql\tprefill\t60\t\t0\t{pl_csv}"])["ql"][1]
+            assert len(q_l) == 60 and all(0 <= tok < 256 for tok in q_l)
+            q_cont_csv = ",".join(map(str, prompt_long + q_l[:57]))
+            q_c1 = _run_grpc(args.client_bin, q_cg.addr, [f"qc1\tprefill\t3\t\t0\t{q_cont_csv}"])["qc1"][1]
+            q_c2 = _run_grpc(args.client_bin, q_cg.addr, [f"qc2\tprefill\t3\t\t0\t{q_cont_csv}"])["qc2"][1]
+            q_hits = _metric_value(q_cg.monitor_port, "laoyao_prefix_hit_tokens_total")
+            assert q_hits >= 256 and len(q_c1) == 3 and q_c1 == q_c2 and all(0 <= tok < 256 for tok in q_c1), (
+                f"Quantized KDA BF16 + Draft SWA FP8 @128 ckpt check failed: hits={q_hits}, c1={q_c1}, c2={q_c2}"
+            )
+            print(f"[PASS] MTP K=7 Full CG All-Quantized (FP8_DS_MLA + MXFP4 + KDA BF16 + Draft SWA FP8, hits={int(q_hits)})")
+        finally:
+            q_cg.stop()
+
         # 4. Multi-GPU TP=2 Full CG + 2-GPU PD NIXL Disaggregation (role=prefill context_kv_only -> role=decode).
         if ngpu >= 2:
             tp2 = _Server(
