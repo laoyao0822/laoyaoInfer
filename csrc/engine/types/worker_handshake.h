@@ -42,6 +42,7 @@ struct LocalPoolSpec {
     PoolTier tier = PoolTier::DeviceHBM;
     bool tp_shared = false;
     std::size_t bytes_per_block = 0;  // 单逻辑块总字节数（0 表示仅控制面逻辑池，不创建物理共享内存）。
+    std::size_t shard_size = 0;       // 0 表示默认 tp_size；大于 tp_size 时同组 rank 合并为单一跨 DP 共享池。
 
     bool operator==(const LocalPoolSpec&) const = default;
 };

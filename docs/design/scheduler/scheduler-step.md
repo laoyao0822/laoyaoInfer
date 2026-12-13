@@ -16,7 +16,7 @@
    - **必选准入（FCFS 截断）**：对 `WAITING` 请求原子完成前缀匹配 pin 与首步物理槽预留（若显存不足立即回滚释放 pin 与临时账本，**继续留在 `WAITING` 并解绑未生效域放置**）；对已在跑请求合并 L2 `Promote` 升迁与新增缺口一次原子预留；首条显存不足即截断该域本轮放行（不阻塞其他 DP 域）；
    - **组件可选扩展（Best-Effort）**：仅对已放行项用剩余余量由底层组件执行可选快照/轮转（`Scheduler` 零感知）；
    - 放行的新请求在此刻调用 `admit()` + `begin_prefill()` / `begin_decode()`，所有域结果合并为 1 份全局 `StepPlan`（每条 `ScheduledItem` 携带 `compute_domains = {dp}`），按「Promote 在前、Demote 在后」顺序挂入 `StepPlan::migrations`，登记在途后返回。
-   - **当前并发模式约束（Fail-Fast）**：实例运行时当前仅支持**单 DP（`dp_size == 1`）**与 **MoE EP 锁步多 DP（`dp_size > 1 && ep_size > 1`）**，`dp_size > 1 && ep_size == 1` 在 `ServerArgs::parse` 与 `InstanceRuntime` 构造期直接报错；EP 锁步下 `InFlightSteps` 保持全局严格 FIFO，全实例空闲返回 `nullopt` 挂起，仅部分域有活时由 `Engine` 的 `StepPlanPipeline` 自动为空闲 DP 域下发 `Dummy`。[DP 负载均衡](dp-load-balancer.md)
+   - **当前并发模式约束（Fail-Fast）**：实例运行时当前仅支持**单 DP（`dp_size == 1`）**与 **EP / 跨 DP KDA-TP 锁步多 DP（`dp_size > 1 && lockstep_group_size() > 1`）**，`dp_size > 1 && lockstep_group_size() <= 1` 在 `ServerArgs::parse` 与 `InstanceRuntime` 构造期直接报错；锁步下 `InFlightSteps` 保持全局严格 FIFO，全实例空闲返回 `nullopt` 挂起，仅部分域有活时由 `Engine` 的 `StepPlanPipeline` 自动为空闲 DP 域下发 `Dummy`。[DP 负载均衡](dp-load-balancer.md)
 
 GPU 执行第 N 步 forward 期间，控制线程可为第 N+1 步取件和组批；依赖可由设备按序满足时提前提交，需要 CPU 确认依赖的请求留到后续轮次，其他就绪请求继续组批。
 

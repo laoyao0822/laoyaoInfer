@@ -35,8 +35,8 @@ flowchart TD
 
 1. **探测上报**：`Engine` 拉起全部 rank 的 Python Worker，各 Worker 加载权重并探测本卡可用 HBM 显存与可选 L2 共享 DRAM 池容量，上报 `WorkerSpec`（本 rank 持有的缓存组规格及带 `PoolTier` / `tp_shared` / `bytes_per_block` 的各池可用容量）。
 2. **跨卡规划（`KVPoolBuilder`）**：按 **`dp → pp → cp → tp`** 拓扑展开（`dp_size = 1` 时与单 DP 编号完全一致）汇总全部 `WorkerSpec`：
-   - **L1 `DeviceHBM` 池**：同 `(dp, pp, cp)` 的 TP 组共用 1 个逻辑 `PoolId`（容量取组内 `min`、`domain_id = dp`）；跨 PP/CP 仅在**同一 DP 域的 HBM 池间**对齐最小块数，绝不误压缩 `HostDRAM` 容量；
-   - **L2 整机共享 `HostDRAM` 池**：跨全部 `(dp, pp, cp, tp)` 按相同全局缓存组集合合并为**整机唯一共享 `PoolId`**（`domain_id = 0`），校验同组各 rank 的 `bytes_per_block` 一致并规划共享内存段（`tp_shared = true` 全机 1 份，`tp_shared = false` 按 `tp_rank` 建 `tp_size` 份跨 DP 共享），同时自动把同组各 HBM 池的 `PoolMeta::demote_pool` 指向它。
+   - **L1 `DeviceHBM` 池**：按统一 `shard_size`（默认 `tp_size`）合并同 `(group_dp_base, pp, cp)` 组为 1 个逻辑 `PoolId`（容量取组内 `min`，`PoolMeta` 覆盖 `[domain_id, domain_id + domain_count)`）；跨 PP/CP 仅在覆盖同一 DP 域的 HBM 池间对齐最小块数，绝不误压缩 `HostDRAM` 容量；
+   - **L2 整机共享 `HostDRAM` 池**：跨全部 `(dp, pp, cp, tp)` 按相同全局缓存组集合合并为**整机唯一共享 `PoolId`**（`domain_id = 0, domain_count = dp_size`），校验同组各 rank 的 `bytes_per_block` 与 `shard_size` 一致并规划共享内存段（`tp_shared = true` 全机 1 份，`tp_shared = false` 按 `stage_idx % shard_size` 建 `shard_size` 份跨组共享），同时自动把同组各 HBM 池的 `PoolMeta::demote_pool` 指向它。
 3. **下发分配与反建**：`IpcWorkerChannel::init_kv()` 按规划创建匿名共享内存（`SharedMemoryRegion`，Linux `memfd_create`），将核定的 `KVInitPlan` 连同各 rank 对应的共享内存 `fd`（经 `SCM_RIGHTS`）下发给 Worker 完成统一 `Layer-First` GPU/DRAM 池初始化与 warmup / CUDA Graph 捕获；同时将带完整 `pool_metas` 的实例级 `KVLayout` 交给 `InstanceRuntime` 构造全局 `KVManager`。[GPU / 共享 DRAM 物理 KV 池](../worker/kv-pool.md) · [容量预留与物理页分配](../kv_manager/kv-allocator.md)
 
 > **与 `KVManager` 的职责边界**：`Engine` **不感知也不管理** L2 DRAM 的容量分配、水位、冷热判断与淘汰（全部归 `KVManager`）；`Engine` 仅做两层纯协议透传——启动期帮 `KVManager` 探测建出多级 `KVLayout`，运行期将上层搬运指令翻译成 `ExecutionPlan.transfers` 发给 Worker，并按参与 rank 收齐各卡 `WorkerOutput` 中的搬运回执经 `StepResult::completed_transfers` 统一交回上层结算。

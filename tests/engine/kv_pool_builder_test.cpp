@@ -202,11 +202,11 @@ void multi_dp_topology_and_shared_dram_pool_builder() {
     CHECK(built.kv_layout.group_pools == (std::vector<std::vector<PoolId>>{{0, 1, 2}}));
     CHECK(built.kv_layout.pool_metas.size() == 3);
     CHECK(built.kv_layout.pool_metas[0] ==
-          (PoolMeta{.tier = PoolTier::DeviceHBM, .domain_id = 0, .demote_pool = PoolId{1}, .tp_shared = false}));
+          (PoolMeta{.tier = PoolTier::DeviceHBM, .domain_id = 0, .demote_pool = PoolId{1}, .tp_shared = false, .domain_count = 1, .shard_size = 2}));
     CHECK(built.kv_layout.pool_metas[1] ==
-          (PoolMeta{.tier = PoolTier::HostDRAM, .domain_id = 0, .demote_pool = std::nullopt, .tp_shared = true}));
+          (PoolMeta{.tier = PoolTier::HostDRAM, .domain_id = 0, .demote_pool = std::nullopt, .tp_shared = true, .domain_count = 2, .shard_size = 2}));
     CHECK(built.kv_layout.pool_metas[2] ==
-          (PoolMeta{.tier = PoolTier::DeviceHBM, .domain_id = 1, .demote_pool = PoolId{1}, .tp_shared = false}));
+          (PoolMeta{.tier = PoolTier::DeviceHBM, .domain_id = 1, .demote_pool = PoolId{1}, .tp_shared = false, .domain_count = 1, .shard_size = 2}));
 
     // 各 Worker 的 KVInitPlan 收到各自 DP HBM 容量 + 整机共享 DRAM(100)。
     CHECK(built.worker_plans[0].pools ==
@@ -283,6 +283,87 @@ void shared_dram_region_planning_tp_shared_and_sharded() {
     }));
 }
 
+void cross_dp_shard_size_global_pool_and_prefix_reuse() {
+    // DP=4, TP=1, EP=4, kda_tp_size=4：组 0 (KDA, shard_size=4) 合并为 1 个全局 HBM 池 + 4 份 HostDRAM 分片，
+    // 组 1 (MLA, shard_size=1, tp_shared=true) 保持每 DP 独立 HBM 池 + 1 份全局 HostDRAM。
+    const ParallelTopology topo({.tp_size = 1, .pp_size = 1, .cp_size = 1, .dp_size = 4, .ep_size = 4, .kda_tp_size = 4});
+    const std::vector<CacheGroupSpec> groups{
+        {.kind = CacheGroupKind::LinearState, .checkpoint_interval = 4},
+        {.kind = CacheGroupKind::Full},
+    };
+    constexpr std::size_t kKdaBytes = 8192;
+    constexpr std::size_t kMlaBytes = 4096;
+    std::vector<WorkerSpec> specs;
+    for (std::size_t r = 0; r < 4; ++r) {
+        specs.push_back(WorkerSpec{
+            .rank = r,
+            .page_size = 4,
+            .groups = groups,
+            .pools = {
+                {0, 32 + r, {0}, PoolTier::DeviceHBM, false, kKdaBytes, 4},
+                {1, 64 + r, {1}, PoolTier::DeviceHBM, false, kMlaBytes, 1},
+                {2, 128, {0}, PoolTier::HostDRAM, false, kKdaBytes, 4},
+                {3, 256, {1}, PoolTier::HostDRAM, true, kMlaBytes, 1},
+            },
+        });
+    }
+    const auto built = KVPoolBuilder::build(topo, "kda-global", specs);
+    // 组 0 (KDA) 仅 1 个全局 HBM 池 (size=min(32..35)=32, domain_id=0, domain_count=4) + 1 个共享 DRAM 池 (128)。
+    CHECK(built.kv_layout.group_pools[0].size() == 2);
+    const PoolId kda_hbm = built.kv_layout.group_pools[0][0];
+    const PoolId kda_dram = built.kv_layout.group_pools[0][1];
+    CHECK(built.kv_layout.pool_sizes[kda_hbm] == 32);
+    CHECK(built.kv_layout.pool_metas[kda_hbm] ==
+          (PoolMeta{.tier = PoolTier::DeviceHBM, .domain_id = 0, .demote_pool = kda_dram, .tp_shared = false, .domain_count = 4, .shard_size = 4}));
+    // 全 4 张卡均绑定到同一 kda_hbm，且 KDA DRAM 按 shard_rank 0..3 建 4 个独立 memfd + MLA DRAM 1 个共享 memfd = 共 5 个。
+    for (std::size_t r = 0; r < 4; ++r) {
+        CHECK(built.bindings.find_local_pool(r, kda_hbm) == PoolId{0});
+        CHECK(built.worker_plans[r].pools[0].num_blocks == 32);
+    }
+    CHECK(built.shared_regions.size() == 5);
+
+    // 子组模式（kda_tp_size=2 in DP=4）：合并为 2 个全局 KDA 池，分别覆盖 [0,2) 与 [2,4)，并验证组内跨 DP 前缀快照共享。
+    std::vector<WorkerSpec> sub_specs;
+    for (std::size_t r = 0; r < 4; ++r) {
+        sub_specs.push_back(WorkerSpec{
+            .rank = r,
+            .page_size = 4,
+            .groups = {{.kind = CacheGroupKind::LinearState, .checkpoint_interval = 4}},
+            .pools = {{0, 20 + r, {0}, PoolTier::DeviceHBM, false, kKdaBytes, 2}},
+        });
+    }
+    const ParallelTopology sub_topo({.tp_size = 1, .dp_size = 4, .ep_size = 4, .kda_tp_size = 2});
+    const auto sub_built = KVPoolBuilder::build(sub_topo, "kda-sub2", sub_specs);
+    CHECK(sub_built.kv_layout.pool_sizes == (std::vector<std::size_t>{20, 22}));
+    CHECK(sub_built.kv_layout.pool_metas[0].domain_id == 0 && sub_built.kv_layout.pool_metas[0].domain_count == 2);
+    CHECK(sub_built.kv_layout.pool_metas[1].domain_id == 2 && sub_built.kv_layout.pool_metas[1].domain_count == 2);
+
+    // 跨 DP 共享池前缀快照复用：DP0 在 pool 0 写入快照后，同组 DP1 直接命中，异组 DP2 不命中。
+    KVManager kda_kv(sub_built.kv_layout);
+    const std::array<std::int32_t, 8> tok{10, 11, 12, 13, 14, 15, 16, 17};
+    const std::array<PoolId, 1> grp0{0};
+    const std::array<PoolId, 1> grp1{1};
+    (void)kda_kv.exchange(std::array{KVManager::Request{"req-dp0", tok, {}, grp0}});
+    CHECK(kda_kv.prepare(std::array{KVManager::StepRequest{"req-dp0", 0, 8}}, grp0).admitted == 1);
+    kda_kv.confirm("req-dp0", tok, true);
+    (void)kda_kv.exchange({}, {}, std::array<std::string, 1>{"req-dp0"});
+    const auto hits = kda_kv.prefix_hits_by_pools(tok, std::array<std::span<const PoolId>, 2>{grp0, grp1});
+    CHECK(hits == (std::vector<std::size_t>{8, 0}));
+    // DP1 与 DP0 并发命中同一快照槽：两者获得共享只读 restore_from + 互异独占 working_slot。
+    (void)kda_kv.exchange(std::array{
+        KVManager::Request{"req-a", tok, {}, grp0},
+        KVManager::Request{"req-b", tok, {}, grp0},
+    });
+    CHECK(kda_kv.prepare(std::array{KVManager::StepRequest{"req-a", 4, 8}, KVManager::StepRequest{"req-b", 4, 8}}, grp0)
+              .admitted == 2);
+    const auto* r_a = kda_kv.find_request("req-a");
+    const auto* r_b = kda_kv.find_request("req-b");
+    CHECK(r_a != nullptr && r_b != nullptr);
+    CHECK(!r_a->groups[0].restore_from().empty() && !r_b->groups[0].restore_from().empty() &&
+          r_a->groups[0].restore_from()[0] == r_b->groups[0].restore_from()[0]);
+    CHECK(r_a->groups[0].slot(0)[0].page_id != r_b->groups[0].slot(0)[0].page_id);
+}
+
 }  // namespace
 
 int main() {
@@ -292,5 +373,6 @@ int main() {
     builder_rejects_invalid_specs();
     multi_dp_topology_and_shared_dram_pool_builder();
     shared_dram_region_planning_tp_shared_and_sharded();
+    cross_dp_shard_size_global_pool_and_prefix_reuse();
     return 0;
 }

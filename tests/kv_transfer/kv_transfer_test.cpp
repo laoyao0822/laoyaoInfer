@@ -426,6 +426,47 @@ void test_transfer_planner_topologies_and_fail_fast() {
         CHECK(threw);
     }
 
+    // 异构 P(TP=4) -> D(DP=4, TP=1, kda_tp=4)：非 tp_shared 但同 shard_size=4，按 shard_rank 0..3 1-to-1 并行直传。
+    {
+        PeerTransportInfo dst_kda;
+        dst_kda.instance_id = "d-dp4-kda4";
+        dst_kda.cache_namespace = "ns";
+        dst_kda.page_size = 16;
+        dst_kda.dp_size = 4;
+        dst_kda.tp_size = 1;
+        dst_kda.groups = {{.kind = CacheGroupKind::Full}};
+        for (std::size_t r = 0; r < 4; ++r) {
+            dst_kda.pools.push_back(PoolRegionInfo{
+                .rank = r,
+                .dp_rank = r,
+                .tp_rank = 0,
+                .shard_rank = r,
+                .shard_size = 4,
+                .global_pool_id = 0,
+                .local_pool_id = 0,
+                .tier = PoolTier::DeviceHBM,
+                .tp_shared = false,
+                .bytes_per_block = 1024,
+                .num_blocks = 16,
+                .transport_endpoint = "d-r" + std::to_string(r),
+            });
+        }
+        const auto ops = TransferPlanner::plan(make_info(4, false), dst_kda, pairs, TransferDirection::RdmaRead);
+        CHECK(ops.size() == 4);
+        for (std::size_t r = 0; r < 4; ++r) {
+            CHECK(ops[r].src_rank == r && ops[r].dst_rank == r && ops[r].src_offset == 3 * 1024 &&
+                  ops[r].dst_offset == 7 * 1024 && ops[r].num_bytes == 1024);
+        }
+        // 分片数不匹配（P TP=2 vs D kda_tp=4）必须 fail-fast。
+        bool threw_mismatch = false;
+        try {
+            (void)TransferPlanner::plan(make_info(2, false), dst_kda, pairs, TransferDirection::RdmaRead);
+        } catch (const std::invalid_argument&) {
+            threw_mismatch = true;
+        }
+        CHECK(threw_mismatch);
+    }
+
     // 命名空间 / page_size 不匹配：必须 fail-fast 抛异常。
     {
         bool threw_ns = false;

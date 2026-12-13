@@ -599,6 +599,16 @@ class DSparkSpeculator(Speculator):
             confirmed_ends=new_seq_len,
         )
 
+    def on_dummy_decode_step(self) -> None:
+        if self.kda_backend is not None and self.kda_backend.cross_dp and self._kda_stream is not None:
+            assert self._ev_verify_done is not None and self._ev_kda_done is not None
+            self._ev_verify_done.record(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(self._kda_stream):
+                self._kda_stream.wait_event(self._ev_verify_done)
+                self.kda_backend.commit_verify_dummy()
+                self._ev_kda_done.record(self._kda_stream)
+            self._kda_pending = True
+
     def close(self) -> None:
         self.sync_before_target_step()
         if self._draft_graphs:

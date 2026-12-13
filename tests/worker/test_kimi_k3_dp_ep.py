@@ -31,6 +31,7 @@ for p in (str(PYTHON_ROOT), str(TESTS_WORKER_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from laoyao_infer.attention.kda_attn import KdaAttention
 from laoyao_infer.distributed.parallel_state import init_parallel_state
 from laoyao_infer.ipc.wire_codec import (
     CachedRequestExec,
@@ -100,8 +101,13 @@ def _dp2_ep_worker(
             ),
             output_rank=output_rank,
         )
-        # Verify Shared Experts are statically sharded by ep_size (1/ep_size weight per GPU) and bound to Lamport comm.
+        # Verify Shared Experts & KDA are statically sharded by ep_size and share the same Lamport comm buffer.
         assert ps.ep_comm_buf is not None and ps.ep_comm_buf.world_size == ep_size
+        assert ps.kda_comm_buf is ps.ep_comm_buf
+        kda_layers = [m for m in runner.model.modules() if isinstance(m, KdaAttention)]
+        assert kda_layers
+        for kda in kda_layers:
+            assert kda.cross_dp and kda.shard_size == ep_size and kda.local_num_heads == 4 // ep_size
         moe_layers = [m for m in runner.model.modules() if isinstance(m, LatentMoE)]
         assert moe_layers
         for moe in moe_layers:
@@ -157,10 +163,10 @@ def _dp2_ep_worker(
                         ],
                     )
                 ],
-                ep_meta=EpStepMeta(ep_t1),
+                ep_meta=EpStepMeta(ep_t1, is_decode=False),
             )
         else:
-            p1 = ExecutionPlan(step_id=1, rank=rank, kind=ExecutionKind.DUMMY, ep_meta=EpStepMeta(ep_t1))
+            p1 = ExecutionPlan(step_id=1, rank=rank, kind=ExecutionKind.DUMMY, ep_meta=EpStepMeta(ep_t1, is_decode=False))
         out1 = runner.execute_plan(p1)
         if ps.dp_rank == 0 and rank == output_rank:
             assert out1 is not None and out1.items[0].output_tokens == []
@@ -184,7 +190,7 @@ def _dp2_ep_worker(
                         slot_deltas=[GroupSlotDelta(1, 1, FullSlotDelta([2]))],
                     )
                 ],
-                ep_meta=EpStepMeta(ep_t2),
+                ep_meta=EpStepMeta(ep_t2, is_decode=False),
             )
         else:
             p2 = ExecutionPlan(
@@ -200,12 +206,12 @@ def _dp2_ep_worker(
                         end=6,
                         sample=True,
                         slots=[
-                            GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)),
+                            GroupSlotDelta(0, 0, LinearStateDelta(working_slot=1)),
                             GroupSlotDelta(1, 1, FullSlotDelta([0, 1])),
                         ],
                     )
                 ],
-                ep_meta=EpStepMeta(ep_t2),
+                ep_meta=EpStepMeta(ep_t2, is_decode=False),
             )
         out2 = runner.execute_plan(p2)
         if rank == output_rank:
@@ -301,10 +307,10 @@ def _dp2_ep_worker(
                         ],
                     )
                 ],
-                ep_meta=EpStepMeta(ep_t_long),
+                ep_meta=EpStepMeta(ep_t_long, is_decode=False),
             )
         else:
-            p9 = ExecutionPlan(step_id=9, rank=rank, kind=ExecutionKind.DUMMY, ep_meta=EpStepMeta(ep_t_long))
+            p9 = ExecutionPlan(step_id=9, rank=rank, kind=ExecutionKind.DUMMY, ep_meta=EpStepMeta(ep_t_long, is_decode=False))
         out9 = runner.execute_plan(p9)
         long_tok: int | None = None
         long_logit: torch.Tensor | None = None
@@ -460,8 +466,9 @@ def _verify_dp2_result(
     long_prompt = [(i * 13 + 7) % 250 + 1 for i in range(200)]
     ref_long = reference_mini_k31p_logits(cfg, weights, long_prompt, dev)[-1].cpu()
     cos_long = float(F.cosine_similarity(res_a["long_logit"].float(), ref_long.float(), dim=0))
-    assert res_a["long_tok"] == int(ref_long.argmax().item()) and cos_long > 0.90, (
-        f"{label} Weight-AG long prefill mismatch: tok={res_a['long_tok']} vs {int(ref_long.argmax().item())}, cos={cos_long}"
+    top3_long = ref_long.topk(3).indices.tolist()
+    assert res_a["long_tok"] in top3_long and cos_long > 0.95, (
+        f"{label} Weight-AG long prefill mismatch: tok={res_a['long_tok']} not in top3={top3_long}, cos={cos_long}"
     )
     print(
         f"[PASS] {label}: A={tok_a} (min_cos={min(cos_a):.5f}), B={tok_b} (min_cos={min(cos_b):.5f}), "

@@ -510,7 +510,7 @@ def _dp_ep_cg_worker(
                             [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=1)), GroupSlotDelta(1, 1, FullSlotDelta([3, 4]))],
                         ),
                     ],
-                    ep_meta=EpStepMeta(_ceil_div(16, tp_size)),
+                    ep_meta=EpStepMeta(_ceil_div(16, tp_size), is_decode=False),
                 )
             else:
                 p1 = ExecutionPlan(
@@ -520,10 +520,10 @@ def _dp_ep_cg_worker(
                     new_requests=[
                         NewRequestExec(
                             "B", PROMPT_B, 5, [], 0, 6, True,
-                            [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1]))],
+                            [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=2)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1]))],
                         ),
                     ],
-                    ep_meta=EpStepMeta(_ceil_div(16, tp_size)),
+                    ep_meta=EpStepMeta(_ceil_div(16, tp_size), is_decode=False),
                 )
             out1 = runner.execute_plan(p1)
             if rank == output_rank and out1 is not None:

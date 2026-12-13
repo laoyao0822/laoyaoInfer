@@ -29,6 +29,8 @@ struct PoolRegionInfo {
     std::size_t pp_rank = 0;
     std::size_t cp_rank = 0;
     std::size_t tp_rank = 0;
+    std::size_t shard_rank = 0;  // 片内分片号（常规池=tp_rank，跨 DP 共享池=stage_idx % shard_size）。
+    std::size_t shard_size = 0;  // 0 表示默认所属实例的 tp_size。
     PoolId global_pool_id = 0;
     PoolId local_pool_id = 0;
     PoolTier tier = PoolTier::DeviceHBM;

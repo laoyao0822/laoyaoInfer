@@ -76,7 +76,7 @@ GraphStepMeta CudaGraphPlanner::decide_group(std::span<RankPlanDraft* const> gro
 void CudaGraphPlanner::plan_step(StepPlanDraft& draft) {
     if (!draft.topology) throw std::invalid_argument("StepPlanDraft requires non-null ParallelTopology");
     const auto& topo = *draft.topology;
-    const bool ep_lockstep = topo.args().ep_size > 1;
+    const bool ep_lockstep = topo.lockstep_group_size() > 1;
     const std::size_t num_groups = ep_lockstep ? 1 : topo.dp_size();
 
     std::vector<std::vector<RankPlanDraft*>> groups(num_groups);

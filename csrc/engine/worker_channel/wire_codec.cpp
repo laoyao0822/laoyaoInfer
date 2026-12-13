@@ -257,6 +257,7 @@ std::vector<std::uint8_t> encode_worker_spec(const WorkerSpec& spec) {
         w.u8(static_cast<std::uint8_t>(p.tier));
         w.flag(p.tp_shared);
         w.u64(p.bytes_per_block);
+        w.u32(static_cast<std::uint32_t>(p.shard_size));
     }
     return w.finish();
 }
@@ -351,6 +352,7 @@ std::vector<std::uint8_t> encode_execution_plan(const ExecutionPlan& plan) {
     w.flag(plan.ep_meta.has_value());
     if (plan.ep_meta) {
         w.u64(plan.ep_meta->padded_tokens);
+        w.flag(plan.ep_meta->is_decode);
     }
     return w.finish();
 }
@@ -444,6 +446,7 @@ WorkerSpec decode_worker_spec(std::span<const std::uint8_t> payload) {
         p.tier = static_cast<PoolTier>(tier_raw);
         p.tp_shared = r.flag();
         p.bytes_per_block = static_cast<std::size_t>(r.u64());
+        p.shard_size = static_cast<std::size_t>(r.u32());
         spec.pools.push_back(std::move(p));
     }
     r.expect_eof();
@@ -575,7 +578,9 @@ ExecutionPlan decode_execution_plan(std::span<const std::uint8_t> payload) {
         };
     }
     if (r.flag()) {
-        plan.ep_meta = EpStepMeta{.padded_tokens = static_cast<std::size_t>(r.u64())};
+        const auto padded_tokens = static_cast<std::size_t>(r.u64());
+        const auto is_decode = r.flag();
+        plan.ep_meta = EpStepMeta{.padded_tokens = padded_tokens, .is_decode = is_decode};
     }
     r.expect_eof();
     return plan;

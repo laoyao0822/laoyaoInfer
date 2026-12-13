@@ -398,38 +398,6 @@ class LatentMoE(nn.Module):
             )
         return routed_ep
 
-    def _prepare_ep_token_slice(
-        self,
-        t_dp: int,
-        t_ep: int,
-        is_dummy: bool,
-        ctx_is_padding: Optional[torch.Tensor],
-        device: torch.device,
-    ) -> tuple[int, int, int, int, Optional[torch.Tensor]]:
-        ps = get_parallel_state()
-        if ps.tp_size > 1:
-            chunk_len = (t_dp + ps.tp_size - 1) // ps.tp_size
-            lo = min(ps.tp_rank * chunk_len, t_dp)
-            hi = min(lo + chunk_len, t_dp)
-        else:
-            chunk_len, lo, hi = t_dp, 0, t_dp
-
-        valid_len = (hi - lo) if ctx_is_padding is not None else (0 if is_dummy else (hi - lo))
-        if valid_len == t_ep:
-            is_padding: Optional[torch.Tensor] = (
-                None if ctx_is_padding is None else ctx_is_padding[lo:hi].contiguous()
-            )
-        elif ctx_is_padding is not None:
-            # CUDA Graph 路径：切片边界完全静态，真实/Dummy/尾部由 ctx_is_padding 统一驱动。
-            is_padding = torch.ones((t_ep,), dtype=torch.bool, device=device)
-            if valid_len > 0:
-                is_padding[:valid_len].copy_(ctx_is_padding[lo:hi])
-        elif valid_len > 0:
-            is_padding = torch.arange(t_ep, device=device) >= valid_len
-        else:
-            is_padding = torch.ones((t_ep,), dtype=torch.bool, device=device)
-        return chunk_len, lo, hi, valid_len, is_padding
-
     def _forward_ep_sharded_shared(
         self,
         x: torch.Tensor,
@@ -442,7 +410,7 @@ class LatentMoE(nn.Module):
         dev = x.device
         t_dp = x.shape[0]
         t_ep = ep_meta.padded_tokens
-        chunk_len, lo, hi, valid_len, is_padding = self._prepare_ep_token_slice(
+        chunk_len, lo, hi, valid_len, is_padding = ps.ep_token_slice(
             t_dp, t_ep, ctx.is_dummy, ctx.is_padding, dev
         )
 
@@ -524,7 +492,7 @@ class LatentMoE(nn.Module):
         dev = latent_x.device
         t_dp = latent_x.shape[0]
         t_ep = ep_meta.padded_tokens
-        chunk_len, lo, hi, valid_len, is_padding = self._prepare_ep_token_slice(t_dp, t_ep, is_dummy, ctx_is_padding, dev)
+        chunk_len, lo, hi, valid_len, is_padding = ps.ep_token_slice(t_dp, t_ep, is_dummy, ctx_is_padding, dev)
 
         local_x, local_ids, local_w = (
             (latent_x[lo:hi], topk_ids[lo:hi], topk_weights[lo:hi])

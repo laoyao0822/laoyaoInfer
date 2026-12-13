@@ -150,6 +150,7 @@ void IpcWorkerChannel::spawn_workers() {
             const std::string pp_s = std::to_string(pargs.pp_size);
             const std::string cp_s = std::to_string(pargs.cp_size);
             const std::string ep_s = std::to_string(pargs.ep_size);
+            const std::string kda_tp_s = std::to_string(pargs.resolved_kda_tp_size());
             const std::string fd_s = std::to_string(fds[1]);
             ::setenv("LAOYAO_RANK", rank_s.c_str(), 1);
             ::setenv("LAOYAO_WORLD_SIZE", world_s.c_str(), 1);
@@ -160,6 +161,7 @@ void IpcWorkerChannel::spawn_workers() {
             ::setenv("LAOYAO_PP_SIZE", pp_s.c_str(), 1);
             ::setenv("LAOYAO_CP_SIZE", cp_s.c_str(), 1);
             ::setenv("LAOYAO_EP_SIZE", ep_s.c_str(), 1);
+            ::setenv("LAOYAO_KDA_TP_SIZE", kda_tp_s.c_str(), 1);
             ::setenv("LAOYAO_IPC_FD", fd_s.c_str(), 1);
             if (xfer_fds[1] >= 0) {
                 const std::string xfer_s = std::to_string(xfer_fds[1]);

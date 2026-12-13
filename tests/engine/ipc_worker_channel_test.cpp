@@ -140,7 +140,7 @@ void wire_codec_round_trips_all_message_types() {
     CHECK(wire::decode_execution_plan(std::span(full_frame).subspan(wire::kFrameHeaderBytes)) == plan_full);
 
     auto bad_graph_frame = full_frame;
-    bad_graph_frame[bad_graph_frame.size() - 26] = 99;  // invalid GraphMode byte (before 16B graph + 1B ep flag + 8B ep)
+    bad_graph_frame[bad_graph_frame.size() - 27] = 99;  // invalid GraphMode byte (before 16B graph + 1B ep flag + 9B ep)
     bool bad_graph_threw = false;
     try {
         (void)wire::decode_execution_plan(std::span(bad_graph_frame).subspan(wire::kFrameHeaderBytes));

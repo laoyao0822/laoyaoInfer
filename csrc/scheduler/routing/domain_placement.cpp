@@ -10,16 +10,18 @@ DomainPlacement::DomainPlacement(std::size_t dp_size, std::span<const PoolMeta> 
     if (dp_size == 0) throw std::invalid_argument("DomainPlacement dp_size must be positive");
 
     for (std::size_t p = 0; p < pool_metas.size(); ++p) {
-        if (pool_metas[p].tier != PoolTier::DeviceHBM) continue;
-        if (pool_metas[p].domain_id >= dp_size) {
-            throw std::out_of_range("DeviceHBM pool domain_id exceeds dp_size");
+        const auto& meta = pool_metas[p];
+        if (meta.tier != PoolTier::DeviceHBM) continue;
+        if (meta.domain_count == 0 || meta.domain_id >= dp_size || meta.domain_id + meta.domain_count > dp_size) {
+            throw std::out_of_range("DeviceHBM pool domain range exceeds dp_size");
         }
-        const auto dp = pool_metas[p].domain_id;
-        hbm_pools_[dp].push_back(p);
-        allowed_pools_[dp].push_back(p);
-        if (const auto dram = pool_metas[p].demote_pool;
-            dram && std::ranges::find(allowed_pools_[dp], *dram) == allowed_pools_[dp].end()) {
-            allowed_pools_[dp].push_back(*dram);
+        for (std::size_t dp = meta.domain_id; dp < meta.domain_id + meta.domain_count; ++dp) {
+            hbm_pools_[dp].push_back(p);
+            allowed_pools_[dp].push_back(p);
+            if (const auto dram = meta.demote_pool;
+                dram && std::ranges::find(allowed_pools_[dp], *dram) == allowed_pools_[dp].end()) {
+                allowed_pools_[dp].push_back(*dram);
+            }
         }
     }
 

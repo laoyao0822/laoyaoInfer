@@ -105,6 +105,8 @@ wire::PeerTransportInfoProto to_proto(const PeerTransportInfo& info) {
         pr->set_page_offset(r.page_offset);
         pr->set_layer_stride_bytes(r.layer_stride_bytes);
         pr->set_device_id(r.device_id);
+        pr->set_shard_rank(r.shard_rank);
+        pr->set_shard_size(r.shard_size);
     }
     for (const auto& a : info.agent_metadatas) {
         auto* pa = out.add_agent_metadatas();
@@ -140,6 +142,8 @@ PeerTransportInfo from_proto(const wire::PeerTransportInfoProto& proto) {
             .pp_rank = static_cast<std::size_t>(pr.pp_rank()),
             .cp_rank = static_cast<std::size_t>(pr.cp_rank()),
             .tp_rank = static_cast<std::size_t>(pr.tp_rank()),
+            .shard_rank = static_cast<std::size_t>(pr.shard_rank()),
+            .shard_size = static_cast<std::size_t>(pr.shard_size()),
             .global_pool_id = static_cast<PoolId>(pr.global_pool_id()),
             .local_pool_id = static_cast<PoolId>(pr.local_pool_id()),
             .tier = from_wire_tier(pr.tier()),

@@ -31,7 +31,7 @@
 - **可选控制面元数据（未开启功能即为 `None`，对应同步路径不执行）**：
   - `layer_ready_events`：由 `LocalTransferExecutor` 为本步 Promote（H2D）按模型前向层序生成的逐层就绪 `cudaEvent` 映射；各 Attention 模块在 QKV 投影后、读 KV/State 前调用 1 行 `ctx.wait_layer_ready(self.local_group_id, self.local_layer_idx)` 完成 GPU 侧逐层等待（无 Promote 时为 `None`，零开销）；
   - `graph_meta`：指定 `Eager` 或 `FullGraph(padded_bs)`（命中 Full CUDA Graph 时于 `replay()` 前统一等待末层 H2D Event，不侵入捕获图）；
-  - `ep_meta`：`EpStepMeta(padded_tokens)`，直接消费 C++ `EpMetaPlanner` 预计算的组内对齐 token 数（零运行期 GPU 同步，配合 `ForwardContext.is_dummy` 驱动 `mxfp4_mega_moe` 跨 EP 对齐与 `Dummy` 行跳过）；
+  - `ep_meta`：`EpStepMeta(padded_tokens, is_decode)`，直接消费 C++ `EpMetaPlanner` 预计算的组内对齐 token 数与步态标志（零运行期 GPU 同步，配合 `ForwardContext.is_dummy` 驱动 `mxfp4_mega_moe` 与跨 DP KDA 锁步对齐及 `Dummy` 行跳过）；
   - `cp_meta`：`active_cp_size` 与切分长度表（短请求 `active_cp_size == 1` 时直接跳过 CP 通信）；
   - `pp_meta`：跨 stage P2P 收发 rank 与精确 `transfer_num_tokens`（省掉控制头握手）。
 - **单步内全部显式同步点**：

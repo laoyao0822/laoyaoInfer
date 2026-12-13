@@ -63,6 +63,10 @@ class AttentionBackend(ABC):
         """True when all TP ranks hold identical KV bytes (e.g., MLA), False when KV is TP-sharded (e.g., GQA)."""
         return False
 
+    def kv_shard_size(self) -> int:
+        """Number of ranks cooperatively sharding one logical block (0 = default tp_size)."""
+        return 0
+
     @abstractmethod
     def init_pool(self, hbm_pool: PhysicalKVPool, page_size: int, max_reqs: int, max_model_len: int) -> None:
         """Bind zero-copy views onto the allocated HBM PhysicalKVPool and initialize block/state tables."""

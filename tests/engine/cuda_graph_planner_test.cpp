@@ -98,11 +98,11 @@ void single_dp_and_ep_lockstep_planning() {
     }
     for (const auto& p : ep.plan_step({.step_id = 11, .kind = StepKind::Prefill, .items = {{"p", 0, 4, true, {0}}}}, kv)) {
         CHECK(p.graph_meta == eager);
-        CHECK(p.ep_meta == (EpStepMeta{p.rank < 2 ? 2u : 1u}));
+        CHECK(p.ep_meta == (EpStepMeta{p.rank < 2 ? 2u : 1u, p.rank >= 2}));
     }
     auto ep4 = make_pipeline(ParallelTopology({.tp_size = 2, .dp_size = 2, .ep_size = 4}), {1, 2, 4, 8});
     for (const auto& p : ep4.plan_step({.step_id = 12, .kind = StepKind::Prefill, .items = {{"p", 0, 7, true, {0}}}}, kv)) {
-        CHECK(p.ep_meta == (EpStepMeta{4}));
+        CHECK(p.ep_meta == (EpStepMeta{4, false}));
     }
     for (const auto& p : ep4.plan_dummy(13)) CHECK(p.ep_meta == (EpStepMeta{1}));
 

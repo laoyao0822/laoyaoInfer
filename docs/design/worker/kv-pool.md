@@ -31,15 +31,15 @@ flowchart TD
   - `memfd_create(..., MFD_CLOEXEC)` 不在 `/dev/shm` 留下任何文件路径，无论正常退出还是 `SIGKILL` 强杀，内核在最后一份映射释放后自动 100% 回收物理内存；
   - 随已有 `AF_UNIX` `socketpair` 的 `InitKV` 帧通过 `SCM_RIGHTS` 一次传完，**零跨进程 barrier**；
   - C++ `Engine` 依然保持**零 CUDA 依赖**，CUDA 钉页（`cudaHostRegister`）由持有各自 CUDA Context 的 Worker 进程完成。
-- **按 `tp_shared` 决定的跨 DP/TP 共享粒度**（由 `KVPoolBuilder` 统一规划）：
-  - **`tp_shared = true`**（如 MLA / DSA，各 TP 副本 KV 相同）：全局创建 **1 份** `memfd`，全机所有 DP × TP rank 共同映射（写回由 `KvTransferPlanner` 限定仅 `tp_rank == 0` 单写者）；
-  - **`tp_shared = false`**（如 MHA / GQA，KV 按头切分给各 TP rank）：按 `tp_rank` 创建 **`tp_size` 份** `memfd`，同一 `tp_rank` 跨全部 DP 域共享（如 DP 0 与 DP 1 的 `tp_rank = 0` 共享第 0 份、两域的 `tp_rank = 1` 共享第 1 份，使分片模型同样具备跨 DP 复用能力）。
+- **按 `tp_shared` 与 `shard_size` 决定的跨 DP/TP/EP 共享粒度**（由 `KVPoolBuilder` 按同一公式统一规划，令 `stage_idx = dp * tp_size + tp`、`shard_size = 0` 默认取 `tp_size`）：
+  - **`tp_shared = true`**（如 MLA / DSA，各 TP 副本 KV 相同）：HBM 按 DP 域独立、HostDRAM 全局创建 **1 份** `memfd` 供全机所有 DP × TP rank 共同映射（写回由 `KvTransferPlanner` 限定仅 `tp_rank == 0` 单写者）；
+  - **`tp_shared = false`（按 `shard_size` 统一泛化）**：每个 `DeviceHBM` 池按 `(stage_idx / shard_size, pp, cp)` 合并为 1 个全局池（`PoolMeta` 覆盖 `W = shard_size / tp_size` 个连续 DP 域）：常规 MHA/GQA 与未跨 DP 的 KDA 取 `shard_size = tp_size`（`W = 1`，每 DP 独立）；KDA 独立并行（[kda-over-ep.md](kda-over-ep.md)）取 `shard_size = kda_tp_size`（`W = kda_tp_size / tp_size`，同 KDA-TP 组共享 1 个全局 HBM 池）；HostDRAM 统一按 `stage_idx % shard_size` 创建 `shard_size` 份 `memfd` 跨组共享。
 - **混合模型 HBM 池配额（LinearState + Paged KV）**：由 [ServerArgs](../config/server-args.md) 的 `engine.linear_state_slots`（默认 `0` 自动）与 `engine.linear_state_memory_fraction`（默认 `0.25`）控制：
   - `linear_state_slots > 0`：显式分配精确线性状态槽位数，显存不足直接 fail-fast；
-  - `linear_state_slots == 0` 且关闭快照（`kda_checkpoint_interval == 0`）：仅分配 `max_batch_size` 工作槽，其余显存全归页式 KV 池；
-  - `linear_state_slots == 0` 且开启快照：在可用 KV HBM 内按 `linear_state_memory_fraction` 切分线性状态池，下限保底 `max_batch_size + 1`（满足满并发与轮转余量），其余全归页式 KV 池。
+  - `linear_state_slots == 0` 且关闭快照（`kda_checkpoint_interval == 0`）：仅分配工作槽（`W * max_batch_size`，其中 `W = shard_size / tp_size`），其余显存全归页式 KV 池；
+  - `linear_state_slots == 0` 且开启快照：在可用 KV HBM 内按 `linear_state_memory_fraction` 切分线性状态池，下限保底 `W * max_batch_size + 1`（满足满并发与轮转余量），其余全归页式 KV 池。
 - **DRAM 容量、HugeTLB 大页与多线程预触页**：
-  - 容量由 [ServerArgs](../config/server-args.md) 的 `engine.dram_kv_gb`（**整机共享 DRAM 总预算**，单块整机字节按 `(tp_shared ? 1 : tp_size) * pp_size * cp_size` 折算，多 DP 共享不重复计费）/ `engine.dram_kv_blocks` 控制（默认均为 `0` 不创建 DRAM 池）；大页策略由 `engine.dram_kv_hugepage_size` 控制（枚举 `none` / `2MB` / `1GB`，默认 `none` 走常规 4 KiB 页）；当 `LocalPoolSpec::bytes_per_block == 0` 时（如纯控制面 mock 测试），`IpcWorkerChannel` 跳过 `memfd` 创建，保持零开销兼容；
+  - 容量由 [ServerArgs](../config/server-args.md) 的 `engine.dram_kv_gb`（**整机共享 DRAM 总预算**，单块整机字节统一按 `(tp_shared ? 1 : shard_size) * pp_size * cp_size` 折算，多 DP 共享不重复计费）/ `engine.dram_kv_blocks` 控制（默认均为 `0` 不创建 DRAM 池）；大页策略由 `engine.dram_kv_hugepage_size` 控制（枚举 `none` / `2MB` / `1GB`，默认 `none` 走常规 4 KiB 页）；当 `LocalPoolSpec::bytes_per_block == 0` 时（如纯控制面 mock 测试），`IpcWorkerChannel` 跳过 `memfd` 创建，保持零开销兼容；
   - **2MB / 1GB HugeTLB 与对齐**：Linux 下开启大页时，`SharedMemoryRegion::create()` 使用 `MFD_CLOEXEC | MFD_HUGETLB | MFD_HUGE_2MB`（或 `MFD_HUGE_1GB`）并将 `ftruncate` 长度向上对齐到大页整数倍；Python Worker 无需额外 IPC 协议字段，直接通过 `os.fstatvfs(fd).f_bsize` 自动识别底层页大小，按 `mapped_bytes = round_up(num_bytes, backing_page_size)` 做 `mmap` 及分块 `cudaHostRegister`（每段起止及尾段长度均对齐 `lcm(backing_page_size, page_bytes_per_layer)`，满足 CUDA 驱动大页对齐约束），对外暴露精确逻辑切片 `[:num_bytes]`；
   - **C++ 父进程单次多线程预触页**：`SharedMemoryRegion::create()` 在分发 `fd` 前临时 `mmap(MAP_SHARED)` 并按底层页边界切分多线程并行预触页，随后 `munmap` 父进程映射；4 KiB 常规页走 `madvise(MADV_POPULATE_WRITE)`（内存不足时安全返回 `ENOMEM`），HugeTLB 在 `mmap(MAP_SHARED)` 阶段已由内核完成大页预留（不足直接 `ENOMEM` 失败），多线程按大页步长直接写触页规避 `madvise` 在 `hugetlbfs` 上的内核锁串行化；各 Worker 不再重复全量预触页，只需并发完成 `cudaHostRegister`；
   - **HugeTLB 跳过冗余 `mlock`**：Linux HugeTLB 页天然常驻且不可换出，仅在 `backing_page_size <= mmap.PAGESIZE`（4 KiB 常规页）时调用 `mlock` / `munlock`。

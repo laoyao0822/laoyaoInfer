@@ -60,14 +60,17 @@ class ColumnParallelLinear(nn.Module):
         device: torch.device,
         bias: bool = False,
         gather_output: bool = False,
+        *,
+        shard_rank: Optional[int] = None,
+        shard_size: Optional[int] = None,
     ) -> None:
         super().__init__()
         ps = get_parallel_state()
-        if out_features % ps.tp_size != 0:
-            raise ValueError(f"out_features ({out_features}) must be divisible by tp_size ({ps.tp_size})")
-        self.tp_rank = ps.tp_rank
-        self.tp_size = ps.tp_size
-        self.out_per_rank = out_features // ps.tp_size
+        self.tp_rank = ps.tp_rank if shard_rank is None else shard_rank
+        self.tp_size = ps.tp_size if shard_size is None else shard_size
+        if out_features % self.tp_size != 0:
+            raise ValueError(f"out_features ({out_features}) must be divisible by shard_size ({self.tp_size})")
+        self.out_per_rank = out_features // self.tp_size
         self.gather_output = gather_output
         self.weight = nn.Parameter(torch.empty((self.out_per_rank, in_features), dtype=dtype, device=device), requires_grad=False)
         self.bias = (

@@ -51,8 +51,8 @@ ServerArgs ServerArgs::parse(int argc, const char* const argv[]) {
     if (args.scheduler.max_batch_tokens < 1 + args.engine.num_speculative_tokens) {
         throw std::invalid_argument("scheduler.max_batch_tokens must be >= 1 + engine.num_speculative_tokens");
     }
-    if (args.parallel.dp_size > 1 && args.parallel.ep_size == 1) {
-        throw std::invalid_argument("multi-DP requires ep_size > 1 (EP lockstep)");
+    if (args.parallel.dp_size > 1 && args.parallel.lockstep_group_size() <= 1) {
+        throw std::invalid_argument("multi-DP requires ep_size > 1 or cross-DP kda_tp_size > tp_size");
     }
     return args;
 }

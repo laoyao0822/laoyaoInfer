@@ -164,8 +164,8 @@ class CudaGraphRunner:
                 )
                 attn_meta = [b.prepare_metadata_for_capture(bs, static_batch) for b in self.attn_backends]
                 ep_meta = (
-                    EpStepMeta(padded_tokens=(n_tok + ps.tp_size - 1) // ps.tp_size)
-                    if ps.ep_size > 1
+                    EpStepMeta(padded_tokens=(n_tok + ps.tp_size - 1) // ps.tp_size, is_decode=True)
+                    if ps.lockstep_group_size > 1
                     else None
                 )
                 aux_slice = self.aux_hidden_states[:n_tok] if self.aux_hidden_states is not None else None
@@ -201,6 +201,7 @@ class CudaGraphRunner:
                 self._stream.synchronize()
                 self._graphs[bs] = graph
 
+    @torch.inference_mode()
     def replay(
         self,
         bs: int,
@@ -219,12 +220,12 @@ class CudaGraphRunner:
         n_tok = bs * self.q_per_req
         raw_tok = raw_bs * self.q_per_req
         ps = get_parallel_state()
-        if ps.ep_size > 1:
+        if ps.lockstep_group_size > 1:
             expected_ep = (n_tok + ps.tp_size - 1) // ps.tp_size
-            if ep_meta is None or ep_meta.padded_tokens != expected_ep:
+            if ep_meta is None or ep_meta.padded_tokens != expected_ep or not ep_meta.is_decode:
                 raise ValueError(
-                    f"CUDA Graph bucket bs={bs} (tokens={n_tok}) requires ep_meta.padded_tokens=={expected_ep}, "
-                    f"got {ep_meta}"
+                    f"CUDA Graph bucket bs={bs} (tokens={n_tok}) requires ep_meta.padded_tokens=={expected_ep} "
+                    f"and is_decode=True, got {ep_meta}"
                 )
 
         if raw_bs > 0:

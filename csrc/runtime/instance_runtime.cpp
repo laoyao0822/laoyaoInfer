@@ -18,8 +18,8 @@ namespace {
 
 void validate_runtime_parallel(const ParallelArgs& parallel) {
     validate_parallel_args(parallel);
-    if (parallel.dp_size > 1 && parallel.ep_size == 1) {
-        throw std::invalid_argument("multi-DP requires ep_size > 1 (EP lockstep)");
+    if (parallel.dp_size > 1 && parallel.lockstep_group_size() <= 1) {
+        throw std::invalid_argument("multi-DP requires ep_size > 1 or cross-DP kda_tp_size > tp_size");
     }
 }
 
@@ -40,7 +40,7 @@ Engine::PlannerFactory resolve_planner_factory(const ServerArgs& args, Engine::P
         if (enable_cg) {
             planners.push_back(std::make_unique<CudaGraphPlanner>(CudaGraphPlannerConfig{sizes, decode_tokens_per_req}));
         }
-        if (topo.args().ep_size > 1) {
+        if (topo.lockstep_group_size() > 1) {
             planners.push_back(std::make_unique<EpMetaPlanner>(decode_tokens_per_req));
         }
         return planners;

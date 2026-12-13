@@ -10,7 +10,7 @@ import laoyao_ops
 import torch
 
 from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase
-from laoyao_infer.attention.kda_attn import KdaBackend
+from laoyao_infer.attention.kda_attn import KdaAttention, KdaBackend
 from laoyao_infer.distributed.parallel_state import get_parallel_state
 from laoyao_infer.ipc.wire_codec import (
     CachedRequestExec,
@@ -214,12 +214,28 @@ class ModelRunner:
         ]
 
     def _init_ep_buffers(self) -> None:
-        """Allocate shared NVLink MegaMoE symmetric buffers before KV profiling so HBM budget stays exact."""
+        """Allocate shared NVLink MegaMoE & Lamport symmetric buffers before KV profiling so HBM budget stays exact."""
         ps = get_parallel_state()
-        if ps.ep_size <= 1:
+        if ps.lockstep_group_size <= 1:
             return
         moe_layers = [m for m in self.model.modules() if isinstance(m, LatentMoE)]
-        if not moe_layers:
+        kda_cross_dp = ps.kda_cross_dp and any(isinstance(m, KdaAttention) for m in self.model.modules())
+        shared_over_ep = ps.ep_size > 1 and any(moe.shard_shared_over_ep for moe in moe_layers)
+
+        if shared_over_ep:
+            self._aux_stream = torch.cuda.Stream(device=self.device)
+            self._aux_events = (torch.cuda.Event(), torch.cuda.Event())
+            assert ps.ep_group is not None
+            ps.bind_ep_comm_buffer(laoyao_ops.create_lamport_comm_buffer(ps.ep_group, device=self.device))
+
+        if kda_cross_dp:
+            if ps.kda_tp_size == ps.ep_size and ps.ep_comm_buf is not None:
+                ps.bind_kda_comm_buffer(ps.ep_comm_buf)
+            else:
+                assert ps.kda_tp_group is not None
+                ps.bind_kda_comm_buffer(laoyao_ops.create_lamport_comm_buffer(ps.kda_tp_group, device=self.device))
+
+        if ps.ep_size <= 1 or not moe_layers:
             return
         if self.config.ep_max_tokens is not None:
             if self.config.ep_max_tokens <= 0:
@@ -228,12 +244,6 @@ class ModelRunner:
         else:
             decode_tok_budget = self.config.max_reqs * self.decode_tokens_per_req
             max_tokens = min(self.max_model_len, max(decode_tok_budget, self.config.profile_num_tokens, 512), max(2048, decode_tok_budget))
-
-        if any(moe.shard_shared_over_ep for moe in moe_layers):
-            self._aux_stream = torch.cuda.Stream(device=self.device)
-            self._aux_events = (torch.cuda.Event(), torch.cuda.Event())
-            assert ps.ep_group is not None
-            ps.bind_ep_comm_buffer(laoyao_ops.create_lamport_comm_buffer(ps.ep_group, device=self.device))
 
         by_shape: dict[tuple[int, int, int, int], Any] = {}
         for moe in moe_layers:
@@ -260,6 +270,7 @@ class ModelRunner:
                 num_layers=b.num_layers,
                 page_bytes_per_layer=b.page_bytes_per_layer(page_size),
                 tp_shared_dram=b.tp_shared_kv(),
+                shard_size=b.kv_shard_size(),
             )
             for b in self.attn_backends
         ]
@@ -280,8 +291,8 @@ class ModelRunner:
         dummy_pos = torch.arange(profile_tokens, dtype=torch.int32, device=self.device)
         ps = get_parallel_state()
         ep_meta = (
-            EpStepMeta(padded_tokens=(profile_tokens + ps.tp_size - 1) // ps.tp_size)
-            if ps.ep_size > 1
+            EpStepMeta(padded_tokens=(profile_tokens + ps.tp_size - 1) // ps.tp_size, is_decode=False)
+            if ps.lockstep_group_size > 1
             else None
         )
         ctx = ForwardContext(
@@ -402,9 +413,10 @@ class ModelRunner:
             self._aux_stream = None
             self._aux_events = None
         ps = get_parallel_state()
-        if ps.ep_comm_buf is not None:
+        if ps.ep_comm_buf is not None or ps.kda_comm_buf is not None:
             torch.cuda.synchronize(self.device)
             ps.bind_ep_comm_buffer(None)
+            ps.bind_kda_comm_buffer(None)
         if self._ep_symm_buffers:
             torch.cuda.synchronize(self.device)
             for module in self.model.modules():
@@ -428,7 +440,7 @@ class ModelRunner:
         layer_ready_events: Optional[dict[tuple[int, int], torch.cuda.Event]] = None,
     ) -> torch.Tensor:
         ps = get_parallel_state()
-        if ps.ep_size > 1:
+        if ps.lockstep_group_size > 1:
             min_chunk = (batch.input_ids.shape[0] + ps.tp_size - 1) // ps.tp_size
             if ep_meta is None or ep_meta.padded_tokens < min_chunk:
                 raise ValueError(
@@ -440,7 +452,7 @@ class ModelRunner:
             attn_metadata=attn_meta,
             is_profile=False,
             is_dummy=is_dummy,
-            ep_meta=ep_meta if ps.ep_size > 1 else None,
+            ep_meta=ep_meta if ps.lockstep_group_size > 1 else None,
             aux_hidden_out=aux_hidden_out,
             layer_ready_events=layer_ready_events,
             aux_stream=self._aux_stream,
@@ -590,6 +602,10 @@ class ModelRunner:
                 _ = self.cuda_graph_runner.replay(plan.graph_meta.padded_bs, 0, None, ep_meta=plan.ep_meta)
             else:
                 _ = self._run_forward(self._dummy_batch, ep_meta=plan.ep_meta, is_dummy=True)
+            if self.speculator is not None and plan.ep_meta is not None and plan.ep_meta.is_decode:
+                self.speculator.on_dummy_decode_step()
+                if self._sync_after_step:
+                    self.speculator.sync_before_target_step()
             return self._build_step_output(plan, [], self._transfer_executor.poll_completed())
 
         # 3. 登记入场请求、查找驻留槽位并向各 AttentionBackend 应用 KV/State 增量。

@@ -63,6 +63,9 @@ class Speculator(ABC):
     def sync_before_target_step(self) -> None:
         """Ensure any side-stream state commits are visible to the main stream."""
 
+    def on_dummy_decode_step(self) -> None:
+        """Lockstep participation on Dummy ranks after a Decode target verify step (e.g. cross-DP KDA commit)."""
+
     @abstractmethod
     def on_prefill_step(
         self,

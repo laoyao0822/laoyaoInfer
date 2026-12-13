@@ -21,6 +21,7 @@ class GroupPoolSpec:
     num_layers: int
     page_bytes_per_layer: int
     tp_shared_dram: bool = False
+    shard_size: int = 0
 
     @property
     def bytes_per_block(self) -> int:
@@ -192,11 +193,16 @@ class KVPoolStore:
                     )
                 linear_blocks = linear_state_slots
             else:
+                dp_span = max(
+                    ((group_specs[gid].shard_size or tp_size) // tp_size for gid in linear_gids),
+                    default=1,
+                )
+                min_linear_reqs = max_reqs * max(1, dp_span)
                 if linear_state_memory_fraction == 0.0:
-                    desired_linear = max_reqs
+                    desired_linear = min_linear_reqs
                 else:
                     frac_slots = int(avail_for_kv * linear_state_memory_fraction) // linear_bpb - 1
-                    desired_linear = max(max_reqs + 1, frac_slots)
+                    desired_linear = max(min_linear_reqs + 1, frac_slots)
                 if max_blocks is not None:
                     desired_linear = min(desired_linear, max_blocks)
                 linear_blocks = min(desired_linear, max_linear_by_mem)
@@ -240,15 +246,19 @@ class KVPoolStore:
                 tier=PoolTier.DEVICE_HBM,
                 tp_shared=False,
                 bytes_per_block=g.bytes_per_block,
+                shard_size=g.shard_size,
             )
             for gid, g in enumerate(group_specs)
         ]
 
         if dram_kv_gb > 0.0 or dram_kv_blocks > 0:
             if dram_kv_gb > 0.0:
-                # dram_kv_gb 表示整机共享 DRAM 总预算：TP 非共享分片乘 tp_size、多 PP/CP 乘对应并行度，多 DP 共享不重复计费。
+                # dram_kv_gb 表示整机共享 DRAM 总预算：按 (tp_shared ? 1 : shard_size) * pp * cp 折算，多 DP 共享不重复计费。
                 host_bytes_per_block = sum(
-                    g.bytes_per_block * (1 if g.tp_shared_dram else tp_size) * pp_size * cp_size
+                    g.bytes_per_block
+                    * (1 if g.tp_shared_dram else (g.shard_size if g.shard_size > 0 else tp_size))
+                    * pp_size
+                    * cp_size
                     for g in group_specs
                 )
                 dram_blocks = int(dram_kv_gb * (1024**3)) // host_bytes_per_block
@@ -271,6 +281,7 @@ class KVPoolStore:
                         tier=PoolTier.HOST_DRAM,
                         tp_shared=g.tp_shared_dram,
                         bytes_per_block=g.bytes_per_block,
+                        shard_size=g.shard_size,
                     )
                 )
 

@@ -82,7 +82,8 @@ int main(int argc, char** argv) {
         if (monitor_port > 0) std::clog << " monitor_port=" << monitor_port;
         if (!args.engine.model_path.empty()) {
             std::clog << " model=" << args.engine.model_path << " dp=" << args.parallel.dp_size
-                      << " tp=" << args.parallel.tp_size << " ep=" << args.parallel.ep_size;
+                      << " tp=" << args.parallel.tp_size << " ep=" << args.parallel.ep_size
+                      << " kda_tp=" << args.parallel.resolved_kda_tp_size();
         }
         std::clog << std::endl;
 #if defined(__unix__) || defined(__APPLE__)

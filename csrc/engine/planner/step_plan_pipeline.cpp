@@ -127,7 +127,7 @@ std::vector<ExecutionPlan> StepPlanPipeline::plan_step(const StepPlan& step_plan
     new_meta.reserve(step_plan.new_requests.size());
     for (const auto& meta : step_plan.new_requests) new_meta.emplace(meta.request_id, &meta);
 
-    const bool ep_lockstep = topology_.args().ep_size > 1;
+    const bool ep_lockstep = topology_.lockstep_group_size() > 1;
     for (auto& rank_draft : draft.ranks) {
         const auto dp = topology_.coord_of(rank_draft.rank).dp_rank;
         for (const auto& item : step_plan.items) {

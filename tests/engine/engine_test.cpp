@@ -310,7 +310,7 @@ void multi_dp_parallel_output_aggregation_ep_dummy_and_transfers() {
                      kv_ep);
     CHECK(ep_dispatched.size() == 4 && ep_dispatched[2].kind == ExecutionKind::Dummy &&
           ep_dispatched[3].kind == ExecutionKind::Dummy);
-    for (const auto& p : ep_dispatched) CHECK(p.ep_meta == (EpStepMeta{2}));
+    for (const auto& p : ep_dispatched) CHECK(p.ep_meta == (EpStepMeta{2, false}));
     ep_ch->push_output({.step_id = 1, .rank = 0, .items = {{"A", 4, {77}, false}}});
     const auto rep = ep_engine.poll_result();
     CHECK(rep && rep->step_id == 1 && rep->items.size() == 1 && rep->items[0] == (ItemResult{"A", 4, {77}, false}));

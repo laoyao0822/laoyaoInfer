@@ -15,12 +15,18 @@ enum class PoolTier : std::uint8_t {
     HostDRAM = 1,
 };
 
-// 单个物理池的静态元信息（存储层级、所属域、可选降级目标池及 TP 共享标记）。
+// 单个物理池的静态元信息（存储层级、连续覆盖 DP 域区间、可选降级目标池、TP 共享标记及分片度）。
 struct PoolMeta {
     PoolTier tier = PoolTier::DeviceHBM;
     std::size_t domain_id = 0;
     std::optional<PoolId> demote_pool = std::nullopt;
     bool tp_shared = false;
+    std::size_t domain_count = 1;
+    std::size_t shard_size = 0;  // 0 表示默认 tp_size；跨 DP 共享池（如 KDA-TP）等于其分片并行度。
+
+    [[nodiscard]] bool covers_domain(std::size_t dp) const noexcept {
+        return dp >= domain_id && dp < domain_id + domain_count;
+    }
 
     bool operator==(const PoolMeta&) const = default;
 };

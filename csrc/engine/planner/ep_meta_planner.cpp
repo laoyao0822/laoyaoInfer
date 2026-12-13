@@ -15,14 +15,23 @@ void EpMetaPlanner::plan_step(StepPlanDraft& draft) {
     if (!draft.topology) throw std::invalid_argument("StepPlanDraft requires non-null ParallelTopology");
     const auto& topo = *draft.topology;
     const auto& pargs = topo.args();
-    if (pargs.ep_size <= 1) return;
+    const auto group_size = topo.lockstep_group_size();
+    if (group_size <= 1) return;
 
     const auto stage_ranks = pargs.dp_size * pargs.tp_size;
     for (std::size_t pp = 0; pp < pargs.pp_size; ++pp) {
         for (std::size_t cp = 0; cp < pargs.cp_size; ++cp) {
-            for (std::size_t base = 0; base < stage_ranks; base += pargs.ep_size) {
+            for (std::size_t base = 0; base < stage_ranks; base += group_size) {
+                bool all_decode = true;
+                for (std::size_t i = 0; i < group_size; ++i) {
+                    const auto idx = base + i;
+                    const auto r = topo.rank_of(idx / pargs.tp_size, pp, cp, idx % pargs.tp_size);
+                    const auto& rd = draft.ranks[r];
+                    if (!rd.emit || rd.kind == ExecutionKind::Cleanup || rd.kind == ExecutionKind::Dummy) continue;
+                    if (rd.kind != ExecutionKind::Decode) all_decode = false;
+                }
                 std::size_t max_chunk = 0;
-                for (std::size_t i = 0; i < pargs.ep_size; ++i) {
+                for (std::size_t i = 0; i < group_size; ++i) {
                     const auto idx = base + i;
                     const auto r = topo.rank_of(idx / pargs.tp_size, pp, cp, idx % pargs.tp_size);
                     const auto& rd = draft.ranks[r];
@@ -31,7 +40,7 @@ void EpMetaPlanner::plan_step(StepPlanDraft& draft) {
                     if (rd.graph_meta && rd.graph_meta->mode == GraphMode::Full) {
                         local_tokens = rd.graph_meta->padded_tokens;
                     } else if (rd.kind == ExecutionKind::Dummy) {
-                        local_tokens = 1;
+                        local_tokens = all_decode ? decode_tokens_per_req_ : std::size_t{1};
                     } else if (rd.kind == ExecutionKind::Decode) {
                         local_tokens = rd.requests.size() * decode_tokens_per_req_;
                     } else {
@@ -40,12 +49,12 @@ void EpMetaPlanner::plan_step(StepPlanDraft& draft) {
                     max_chunk = std::max(max_chunk, (local_tokens + pargs.tp_size - 1) / pargs.tp_size);
                 }
                 if (max_chunk == 0) continue;
-                for (std::size_t i = 0; i < pargs.ep_size; ++i) {
+                for (std::size_t i = 0; i < group_size; ++i) {
                     const auto idx = base + i;
                     const auto r = topo.rank_of(idx / pargs.tp_size, pp, cp, idx % pargs.tp_size);
                     auto& rd = draft.ranks[r];
                     if (rd.emit && rd.kind != ExecutionKind::Cleanup) {
-                        rd.ep_meta = EpStepMeta{.padded_tokens = max_chunk};
+                        rd.ep_meta = EpStepMeta{.padded_tokens = max_chunk, .is_decode = all_decode};
                     }
                 }
             }

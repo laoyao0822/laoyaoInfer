@@ -28,9 +28,10 @@ struct GraphStepMeta {
     bool operator==(const GraphStepMeta&) const = default;
 };
 
-// EpMetaPlanner 预计算的单步 EP 对齐元信息；未挂载 EpMetaPlanner（ep_size == 1）时 ExecutionPlan::ep_meta 为空。
+// EpMetaPlanner 预计算的单步 EP/KDA-TP 锁步对齐元信息；未挂载 EpMetaPlanner 时 ExecutionPlan::ep_meta 为空。
 struct EpStepMeta {
-    std::size_t padded_tokens = 0;  // 组内对齐的单卡 MoE EP token 数（含 Dummy / TP 切分 padding）。
+    std::size_t padded_tokens = 0;  // 组内对齐的单卡 token 数（含 Dummy / TP 切分 padding）。
+    bool is_decode = true;          // 全锁步组一致的步态标志：true 表示组内非 Dummy rank 均为 Decode。
 
     bool operator==(const EpStepMeta&) const = default;
 };

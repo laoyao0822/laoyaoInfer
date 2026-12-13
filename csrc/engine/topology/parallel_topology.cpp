@@ -6,13 +6,6 @@ namespace laoyao::infer {
 
 ParallelTopology::ParallelTopology(ParallelArgs args) : args_(args) {
     validate_parallel_args(args_);
-    if (args_.ep_size > 1) {
-        const auto stage_ranks = args_.dp_size * args_.tp_size;
-        if (stage_ranks % args_.ep_size != 0 || args_.ep_size % args_.tp_size != 0) {
-            throw std::invalid_argument(
-                "ep_size must divide dp_size * tp_size and be divisible by tp_size");
-        }
-    }
     world_size_ = args_.dp_size * args_.pp_size * args_.cp_size * args_.tp_size;
 }
 

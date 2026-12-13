@@ -134,6 +134,7 @@ def _start_server(args: argparse.Namespace) -> tuple[subprocess.Popen[str], int,
         f"--dp_size={args.dp}",
         f"--tp_size={args.tp}",
         f"--ep_size={args.ep}",
+        f"--kda_tp_size={args.kda_tp}",
         f"--model_path={args.model_path}",
         f"--worker_python={sys.executable}",
         f"--page_size={args.page_size}",
@@ -150,6 +151,9 @@ def _start_server(args: argparse.Namespace) -> tuple[subprocess.Popen[str], int,
     ]
     if args.max_blocks > 0:
         cmd.append(f"--max_blocks={args.max_blocks}")
+    if args.spec_model_path is not None:
+        cmd.append(f"--speculative_model_path={args.spec_model_path}")
+        cmd.append(f"--num_speculative_tokens={args.num_spec_tokens}")
 
     print("[LAUNCH]", " ".join(cmd), flush=True)
     t0 = time.perf_counter()
@@ -201,6 +205,9 @@ def main() -> None:
     parser.add_argument("--dp", type=int, default=1)
     parser.add_argument("--tp", type=int, default=8)
     parser.add_argument("--ep", type=int, default=8)
+    parser.add_argument("--kda-tp", type=int, default=0)
+    parser.add_argument("--spec-model-path", type=Path, default=None)
+    parser.add_argument("--num-spec-tokens", type=int, default=5)
     parser.add_argument("--page-size", type=int, default=16)
     parser.add_argument("--max-model-len", type=int, default=8192)
     parser.add_argument("--max-blocks", type=int, default=0)
@@ -348,7 +355,7 @@ def main() -> None:
         assert "laoyao_requests_finished_total 7\n" in metrics_text, metrics_text
         assert "laoyao_requests_cancelled_total 1\n" in metrics_text, metrics_text
         assert "laoyao_requests_failed_total 0\n" in metrics_text, metrics_text
-        assert load_end["domains"][0]["active_requests"] == 0, load_end
+        assert all(d["active_requests"] == 0 for d in load_end["domains"]), load_end
 
         # 7. Graceful SIGTERM shutdown -> exit code 0.
         print("\n[SHUTDOWN] sending SIGTERM to laoyao-infer...", flush=True)

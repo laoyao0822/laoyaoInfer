@@ -24,6 +24,8 @@ public:
     [[nodiscard]] const ParallelArgs& args() const { return args_; }
     [[nodiscard]] std::size_t world_size() const { return world_size_; }
     [[nodiscard]] std::size_t dp_size() const { return args_.dp_size; }
+    [[nodiscard]] std::size_t resolved_kda_tp_size() const noexcept { return args_.resolved_kda_tp_size(); }
+    [[nodiscard]] std::size_t lockstep_group_size() const noexcept { return args_.lockstep_group_size(); }
     [[nodiscard]] std::size_t ranks_per_dp() const { return args_.pp_size * args_.cp_size * args_.tp_size; }
     [[nodiscard]] std::size_t stage_group_count() const { return args_.dp_size * args_.pp_size * args_.cp_size; }
     [[nodiscard]] std::size_t rank_of(std::size_t dp_rank, std::size_t pp_rank, std::size_t cp_rank,

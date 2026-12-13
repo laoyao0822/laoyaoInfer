@@ -55,6 +55,8 @@ message PoolRegionInfoProto {
   uint64 page_offset = 17;
   uint64 layer_stride_bytes = 18;
   uint32 device_id = 19;
+  uint64 shard_rank = 20;
+  uint64 shard_size = 21;
 }
 
 message AgentMetadataProto {

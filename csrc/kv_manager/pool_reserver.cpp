@@ -48,9 +48,10 @@ std::vector<std::vector<PoolId>> PoolReserver::resolve_target_pools(std::span<co
             if (needed[g] == 0) continue;
             const auto defaults = pool_map_.alloc_pools_of(g);
             if (defaults.empty()) throw std::logic_error("cache group has no DeviceHBM pool configured");
-            const auto domain0 = allocator_.meta(defaults.front()).domain_id;
-            if (std::ranges::any_of(defaults, [this, domain0](PoolId p) {
-                    return allocator_.meta(p).domain_id != domain0;
+            const auto& meta0 = allocator_.meta(defaults.front());
+            if (std::ranges::any_of(defaults, [this, &meta0](PoolId p) {
+                    const auto& m = allocator_.meta(p);
+                    return m.domain_id != meta0.domain_id || m.domain_count != meta0.domain_count;
                 })) {
                 throw std::invalid_argument("target_pools is required when cache group spans multiple HBM domains");
             }

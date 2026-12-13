@@ -40,7 +40,7 @@ KVLayout Engine::start() {
     } else {
         planners.push_back(std::make_unique<KvDeltaPlanner>(built.bindings));
         planners.push_back(std::make_unique<KvTransferPlanner>(std::move(built.bindings)));
-        if (topology_.args().ep_size > 1) {
+        if (topology_.lockstep_group_size() > 1) {
             planners.push_back(std::make_unique<EpMetaPlanner>());
         }
     }

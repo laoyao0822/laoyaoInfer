@@ -10,17 +10,25 @@
 namespace laoyao::infer {
 namespace {
 
-using CoordKey = std::tuple<std::size_t, std::size_t, std::size_t>;  // (pp, cp, tp)
+using CoordKey = std::tuple<std::size_t, std::size_t, std::size_t>;  // (pp, cp, shard_rank)
 
-// 按 (pp, cp, tp) 收集指定全局池的物理区段；HostDRAM 多 DP 共享同一段，自动按 (pp, cp, tp) 去重。
+std::size_t effective_shard_size(const PeerTransportInfo& info, const PoolRegionInfo& region) {
+    return region.shard_size > 0 ? region.shard_size : info.tp_size;
+}
+
+std::size_t effective_shard_rank(const PoolRegionInfo& region) {
+    return region.shard_size > 0 ? region.shard_rank : region.tp_rank;
+}
+
+// 按 (pp, cp, shard_rank) 收集指定全局池的物理区段；HostDRAM 多组共享同分片段时自动按 (pp, cp, shard_rank) 去重。
 std::map<CoordKey, const PoolRegionInfo*> collect_pool_regions(const PeerTransportInfo& info, PoolId global_pool_id) {
     std::map<CoordKey, const PoolRegionInfo*> by_coord;
     for (const auto& region : info.pools) {
         if (region.global_pool_id != global_pool_id) continue;
-        const CoordKey key{region.pp_rank, region.cp_rank, region.tp_rank};
+        const CoordKey key{region.pp_rank, region.cp_rank, effective_shard_rank(region)};
         auto [it, inserted] = by_coord.emplace(key, &region);
         if (!inserted && region.tier != PoolTier::HostDRAM) {
-            throw std::invalid_argument("duplicate non-shared PoolRegionInfo for same (global_pool_id, pp, cp, tp)");
+            throw std::invalid_argument("duplicate non-shared PoolRegionInfo for same (global_pool_id, pp, cp, shard)");
         }
     }
     return by_coord;
@@ -84,14 +92,20 @@ PeerTransportInfo build_peer_transport_info(
                 throw std::invalid_argument("missing LocalPoolAllocation for PoolBindingTable entry");
             }
             const auto& alloc = *it->second;
-            const bool tp_shared =
-                binding.global_pool_id < pool_metas.size() ? pool_metas[binding.global_pool_id].tp_shared : false;
+            const auto* pm = binding.global_pool_id < pool_metas.size() ? &pool_metas[binding.global_pool_id] : nullptr;
+            const bool tp_shared = pm != nullptr ? pm->tp_shared : false;
+            const std::size_t shard_size =
+                (pm != nullptr && pm->shard_size > 0) ? pm->shard_size : topology.args().tp_size;
+            const std::size_t stage_idx = coord.dp_rank * topology.args().tp_size + coord.tp_rank;
+            const std::size_t shard_rank = tp_shared ? coord.tp_rank : (stage_idx % shard_size);
             PoolRegionInfo region{
                 .rank = r,
                 .dp_rank = coord.dp_rank,
                 .pp_rank = coord.pp_rank,
                 .cp_rank = coord.cp_rank,
                 .tp_rank = coord.tp_rank,
+                .shard_rank = shard_rank,
+                .shard_size = shard_size,
                 .global_pool_id = binding.global_pool_id,
                 .local_pool_id = binding.local_pool_id,
                 .tier = binding.tier,
@@ -165,17 +179,19 @@ std::vector<RemoteCopyOp> TransferPlanner::plan(const PeerTransportInfo& src, co
         if (src_sample->bytes_per_block == 0 || src_sample->bytes_per_block != dst_sample->bytes_per_block) {
             throw std::invalid_argument("incompatible or zero bytes_per_block between source and destination pools");
         }
-        if (!src_sample->tp_shared && src.tp_size != dst.tp_size) {
-            throw std::invalid_argument("hetero-TP transfer is only supported for tp_shared pools");
+        const std::size_t src_shard_size = effective_shard_size(src, *src_sample);
+        const std::size_t dst_shard_size = effective_shard_size(dst, *dst_sample);
+        if (!src_sample->tp_shared && src_shard_size != dst_shard_size) {
+            throw std::invalid_argument("hetero-shard transfer is only supported for tp_shared pools");
         }
 
         const auto block_bytes = src_sample->bytes_per_block;
         for (const auto& [dst_coord, dst_region] : dst_regions) {
-            const auto [pp, cp, dst_tp] = dst_coord;
-            const auto src_tp = src_sample->tp_shared ? (dst_tp % src.tp_size) : dst_tp;
-            const auto sit = src_regions.find(CoordKey{pp, cp, src_tp});
+            const auto [pp, cp, dst_shard] = dst_coord;
+            const auto src_shard = src_sample->tp_shared ? (dst_shard % src_shard_size) : dst_shard;
+            const auto sit = src_regions.find(CoordKey{pp, cp, src_shard});
             if (sit == src_regions.end()) {
-                throw std::invalid_argument("missing matching source rank region for (pp, cp, tp)");
+                throw std::invalid_argument("missing matching source rank region for (pp, cp, shard)");
             }
             const auto* src_region = sit->second;
             if (pair.src_page_id >= src_region->num_blocks || pair.dst_page_id >= dst_region->num_blocks) {

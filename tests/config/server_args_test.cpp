@@ -131,6 +131,13 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--pp_size", "0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--ep_size", "0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dp_size=2", "--ep_size=1"}); }));
+    const auto kda_only = parse({"infer", "--dp_size=2", "--ep_size=1", "--kda_tp_size=2"});
+    CHECK(kda_only.parallel.resolved_kda_tp_size() == 2 && kda_only.parallel.lockstep_group_size() == 2);
+    const auto kda_sub = parse({"infer", "--dp_size=4", "--tp_size=1", "--ep_size=4", "--kda_tp_size=2"});
+    CHECK(kda_sub.parallel.resolved_kda_tp_size() == 2 && kda_sub.parallel.lockstep_group_size() == 4);
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dp_size=3", "--ep_size=1", "--kda_tp_size=3"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dp_size=4", "--tp_size=2", "--ep_size=4", "--kda_tp_size=1"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--dp_size=4", "--tp_size=1", "--ep_size=4", "--kda_tp_size=6"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--page_size=0"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--gpu_memory_utilization=1.5"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--gpu_memory_utilization=0"}); }));

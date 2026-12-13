@@ -57,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     pp_size = int(os.environ.get("LAOYAO_PP_SIZE", "1"))
     cp_size = int(os.environ.get("LAOYAO_CP_SIZE", "1"))
     ep_size = int(os.environ.get("LAOYAO_EP_SIZE", "1"))
+    kda_tp_size = int(os.environ.get("LAOYAO_KDA_TP_SIZE", "0"))
     ipc_fd = int(os.environ["LAOYAO_IPC_FD"])
 
     sock = IpcSocket(ipc_fd)
@@ -75,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             pp_size=pp_size,
             cp_size=cp_size,
             ep_size=ep_size,
+            kda_tp_size=kda_tp_size,
             master_addr=os.environ.get("MASTER_ADDR"),
             master_port=os.environ.get("MASTER_PORT"),
         )
