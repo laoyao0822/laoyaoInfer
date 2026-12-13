@@ -53,7 +53,7 @@ from laoyao_infer.ipc.wire_codec import (
 )
 from laoyao_infer.worker.forward_context import StepBatch
 from laoyao_infer.worker.model_runner import ModelRunner, WorkerConfig
-from test_kimi_k3_e2e import (
+from mini_k31p_fixture import (
     PROMPT_A,
     PROMPT_B,
     build_mini_k31p_checkpoint,

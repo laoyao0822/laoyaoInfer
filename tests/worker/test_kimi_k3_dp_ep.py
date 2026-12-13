@@ -50,7 +50,7 @@ from laoyao_infer.ipc.wire_codec import (
 )
 from laoyao_infer.layers.latent_moe import LatentMoE
 from laoyao_infer.worker.model_runner import ModelRunner, WorkerConfig
-from test_kimi_k3_e2e import (
+from mini_k31p_fixture import (
     PROMPT_A,
     PROMPT_B,
     _runner_greedy_sequence,
