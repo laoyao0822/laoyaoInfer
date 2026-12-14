@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import socket
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import laoyao_ops
 import torch
+import torch.multiprocessing as mp
+import torch.nn.functional as F
 
 PYTHON_ROOT = Path(__file__).resolve().parents[2] / "python"
 if str(PYTHON_ROOT) not in sys.path:
@@ -81,12 +85,17 @@ def test_partition_step_batch_and_pack_to_cp() -> None:
             per_rank_ids.append(lb.input_ids)
             layouts.append(layout)
 
-        # All ranks produce identical restore_idx; gather+restore recovers exact global input_ids.
+        # All ranks produce identical restore_idx & scatter_dst_idx; scatter_dst_idx is a complete bijection.
         for r in range(1, cp_size):
             assert torch.equal(layouts[0].restore_idx, layouts[r].restore_idx)
+            assert torch.equal(layouts[0].scatter_dst_idx, layouts[r].scatter_dst_idx)
         gathered = torch.cat(per_rank_ids, dim=0)
         restored = gathered.index_select(0, layouts[0].restore_idx)
         assert torch.equal(restored, batch.input_ids)
+        scattered = torch.empty_like(gathered)
+        scattered[layouts[0].scatter_dst_idx.long()] = gathered
+        assert torch.equal(scattered[:t_global], batch.input_ids)
+        assert torch.equal(torch.sort(layouts[0].scatter_dst_idx).values, torch.arange(cp_size * padded_local, dtype=torch.int32))
 
         # pack_to_cp is exact inverse of restore_idx, and pre-o_proj 1536-dim permute == post-o_proj 7168-dim permute!
         torch.manual_seed(7)
@@ -243,11 +252,61 @@ def test_weight_ag_rule_and_forward_context_prefetch() -> None:
         pass
 
 
+def _cp_comm_fusion_worker(rank: int, port: int) -> None:
+    from laoyao_infer.distributed.parallel_state import init_parallel_state
+    from laoyao_infer.layers.linear import RowParallelLinear
+
+    ps = init_parallel_state(rank=rank, world_size=2, cp_size=2, ep_size=2, master_addr="127.0.0.1", master_port=str(port))
+    dev = torch.device("cuda", rank)
+    try:
+        # Use 256 KiB stage_bytes so small fast tensors exercise BOTH Direct (<=256KiB) and Fused GEMM-RS (>256KiB).
+        assert ps.cp_group is not None
+        cbuf = laoyao_ops.create_lamport_comm_buffer(ps.cp_group, stage_bytes=256 * 1024, device=dev)
+        ps.bind_cp_comm_buffer(cbuf)
+
+        # 1. PcpStepLayout.gather_to_global Direct-Scatter on exact (T=64) and unaligned padded (T=53) Zigzag batches.
+        for reqs in ([(1, 0, 64)], [(1, 0, 35), (2, 0, 18)]):
+            batch = _make_batch(reqs, dev)
+            p_loc = max(sum(zigzag_segment(b, e, r, 2).token_count for _, b, e in reqs) for r in range(2))
+            _, layout = partition_step_batch(batch, CpStepMeta(active_cp_size=2, padded_local_tokens=p_loc))
+            torch.manual_seed(100 + rank)
+            local_x = torch.randn((p_loc, 128), dtype=torch.bfloat16, device=dev)
+            ref = ps.cp_all_gather(local_x).index_select(0, layout.restore_idx)
+            got = layout.gather_to_global(local_x)
+            assert torch.equal(got, ref), f"Direct-Scatter gather_to_global mismatch for reqs={reqs}"
+
+        # 2. cp_linear_reduce_scatter: Direct regime (<= stage_bytes) AND Fused gemm_reduce_scatter (> stage_bytes).
+        proj = RowParallelLinear(256, 512, torch.bfloat16, dev, bias=False, reduce_results=False, shard_rank=rank, shard_size=2)
+        torch.manual_seed(200 + rank)
+        proj.weight.data.copy_(torch.randn_like(proj.weight) * 0.02)
+        for p_loc, expect_fused in ((16, False), (256, True)):  # 2*16*512*2=32KiB (Direct) vs 2*256*512*2=512KiB (Fused)
+            torch.manual_seed(300 + rank + p_loc)
+            a = torch.randn((2 * p_loc, 128), dtype=torch.bfloat16, device=dev) * 0.1
+            ref = ps.cp_reduce_scatter(proj(a))
+            with patch("laoyao_ops.gemm_reduce_scatter", wraps=laoyao_ops.gemm_reduce_scatter) as spy:
+                got = ps.cp_linear_reduce_scatter(a, proj)
+                assert (spy.call_count == 1) == expect_fused, f"expected fused={expect_fused} at p_loc={p_loc}, calls={spy.call_count}"
+            cos = F.cosine_similarity(got.float().reshape(-1), ref.float().reshape(-1), dim=0).item()
+            assert cos >= 0.99999, f"cp_linear_reduce_scatter parity failed at p_loc={p_loc}: cos={cos}"
+    finally:
+        ps.destroy()
+
+
+def test_cp_direct_scatter_and_gemm_rs() -> None:
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        return
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    mp.spawn(_cp_comm_fusion_worker, args=(port,), nprocs=2, join=True)
+
+
 def main() -> None:
     test_partition_step_batch_and_pack_to_cp()
     test_pcp_mla_prepare_metadata_vectorized()
     test_dspark_tail_window_selection()
     test_weight_ag_rule_and_forward_context_prefetch()
+    test_cp_direct_scatter_and_gemm_rs()
     print("ALL PCP UNIT TESTS PASSED")
 
 

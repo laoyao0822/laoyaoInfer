@@ -231,10 +231,10 @@ class KdaAttention(AttentionLayerBase):
             backend: KdaBackend = ctx.attn_backends[self.local_group_id]
             meta: KdaMetadata = ctx.attn_metadata[self.local_group_id]
             attn_out = self._attend_before_out_proj(global_x, ctx, backend, meta)
-            # o_proj 无 bias 且逐行线性：先在 local_d_proj (1536) 维重排到 CP 打包序再投影，搬运量缩小 4.67x。
-            partial_packed = self.o_proj(pcp_layout.pack_to_cp(attn_out))
+            # o_proj 无 bias 且逐行线性：先在 local_d_proj (1536) 维重排到 CP 打包序再投影+归约散播（大载荷自动融合 GEMM-RS）。
+            packed_in = pcp_layout.pack_to_cp(attn_out)
             ctx.wait_aux_prefetch()
-            return ps.cp_reduce_scatter(partial_packed)
+            return ps.cp_linear_reduce_scatter(packed_in, self.o_proj)
 
         if not self.cross_dp:
             if ctx.is_profile:
@@ -269,8 +269,9 @@ class KdaAttention(AttentionLayerBase):
         gathered_x = ps.kda_all_gather(x_pad)
         if ctx.is_profile:
             _ = self.in_proj(gathered_x)
-            partial = self.o_proj(
-                torch.empty((gathered_x.shape[0], self.local_d_proj), dtype=gathered_x.dtype, device=dev)
+            out_ep = ps.kda_linear_reduce_scatter(
+                torch.empty((gathered_x.shape[0], self.local_d_proj), dtype=gathered_x.dtype, device=dev),
+                self.o_proj,
             )
         else:
             backend: KdaBackend = ctx.attn_backends[self.local_group_id]
@@ -280,19 +281,21 @@ class KdaAttention(AttentionLayerBase):
             ctx.start_aux_prefetch()
 
             valid_rows = meta.prefill_valid_rows
-            if valid_rows is not None:
-                if valid_rows.numel() == 0:
-                    partial = torch.zeros_like(gathered_x)
-                else:
-                    x_valid = gathered_x.index_select(0, valid_rows)
-                    partial_valid = self._project_and_attend(x_valid, ctx, backend, meta)
-                    partial = torch.zeros_like(gathered_x)
-                    partial.index_copy_(0, valid_rows, partial_valid)
+            if valid_rows is not None and valid_rows.numel() == 0:
+                ctx.wait_aux_prefetch()
+                out_ep = ps.kda_reduce_scatter(torch.zeros_like(gathered_x))
             else:
-                partial = self._project_and_attend(gathered_x, ctx, backend, meta)
-            ctx.wait_aux_prefetch()
+                if valid_rows is not None:
+                    attn_valid = self._attend_before_out_proj(gathered_x.index_select(0, valid_rows), ctx, backend, meta)
+                    attn_out = torch.zeros(
+                        (gathered_x.shape[0], self.local_d_proj), dtype=attn_valid.dtype, device=dev
+                    )
+                    attn_out.index_copy_(0, valid_rows, attn_valid)
+                else:
+                    attn_out = self._attend_before_out_proj(gathered_x, ctx, backend, meta)
+                ctx.wait_aux_prefetch()
+                out_ep = ps.kda_linear_reduce_scatter(attn_out, self.o_proj)
 
-        out_ep = ps.kda_reduce_scatter(partial)
         if ps.tp_size > 1:
             return ps.tp_all_gather(out_ep[:chunk_len].contiguous(), dim=0)[:t_dp]
         return out_ep[:t_dp]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -162,23 +163,98 @@ class ParallelState:
     def kda_all_gather_int32(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
         return self._lamport_ag_int32(tensor, self.kda_comm_buf, self.kda_tp_size, "kda_all_gather_int32", out=out)
 
-    def cp_all_gather(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """AllGather along dim 0 across CP ranks: uses Lamport for 16B-aligned float activations, NCCL otherwise."""
+    @staticmethod
+    def _linear_reduce_scatter(
+        a: torch.Tensor,
+        proj: Any,
+        comm_buf: Optional[Any],
+        group_size: int,
+        rs_fn: Any,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Execute `proj(a)` followed by ReduceScatter(SUM); fuses via `gemm_reduce_scatter` when output > stage_bytes."""
+        w = proj.weight
+        if (
+            group_size > 1
+            and comm_buf is not None
+            and getattr(proj, "bias", None) is None
+            and not getattr(proj, "reduce_results", False)
+            and a.ndim == 2
+            and a.dtype == torch.bfloat16
+            and w.dtype == torch.bfloat16
+            and a.shape[0] > 0
+            and (a.shape[0] % group_size) == 0
+            and a.shape[1] >= 16
+            and (a.shape[1] % 16) == 0
+            and w.shape[0] >= 16
+            and (w.shape[0] % 16) == 0
+            and a.shape[0] * w.shape[0] * 2 > comm_buf.stage_bytes
+            and 2 * comm_buf.stage_bytes >= group_size * (((w.shape[0] * 2 + 255) // 256) * 256)
+        ):
+            return laoyao_ops.gemm_reduce_scatter(a.contiguous(), w.contiguous(), comm_buf, out=out)
+        return rs_fn(proj(a), out=out)
+
+    def kda_linear_reduce_scatter(
+        self, a: torch.Tensor, proj: Any, *, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        return self._linear_reduce_scatter(a, proj, self.kda_comm_buf, self.kda_tp_size, self.kda_reduce_scatter, out=out)
+
+    def cp_linear_reduce_scatter(
+        self, a: torch.Tensor, proj: Any, *, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        return self._linear_reduce_scatter(a, proj, self.cp_comm_buf, self.cp_size, self.cp_reduce_scatter, out=out)
+
+    def _can_cp_lamport(
+        self,
+        tensor: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+        row_aligned: bool = False,
+    ) -> bool:
+        if self.cp_size <= 1 or self.cp_comm_buf is None:
+            return False
+        if tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            return False
+        if row_aligned:
+            if tensor.ndim < 1:
+                return False
+            row_nbytes = math.prod(tensor.shape[1:]) * tensor.element_size()
+            if row_nbytes == 0 or (row_nbytes % 16) != 0:
+                return False
+        elif (tensor.nbytes % 16) != 0:
+            return False
+        if tensor.numel() > 0 and tensor.is_contiguous() and (tensor.data_ptr() & 15) != 0:
+            return False
+        return out is None or (out.is_contiguous() and (out.numel() == 0 or (out.data_ptr() & 15) == 0))
+
+    def can_cp_direct_scatter(self, tensor: torch.Tensor) -> bool:
+        """Whether `cp_all_gather(..., dst_row_indices=...)` can fuse Zigzag scatter in Lamport AG."""
+        return self._can_cp_lamport(tensor, row_aligned=True)
+
+    def cp_all_gather(
+        self,
+        tensor: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+        dst_row_indices: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """AllGather along dim 0 across CP ranks: uses Lamport (with optional Direct-Scatter) for float activations."""
         if self.cp_size == 1:
+            if dst_row_indices is not None:
+                raise ValueError("cp_all_gather dst_row_indices requires cp_size > 1")
             if out is not None:
                 out.copy_(tensor)
                 return out
             return tensor
         src = tensor.contiguous()
-        use_lamport = (
-            self.cp_comm_buf is not None
-            and src.dtype in (torch.bfloat16, torch.float16, torch.float32)
-            and (src.nbytes % 16) == 0
-            and (src.numel() == 0 or (src.data_ptr() & 15) == 0)
-            and (out is None or (out.is_contiguous() and (out.numel() == 0 or (out.data_ptr() & 15) == 0)))
-        )
-        if use_lamport:
-            return laoyao_ops.lamport_all_gather(src, self.cp_comm_buf, out=out)
+        if self._can_cp_lamport(src, out=out, row_aligned=dst_row_indices is not None):
+            return laoyao_ops.lamport_all_gather(src, self.cp_comm_buf, out=out, dst_row_indices=dst_row_indices)
+        if dst_row_indices is not None:
+            raise ValueError(
+                f"cp_all_gather dst_row_indices requires Lamport-compatible float tensor (got dtype={src.dtype}, "
+                f"nbytes={src.nbytes}, cp_comm_buf={self.cp_comm_buf is not None})"
+            )
         out_shape = (self.cp_size * src.shape[0], *src.shape[1:])
         out_buf = torch.empty(out_shape, dtype=src.dtype, device=src.device) if out is None else out
         if src.numel() > 0:

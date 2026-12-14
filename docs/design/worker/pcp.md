@@ -105,12 +105,12 @@ flowchart TD
 
 ### 1. `distributed/pcp_layout.py`（Zigzag 布局与集合通信原语）
 - 消费可选 `plan.cp_meta`（`active_cp_size`、`padded_local_tokens`），内部私有定义 `CpSegment` 并基于规范 `[begin, end)` 确定性构造全 CP 组 Zigzag 切分；
-- 构造一次性的 GPU 索引表（`restore_idx`、`inverse_restore_idx`、`local_is_padding`）并暴露 4 个干净原语：
-  - `partition_step_batch(global_batch, cp_meta) -> (local_batch, PcpStepLayout)`：切片本地 `input_ids / positions` 并尾部补零对齐到 `padded_local_tokens`；
-  - `gather_to_global(local_x) -> global_x` / `gather_to_global_on_root(local_x, root_global_rank)` / `gather_selected_global_on_root(local_x, global_indices, root_global_rank)`：`cp_all_gather` 或定向 `dist.gather` 到 `cp_rank = 0` 并还原规范全局序（分别供 KDA 与 Draft SWA 尾部窗口使用）；
-  - `pack_to_cp(global_x) -> packed_x`：将规范全局序重排补零至 CP 打包序（供 KDA 在 `o_proj` 前按窄维 `local_d_proj` 重排，搬运量缩小 `H / local_d_proj` 倍，再直调 `cp_reduce_scatter` 规约回本地 Zigzag 序）；
+- 构造一次性的 GPU 索引表（`restore_idx`、`scatter_dst_idx`、`local_is_padding`）并暴露 4 个干净原语：
+  - `partition_step_batch(global_batch, cp_meta) -> (local_batch, PcpStepLayout)`：切片本地 `input_ids / positions` 并尾部补零对齐到 `padded_local_tokens`，同时为全部有效行与尾部 padding 行构造完整双射 `scatter_dst_idx`（`int32[CP * P]`）；
+  - `gather_to_global(local_x) -> global_x` / `gather_to_global_on_root(local_x, root_global_rank)` / `gather_selected_global_on_root(local_x, global_indices, root_global_rank)`：对 16B 对齐浮点激活直接走融合 Direct-Scatter 的 `lamport_all_gather(..., dst_row_indices=scatter_dst_idx)` 一步完成跨卡聚合与 Zigzag 还原（零 `index_select` 拷贝）；`uint8` 打包 KV 与定向 `dist.gather` 走常规还原路径；
+  - `pack_to_cp(global_x) -> packed_x`：将规范全局序重排补零至 CP 打包序（供 KDA 在 `o_proj` 前按窄维 `local_d_proj` 重排，搬运量缩小 `H / local_d_proj` 倍，再交由 `cp_linear_reduce_scatter` 执行投影与归约散播）；
   - `gather_selected_global(local_x, global_indices)`：按需收集指定全局偏移的行（采样只收集各请求末位 token，避免全长 `[T, 7168]` 聚合）。
-- `ParallelState` 新增 `cp_group` 与 `cp_all_gather` / `cp_reduce_scatter`（小载荷走现有 MNNVL Lamport，大载荷走 NCCL），并将 `ep_group` / `kda_tp_group` 泛化为跨 `(dp, cp, tp)`。
+- `ParallelState` 新增 `cp_group` 与 `cp_all_gather` / `cp_reduce_scatter` / `cp_linear_reduce_scatter` / `kda_linear_reduce_scatter`（常规载荷走 Direct 3-Stage Lamport，超出 `stage_bytes` 的大载荷激活 AllGather 走 2-Lane TMA Ring + Direct-Scatter，投影+归约散播走融合 `laoyao_ops.gemm_reduce_scatter`），并将 `ep_group` / `kda_tp_group` 泛化为跨 `(dp, cp, tp)`。
 
 ### 2. `attention/pcp_mla_dsa.py`（页级 AllGatherKV 执行器）
 由 `MlaDsaBackend` 在 `cp_size > 1` 时委派调用（不污染单卡/TP/DP 代码路径）：
@@ -121,7 +121,7 @@ flowchart TD
   3. **本地 Top-K + Sparse MLA**：对本地有效 Zigzag query 直接调用现有 `laoyao_ops.dsa_indexer_q_quant_fold` + `dsa_fused_mqa_topk_prefill`（利用其原生每行独立 `[cu_seqlen_ks[m], cu_seqlen_ke[m])` 因果区间，天然支持非连续 Zigzag query）→ `sparse_mla_fwd` → `mla_value_gate` → `o_proj`。**全程零新 CUDA 核**。
 
 ### 3. KDA / MoE / Shared Experts / Draft SWA 适配
-- **KDA（`attention/kda_attn.py`）**：直接复用 `kda_tp_size = CP`（每卡 `H / CP = 12` 头）。前向走 `pcp_layout.gather_to_global` → 现有 `kda_causal_conv1d_prefill` + `kda_chunk_prefill`（原样支持 `checkpoint_offsets` / `checkpoint_state_indices` 边界快照导出，无缝兼容 KDA 前缀缓存）→ `pcp_layout.pack_to_cp`（在窄维 `local_d_proj = 1536` 上重排，较 `o_proj` 后 `7168` 维少搬运 4.67×）→ `o_proj` → `cp_reduce_scatter`。
+- **KDA（`attention/kda_attn.py`）**：直接复用 `kda_tp_size = CP`（每卡 `H / CP = 12` 头）。前向走 `pcp_layout.gather_to_global`（融合 Direct-Scatter 一步出规范全局序）→ 现有 `kda_causal_conv1d_prefill` + `kda_chunk_prefill`（原样支持 `checkpoint_offsets` / `checkpoint_state_indices` 边界快照导出，无缝兼容 KDA 前缀缓存）→ `pcp_layout.pack_to_cp`（在窄维 `local_d_proj = 1536` 上重排，较 `o_proj` 后 `7168` 维少搬运 4.67×）→ `cp_linear_reduce_scatter`（输出超 `stage_bytes` 自动走融合 `gemm_reduce_scatter`，零 `[CP*P, 7168]` 中间物化）。
 - **Block AttnRes 与 Routed MoE**：严格 token-wise / 本地路由，直接吃本地 Zigzag `hidden_states` 零改动运行（激活显存 `1/CP`）；`ModelRunner` 在 `role = prefill` 或 `cp_size > 1` 时默认按单 chunk 本地 token 上限（最高 `4096`，覆盖 `PCP8 chunk=32768`）分配 `mxfp4_mega_moe` 对称缓冲，避免默认 `512` 上限导致的逐层多次切分启动。
 - **Shared Experts（`layers/latent_moe.py` & `worker/forward_context.py`）**：启动期预转置共享专家 `_w_down_t` 并绑定全层复用的静态 Weight-AG 输出缓冲；KDA 层在 Prefill 且 `4 * t_ep >= I_local` 时通过 `ForwardContext` 副流预取钩子，将共享专家 Weight-AG 提前到 KDA 纯计算窗口内并发执行（ReduceScatter 前汇合避免复用通信缓冲竞争）；MLA+DSA 层与 Decode 路径不启用跨层预取（避免与密集 MLA 算力互抢 SM），严格按 `2 * t_ep > 3 * I_local` 在 MoE 入口与 `_route_and_down` 并发执行 Weight-AG 或切换 Token-AG 副流重叠。
 - **Draft SWA（`spec_decode/dspark_runner.py` & `kv_pool/pool_store.py`）**：

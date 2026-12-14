@@ -61,11 +61,14 @@ class PcpStepLayout:
     local_positions: torch.Tensor        # int32 [local_valid]
     local_q_token_to_seq: torch.Tensor   # int32 [local_valid]
     restore_idx: torch.Tensor            # int64 [T_global], maps global token -> flat [CP * P]
-    inverse_restore_idx: Optional[torch.Tensor]  # int64 [CP * P] when T_global == CP * P, else None
+    scatter_dst_idx: torch.Tensor        # int32 [CP * P], bijection flat [CP * P] -> global [0..T_global) + pad tail
 
     def gather_to_global(self, local_x: torch.Tensor) -> torch.Tensor:
         """AllGather `[P, ...]` across CP ranks and reorder to canonical global `[T_global, ...]`."""
         ps = get_parallel_state()
+        if ps.can_cp_direct_scatter(local_x):
+            gathered = ps.cp_all_gather(local_x, dst_row_indices=self.scatter_dst_idx)
+            return gathered if self.total_global_tokens == gathered.shape[0] else gathered[: self.total_global_tokens]
         gathered = ps.cp_all_gather(local_x)
         return gathered.index_select(0, self.restore_idx)
 
@@ -124,8 +127,8 @@ class PcpStepLayout:
 
     def pack_to_cp(self, global_x: torch.Tensor) -> torch.Tensor:
         """Reorder canonical global `[T_global, ...]` into padded CP slots `[CP * P, ...]`."""
-        if self.inverse_restore_idx is not None:
-            return global_x.index_select(0, self.inverse_restore_idx)
+        if self.total_global_tokens == self.cp_size * self.padded_local_tokens:
+            return global_x.index_select(0, self.scatter_dst_idx)
         packed = torch.zeros(
             (self.cp_size * self.padded_local_tokens, *global_x.shape[1:]),
             dtype=global_x.dtype,
@@ -173,7 +176,7 @@ def partition_step_batch(global_batch: StepBatch, cp_meta: CpStepMeta) -> tuple[
         cu_q += ql
 
     restore_idx_cpu = torch.empty((t_global,), dtype=torch.int64)
-    inverse_cpu = torch.empty((cp_size * padded_local,), dtype=torch.int64) if t_global == cp_size * padded_local else None
+    scatter_dst_cpu = torch.full((cp_size * padded_local,), -1, dtype=torch.int32)
     local_g_parts: list[torch.Tensor] = []
     local_pos_parts: list[torch.Tensor] = []
     local_seq_parts: list[torch.Tensor] = []
@@ -196,13 +199,17 @@ def partition_step_batch(global_batch: StepBatch, cp_meta: CpStepMeta) -> tuple[
                 f_lo = rank_base + local_cursor
                 f_hi = f_lo + seg_len
                 restore_idx_cpu[g_lo:g_hi] = torch.arange(f_lo, f_hi, dtype=torch.int64)
-                if inverse_cpu is not None:
-                    inverse_cpu[f_lo:f_hi] = torch.arange(g_lo, g_hi, dtype=torch.int64)
+                scatter_dst_cpu[f_lo:f_hi] = torch.arange(g_lo, g_hi, dtype=torch.int32)
                 if r == cp_rank:
                     local_g_parts.append(torch.arange(g_lo, g_hi, dtype=torch.int64))
                     local_pos_parts.append(torch.arange(s_begin, s_end, dtype=torch.int32))
                     local_seq_parts.append(torch.full((seg_len,), req_i, dtype=torch.int32))
                 local_cursor += seg_len
+
+    # 为 padding 槽位分配互不冲突的尾部下标 [t_global, CP*P)，使 scatter_dst_idx 始终构成完整双射。
+    pad_count = cp_size * padded_local - t_global
+    if pad_count > 0:
+        scatter_dst_cpu[scatter_dst_cpu < 0] = torch.arange(t_global, cp_size * padded_local, dtype=torch.int32)
 
     local_input_ids = torch.zeros((padded_local,), dtype=global_batch.input_ids.dtype, device=dev)
     local_positions_padded = torch.zeros((padded_local,), dtype=torch.int32, device=dev)
@@ -242,6 +249,6 @@ def partition_step_batch(global_batch: StepBatch, cp_meta: CpStepMeta) -> tuple[
         local_positions=local_positions_t,
         local_q_token_to_seq=local_q_seq_t,
         restore_idx=restore_idx_cpu.to(dev, non_blocking=True),
-        inverse_restore_idx=(inverse_cpu.to(dev, non_blocking=True) if inverse_cpu is not None else None),
+        scatter_dst_idx=scatter_dst_cpu.to(dev, non_blocking=True),
     )
     return local_batch, layout
