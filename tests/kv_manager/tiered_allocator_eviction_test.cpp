@@ -767,6 +767,107 @@ void dram_promote_lifecycle_concurrent_and_hybrid_groups() {
     CHECK(multi_dp.capacities()[0].free == 2 && multi_dp.capacities()[1].used() == 1);
 }
 
+// 8. 验证 HiSparse 四组拓扑（MLA HostPrimary + Idx 无 L2 HBM + KDA HBM/L2 + SWA HBM/L2）下的水位协同：
+//    MLA 主池与无 L2 的 Indexer K 均不被 Watermark 提前 Drop，仅 KDA/SWA 平滑 Demote 到 L2 且命中时仅 KDA/SWA Promote。
+void hisparse_kda_swa_l2_watermark_and_promote() {
+    const WatermarkConfig wm{
+        .hbm_high_watermark = 0.20,
+        .hbm_low_watermark = 0.0,
+        .dram_high_watermark = 0.50,
+        .dram_low_watermark = 0.0,
+        .max_demote_per_step = 8,
+        .max_drop_per_step = 4,
+    };
+    // Pool 0: G0 MLA (HostDRAM primary, 无 L2)
+    // Pool 1: G1 Indexer K (DeviceHBM, 无 L2)
+    // Pool 2/3: G2 KDA (DeviceHBM + L2 HostDRAM)
+    // Pool 4/5: G3 SWA (DeviceHBM + L2 HostDRAM)
+    KVManager mgr({
+        .page_size = 4,
+        .cache_namespace = "hisparse-l2-kda-swa",
+        .groups = {CacheGroup::full(), CacheGroup::full(), CacheGroup::kda(4), CacheGroup::swa(4)},
+        .policy_factory = [wm] { return make_watermark_lru_policy(wm); },
+        .pool_sizes = {2, 2, 2, 2, 2, 2},
+        .group_pools = {{0}, {1}, {2, 3}, {4, 5}},
+        .pool_metas = {
+            {.tier = PoolTier::HostDRAM, .domain_id = 0, .tp_shared = true, .is_host_primary = true},
+            {.tier = PoolTier::DeviceHBM, .domain_id = 0, .tp_shared = true},
+            {.tier = PoolTier::DeviceHBM, .domain_id = 0, .demote_pool = PoolId{3}},
+            {.tier = PoolTier::HostDRAM, .domain_id = 0},
+            {.tier = PoolTier::DeviceHBM, .domain_id = 0, .demote_pool = PoolId{5}},
+            {.tier = PoolTier::HostDRAM, .domain_id = 0},
+        },
+    });
+    const std::array<PoolId, 4> target_primary{0, 1, 2, 4};
+    const std::array<PoolId, 6> allowed_all{0, 1, 2, 3, 4, 5};
+    const auto tok8 = make_tokens(8000, 8);
+
+    // 预热 2 页（8 token）：MLA 主池 2/2 (100% > dram_high=50%)、Idx HBM 2/2 (100% > hbm_high=20%)、KDA 1/2、SWA 2/2。
+    const std::array<PendingKV::Target, 1> kda_target{{{2, 8, {}}}};
+    auto g0 = mgr.exchange(std::array{KVManager::Request{"seed", tok8, kda_target, allowed_all}});
+    CHECK(test::prepare_one(mgr, "seed", 8, target_primary));
+    mgr.confirm("seed", tok8);
+    const auto kda_page = mgr.find_request("seed")->groups[2].slot(0)[0];
+    CHECK(mgr.exchange({}, std::array{KVManager::Completion{g0.grants[0].pending, 0, {kda_page}}},
+                       std::array<std::string, 1>{"seed"})
+              .accepted[0]);
+    g0.grants.clear();
+    CHECK(mgr.capacities()[0].used() == 2 && mgr.capacities()[1].used() == 2 &&
+          mgr.capacities()[2].used() == 1 && mgr.capacities()[4].used() == 2);
+
+    // 触发 plan_watermark=true：
+    // - MLA 主池(100% > 50%) 与无 L2 的 Indexer K(100% > 20%) 均绝不被 Drop；
+    // - 仅 KDA(1 槽) + SWA(2 页) 产出 3 条 Demote 租约！
+    auto dem = mgr.exchange({}, {}, {}, {}, /*plan_watermark=*/true);
+    CHECK(dem.migrations.size() == 3);
+    std::vector<KVManager::MigrationCompletion> dem_done;
+    for (const auto& l : dem.migrations) {
+        CHECK(l->kind() == MigrationLease::Kind::Demote);
+        const auto sp = l->src_pages()[0].pool_id;
+        CHECK(sp == PoolId{2} || sp == PoolId{4});
+        dem_done.push_back({l, true});
+    }
+    (void)mgr.exchange({}, {}, {}, dem_done);
+    CHECK(mgr.capacities()[0].used() == 2 && mgr.capacities()[1].used() == 2);  // MLA & Idx 完好无损！
+    CHECK(mgr.capacities()[2].used() == 0 && mgr.capacities()[3].used() == 1);  // KDA 已降级到 L2！
+    CHECK(mgr.capacities()[4].used() == 0 && mgr.capacities()[5].used() == 2);  // SWA 已降级到 L2！
+
+    // 新请求命中全部 8 token（MLA 在 HostPrimary、Idx 在 HBM、KDA/SWA 在 L2）：
+    // prepare() 仅对 KDA(1) + SWA 窗口页(1) 产出 2 条 Promote，绝不对 MLA 主池 Promote！
+    const auto tok12 = make_tokens(8000, 12);
+    auto hit = mgr.exchange(std::array{KVManager::Request{"r1", tok12, {}, allowed_all}});
+    CHECK(hit.grants[0].matched_tokens == 8);
+    hit.grants.clear();
+    std::vector<std::shared_ptr<const MigrationLease>> promos;
+    CHECK(test::prepare_one(mgr, "r1", 8, target_primary, &promos));
+    CHECK(promos.size() == 2);  // 仅 KDA(restore_from:1) + SWA(窗口页 idx=1:1)
+    for (const auto& l : promos) {
+        CHECK(l->kind() == MigrationLease::Kind::Promote);
+        const auto dp = l->dst_pages()[0].pool_id;
+        CHECK(dp == PoolId{2} || dp == PoolId{4});
+    }
+    const auto* r1_kv = mgr.find_request("r1");
+    CHECK(r1_kv->groups[0].slot(0)[0].pool_id == 0 && r1_kv->groups[0].slot(1)[0].pool_id == 0);  // MLA 仍留 HostPrimary
+    CHECK(r1_kv->groups[1].slot(0)[0].pool_id == 1 && r1_kv->groups[1].slot(1)[0].pool_id == 1);  // Idx 仍留 HBM
+    CHECK(r1_kv->groups[2].restore_from()[0].pool_id == 2 && r1_kv->groups[2].slot(0)[0].pool_id == 2);
+    CHECK(r1_kv->groups[3].slot(1)[0].pool_id == 4);
+
+    std::vector<KVManager::MigrationCompletion> pro_done;
+    for (const auto& l : promos) pro_done.push_back({l, true});
+    (void)mgr.exchange({}, {}, std::array<std::string, 1>{"r1"}, pro_done);
+    // 再次触发 plan_watermark：KDA(pool 2) 1/2 (50% > 20%) 与 SWA(pool 4) 1/2 (50% > 20%) 再次平滑 Demote。
+    auto dem2 = mgr.exchange({}, {}, {}, {}, /*plan_watermark=*/true);
+    CHECK(dem2.migrations.size() == 2);
+    std::vector<KVManager::MigrationCompletion> dem2_done;
+    for (const auto& l : dem2.migrations) dem2_done.push_back({l, true});
+    (void)mgr.exchange({}, {}, {}, dem2_done);
+    CHECK(mgr.capacities()[5].used() == 2);  // L2 SWA 2/2 (100% > dram_high=50%)
+    // 下轮 plan_watermark：L2 SWA (is_host_primary=false) 超过 50% 正常 Drop，而 MLA 主池 (is_host_primary=true) 与 Idx 仍 2/2 不动！
+    auto drop_l2 = mgr.exchange({}, {}, {}, {}, /*plan_watermark=*/true);
+    CHECK(drop_l2.migrations.empty());
+    CHECK(mgr.capacities()[5].used() == 0 && mgr.capacities()[0].used() == 2 && mgr.capacities()[1].used() == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -777,5 +878,6 @@ int main() {
     migration_lease_full_lifecycle_via_exchange();
     multi_pool_tp_shared_and_cp_watermark_demotion();
     dram_promote_lifecycle_concurrent_and_hybrid_groups();
+    hisparse_kda_swa_l2_watermark_and_promote();
     return 0;
 }

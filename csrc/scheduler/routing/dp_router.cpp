@@ -55,13 +55,20 @@ std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveReque
         } else {
             const auto page_size = kv_manager.page_size();
             const auto pool_views = placement_.all_hbm_pools();
+            const auto allowed_views = placement_.all_allowed_pools();
+            const bool has_l2 = placement_.has_l2_pools();
             std::vector<std::vector<std::size_t>> hit_storage;
             hit_storage.reserve(unbound_indices.size());
             std::vector<RouteRequest> route_reqs;
             route_reqs.reserve(unbound_indices.size());
             for (const auto idx : unbound_indices) {
                 const auto& prompt = waiting[idx]->input().prompt_token_ids;
-                hit_storage.push_back(kv_manager.prefix_hits_by_pools(prompt, pool_views, probe_matched));
+                auto hits = kv_manager.prefix_hits_by_pools(prompt, pool_views, probe_matched);
+                // 优先偏好热主池命中；若全部域主池命中为 0 且配置了 L2（如 HiSparse 下 KDA/SWA 降级到 L2），再按 allowed_pools 感知本域主池+L2 亲和。
+                if (has_l2 && std::ranges::all_of(hits, [](std::size_t h) { return h == 0; })) {
+                    hits = kv_manager.prefix_hits_by_pools(prompt, allowed_views, probe_matched);
+                }
+                hit_storage.push_back(std::move(hits));
                 route_reqs.push_back({
                     .prompt_tokens = prompt.size(),
                     .estimated_new_pages = (prompt.size() + page_size - 1) / page_size,

@@ -13,7 +13,7 @@
   - `--enable_hisparse`（`bool`，默认 `false`）：启用 HiSparse 分层稀疏 MLA KV 卸载；
   - `--hisparse_host_pool_gb`（`double`，开启 HiSparse 时须 `> 0`）：单 DP 域为 `MLA_KV` 分配的 NUMA-local HostDRAM 主池容量（GiB，如 8× B300 单卡 250 GiB → 单机 2 TB）；
   - `--hisparse_hot_tokens_per_req`（`size_t`，默认 `0` 自动推导）：每条活跃请求在 GPU Slab 中保有的 Token 级 LRU Hot Cache 槽位数；为 `0` 时按 `(max_decode_query_len + 1) * index_topk` 自动推导（纯 Decode `q=1` 时为 `4096`，MTP `K=7` `q=8` 时为 `18,432`，上限 `32,768` 适配 `int16` LRU 槽位）。
-- **与 L2 降级缓存的边界**：`dram_kv_gb` / `dram_kv_blocks` 继续服务常规 L1(HBM)↔L2(共享 HostDRAM) 降级升迁；`--hisparse_host_pool_gb` 专用于 HiSparse 的 `MLA_KV` HostDRAM 主池，两者正交互不混淆。
+- **与 L2 降级缓存的协同**：`--hisparse_host_pool_gb` 专用于 HiSparse 的 `MLA_KV` NUMA-local HostDRAM 主池；`--dram_kv_gb` / `--enable_watermark` 可与之正交开启，专供 HBM 侧的 `KDA LinearState` 与 `DSpark SWA` 冷会话异步降级至整机共享 L2 HostDRAM，避免 KDA/SWA 率先淘汰拖累 HiSparse 主池的数千会话留存。
 
 ### 2. Fail-Fast 校验规则
 
@@ -71,7 +71,7 @@ flowchart TD
   - 若 `group_pools[g]` 包含至少一个 `PoolTier::DeviceHBM` 池：`alloc_group_pools_[g]` 仅收录其 `DeviceHBM` 池，`is_host_primary(g) == false`（关联的 `HostDRAM` 池为 L2 降级目标）；
   - 若 `group_pools[g]` **全部为 `PoolTier::HostDRAM` 池**：`alloc_group_pools_[g]` 收录这些 `HostDRAM` 池，`is_host_primary(g) == true`。
 - **单点派生联动**：
-  - **`TieredMigrator`**（[tiered_migrator.cpp](../../../csrc/kv_manager/tiered_migrator.cpp)）：`collect_promotions` 对 `is_host_primary(g)` 的组直接跳过，不再将 `HostDRAM` 主池页强行升迁到 HBM；由于该池无 `demote_pool`，`WatermarkLruPolicy` Stage 1 原生对其执行 DRAM 水位 LRU Drop。
+  - **`TieredMigrator` 与 `WatermarkLruPolicy`**（[tiered_migrator.cpp](../../../csrc/kv_manager/tiered_migrator.cpp)、[lru_policy.cpp](../../../csrc/kv_manager/prefix_manager/eviction_policy/lru_policy.cpp)）：`collect_promotions` 对 `is_host_primary(g)` 的组直接跳过，不再将 `HostDRAM` 主池页强行升迁到 HBM；`WatermarkLruPolicy` 仅对 L2 `HostDRAM`（`!is_host_primary`）执行水位 Drop、仅对带 `demote_pool` 的 HBM 池（如 `KDA` / `SWA`）执行水位 Demote，而无下层 L2 的 `MLA_KV` 主池与 `INDEXER_K` 走按需 O(1) 满池淘汰，吃满 100% 容量且不早于 MLA 误删前缀。
   - **`PrefixManager` / `KVAllocator` / `Scheduler`**：`PrefixResource` 与 `RequestKV` 本身完全 tier 无关，**0 架构改动**即可在 TB 级 HostDRAM 主池上原生享有前缀缓存命中、引用计数与水位淘汰。
 
 ### 2. `KVPoolBuilder` 与 NUMA-local `SharedMemoryRegion`
@@ -87,7 +87,7 @@ flowchart TD
 
 ### 3. `DomainPlacement`、`KvDeltaPlanner` 与 `InstanceMonitor`
 
-- **`DomainPlacement`**（[domain_placement.cpp](../../../csrc/scheduler/routing/domain_placement.cpp)）：`PoolMeta` 新增 `is_host_primary` 标记及统一谓词 `is_primary()`（`DeviceHBM` 池或 `is_host_primary` 的 `HostDRAM` 池为 `true`，L2 降级 `HostDRAM` 池为 `false`）；`DomainPlacement` 按 `meta.is_primary()` 归集各域主池并全部写入 `allowed_pools`，`Scheduler::admit_domain_batches`、`DpRouter::route_waiting` 与 `TransferManager::submit_pull` 自动覆盖 `HostDRAM` 主池。
+- **`DomainPlacement` 与 `DpRouter`**（[domain_placement.cpp](../../../csrc/scheduler/routing/domain_placement.cpp)、[dp_router.cpp](../../../csrc/scheduler/routing/dp_router.cpp)）：`PoolMeta` 新增 `is_host_primary` 标记及统一谓词 `is_primary()`（`DeviceHBM` 池或 `is_host_primary` 的 `HostDRAM` 池为 `true`，L2 降级 `HostDRAM` 池为 `false`）；`DomainPlacement` 按 `meta.is_primary()` 归集各域主池并全部写入 `allowed_pools`，`DpRouter` 在全部域主池命中均为 0 且配置了 L2 时自动探测 `allowed_pools`，使 KDA/SWA 降级到 L2 后仍精准路由回持有 `MLA_KV` + `INDEXER_K` 的归属 DP 域。
 - **`KvDeltaPlanner`**（[kv_delta_planner.cpp](../../../csrc/engine/planner/kv_delta_planner.cpp)）：`RankGroupBinding` 记录 `bool is_primary`；`diff()` 过滤条件由 `binding.tier != PoolTier::DeviceHBM` 收敛为 `!binding.is_primary`，使 Worker 自动收到 `MLA_KV` 的 HostDRAM `PageId` 增量。
 - **`InstanceMonitor`**（[instance_monitor.cpp](../../../csrc/monitor/instance_monitor.cpp)）：`dram_free_pages / dram_total_pages` 继续汇总全机 DRAM 容量；按 `meta.is_primary()` 同时将 `HostDRAM` 主池纳入该 DP 域瓶颈水位评估，避免 `DpRouter` 与 `/load` 忽略 HostDRAM 主池满载。
 
@@ -127,8 +127,8 @@ flowchart TD
 - **精准定容规则**（[pool_store.py](../../../python/laoyao_infer/kv_pool/pool_store.py)）：
   1. `MlaDsaBackend.profile_workspace_bytes()` 预先计入 `HiSparse GPU Slab`（`max_reqs * (3 + hot_blocks_per_req) + 1` 页）与片上 LRU 元数据张量（`dgi`、`lru_slots`、`host_block_table`），在 HBM 摸底阶段精确扣除；
   2. `MLA_KV`（`primary_tier = HOST_DRAM`）不占用 HBM 页预算，直接按 `--hisparse_host_pool_gb` 折算 `N_host` 块上报纯 `HostDRAM` `LocalPoolSpec`；
-  3. 剩余 HBM 依次分配 `KDA LinearState`、`DSpark SWA`（按滑窗 `max(max_reqs * ceil((window + 2 * page_size) / page_size), max_blocks_per_req)` 定额）与 `INDEXER_K`；
-  4. `INDEXER_K` HBM 块数上限收敛为 `min(avail_hbm_blocks, N_host)`，与 HostDRAM 的 `MLA_KV` 令牌容量精确 1:1 匹配。
+  3. 剩余 HBM 先预留 `KDA` / `DSpark SWA` 活跃保底下界，再优先满足 `INDEXER_K` 至 `min(avail_hbm_blocks, N_host)`（与 HostDRAM `MLA_KV` 精确 1:1 匹配），最后将**全部剩余 HBM 回流给 `KDA` 与 `DSpark SWA`**（自动模式按单卡每全局会话配比 `kda_bpb : (2 * win_pages / dp_span) * swa_bpb` 切分，消除截断浪费）；
+  4. 开启 `--dram_kv_gb` + `--enable_watermark` 时，对 HBM 已覆盖 `N_host` 的 `INDEXER_K` 跳过创建冗余 L2 池，将整机共享 L2 HostDRAM 按每冷会话权重（`KDA = 1` 槽，`SWA = ceil(window_tokens / page_size)` 页）精确配平给 `KDA` + `SWA`，使多轮留存会话数与 `MLA_KV` HostDRAM 齐平。
 
 #### 8× B300 容量核算示例（`DP=8, TP=1, EP=8, kda_tp=8, K=7, page_size=64, fp8_e4m3 + mxfp4`）
 

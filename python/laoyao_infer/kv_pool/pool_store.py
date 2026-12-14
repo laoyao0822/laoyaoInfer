@@ -208,12 +208,116 @@ class KVPoolStore:
         linear_gids = [gid for gid in hbm_gids if group_specs[gid].cache_group.kind == CacheGroupKind.LINEAR_STATE]
         paged_gids = [gid for gid in hbm_gids if group_specs[gid].cache_group.kind != CacheGroupKind.LINEAR_STATE]
 
+        def _validate_linear_args() -> None:
+            if linear_state_slots < 0:
+                raise ValueError(f"linear_state_slots must be non-negative, got {linear_state_slots}")
+            if not math.isfinite(linear_state_memory_fraction) or not (0.0 <= linear_state_memory_fraction < 1.0):
+                raise ValueError(
+                    f"linear_state_memory_fraction must be in [0, 1), got {linear_state_memory_fraction}"
+                )
+
+        def _clamp(v: int) -> int:
+            return min(v, max_blocks) if max_blocks is not None else v
+
+        def _host_bpb(gid: int) -> int:
+            g = group_specs[gid]
+            return g.bytes_per_block * (1 if g.tp_shared_dram else (g.shard_size or tp_size)) * pp_size
+
+        def _size_hisparse_hbm() -> dict[int, int]:
+            # HiSparse 下 MLA_KV 驻留 HostDRAM：先满足 Indexer K（上限对齐 host_primary_blocks），再把全部剩余 HBM 回流给 KDA + SWA。
+            full_gids = [gid for gid in paged_gids if group_specs[gid].cache_group.kind == CacheGroupKind.FULL]
+            swa_gids = [gid for gid in paged_gids if group_specs[gid].cache_group.kind == CacheGroupKind.SWA]
+            if linear_gids:
+                _validate_linear_args()
+            full_bpb = sum(group_specs[gid].bytes_per_block for gid in full_gids)
+            linear_bpb = sum(group_specs[gid].bytes_per_block for gid in linear_gids)
+            swa_bpb = sum(group_specs[gid].bytes_per_block for gid in swa_gids)
+            if avail_for_kv < 2 * (full_bpb + linear_bpb + swa_bpb):
+                raise RuntimeError(
+                    f"insufficient GPU memory for HiSparse HBM pools on rank {rank}: "
+                    f"avail_for_kv={avail_for_kv}, full_bpb={full_bpb}, linear_bpb={linear_bpb}, swa_bpb={swa_bpb}"
+                )
+
+            dp_span = max(
+                (max(1, (group_specs[gid].shard_size or tp_size) // (cp_size * tp_size)) for gid in linear_gids),
+                default=1,
+            )
+            if linear_gids:
+                max_linear_abs = (avail_for_kv - 2 * (full_bpb + swa_bpb)) // linear_bpb - 1
+                if linear_state_slots > max_linear_abs:
+                    raise RuntimeError(
+                        f"explicit linear_state_slots={linear_state_slots} exceeds available GPU memory on rank {rank} "
+                        f"(max={max(0, max_linear_abs)}, avail_for_kv={avail_for_kv}, linear_bpb={linear_bpb})"
+                    )
+                min_linear = linear_state_slots if linear_state_slots > 0 else _clamp(max(1, max_reqs * dp_span))
+                min_linear = min(min_linear, max_linear_abs)
+            else:
+                min_linear = 0
+
+            if swa_gids:
+                max_win_pages = max(
+                    math.ceil((group_specs[gid].cache_group.window_tokens + 2 * page_size) / page_size)
+                    for gid in swa_gids
+                )
+                swa_win_pages = max(
+                    1,
+                    max(math.ceil(group_specs[gid].cache_group.window_tokens / page_size) for gid in swa_gids),
+                )
+                max_swa_after_lin = (
+                    avail_for_kv - 2 * full_bpb - ((min_linear + 1) * linear_bpb if linear_gids else 0)
+                ) // swa_bpb - 1
+                min_swa = max(1, min(_clamp(max(max_reqs * max_win_pages, max_blocks_per_req)), max_swa_after_lin))
+            else:
+                swa_win_pages = 0
+                min_swa = 0
+
+            if full_gids:
+                rem_for_full = (
+                    avail_for_kv
+                    - ((min_linear + 1) * linear_bpb if linear_gids else 0)
+                    - ((min_swa + 1) * swa_bpb if swa_gids else 0)
+                )
+                full_blocks = _clamp(min(rem_for_full // full_bpb - 1, host_primary_blocks))
+                full_used = (full_blocks + 1) * full_bpb
+            else:
+                full_blocks = 0
+                full_used = 0
+
+            rem_hbm = avail_for_kv - full_used
+            linear_blocks = 0
+            swa_blocks = 0
+            if linear_gids and swa_gids:
+                if linear_state_slots > 0:
+                    linear_blocks = linear_state_slots
+                elif linear_state_memory_fraction == 0.0:
+                    linear_blocks = min_linear
+                else:
+                    # 按单卡每全局会话配比切分剩余 HBM（KDA 跨 dp_span 共享 1 槽；SWA 按 2× 多 DP 不均衡冗余预留窗口页）。
+                    usable = rem_hbm - linear_bpb - swa_bpb
+                    per_session_bytes = linear_bpb + (2.0 * swa_win_pages / dp_span) * swa_bpb
+                    max_linear = (rem_hbm - (min_swa + 1) * swa_bpb) // linear_bpb - 1
+                    linear_blocks = _clamp(min(max(min_linear, int(usable // per_session_bytes)), max_linear))
+                swa_blocks = _clamp(min((rem_hbm - (linear_blocks + 1) * linear_bpb) // swa_bpb - 1, host_primary_blocks))
+                # SWA 触及 MLA 主池上限后的多余 HBM 继续回流给 KDA（自动模式）。
+                if linear_state_slots == 0 and linear_state_memory_fraction > 0.0:
+                    linear_blocks = _clamp((rem_hbm - (swa_blocks + 1) * swa_bpb) // linear_bpb - 1)
+            elif linear_gids:
+                linear_blocks = linear_state_slots if linear_state_slots > 0 else _clamp(rem_hbm // linear_bpb - 1)
+            elif swa_gids:
+                swa_blocks = _clamp(min(rem_hbm // swa_bpb - 1, host_primary_blocks))
+
+            return {
+                **{gid: int(full_blocks) for gid in full_gids},
+                **{gid: int(linear_blocks) for gid in linear_gids},
+                **{gid: int(swa_blocks) for gid in swa_gids},
+            }
+
         def _size_paged_groups(rem_bytes: int) -> dict[int, int]:
             full_gids = [gid for gid in paged_gids if group_specs[gid].cache_group.kind == CacheGroupKind.FULL]
             swa_gids = [gid for gid in paged_gids if group_specs[gid].cache_group.kind == CacheGroupKind.SWA]
             paged_bpb = sum(group_specs[gid].bytes_per_block for gid in paged_gids)
             equal_blocks = rem_bytes // paged_bpb - 1
-            if (cp_size > 1 or bool(host_primary_gids)) and full_gids and swa_gids:
+            if cp_size > 1 and full_gids and swa_gids:
                 full_bpb = sum(group_specs[gid].bytes_per_block for gid in full_gids)
                 swa_bpb = sum(group_specs[gid].bytes_per_block for gid in swa_gids)
                 max_win_pages = max(
@@ -227,8 +331,6 @@ class KVPoolStore:
                 else:
                     swa_blocks = equal_blocks
                     full_blocks = equal_blocks
-                if host_primary_gids:
-                    full_blocks = min(full_blocks, host_primary_blocks)
                 if max_blocks is not None:
                     swa_blocks = min(swa_blocks, max_blocks)
                     full_blocks = min(full_blocks, max_blocks)
@@ -248,24 +350,14 @@ class KVPoolStore:
                     f"insufficient GPU memory for paged KV cache on rank {rank}: "
                     f"rem_for_paged={rem_bytes}, paged_bpb={paged_bpb}"
                 )
-            return {
-                gid: int(
-                    min(paged_blocks, host_primary_blocks)
-                    if (host_primary_gids and group_specs[gid].cache_group.kind == CacheGroupKind.FULL)
-                    else paged_blocks
-                )
-                for gid in paged_gids
-            }
+            return {gid: int(paged_blocks) for gid in paged_gids}
 
         hbm_blocks_by_gid: dict[int, int] = {}
-        if linear_gids and paged_gids:
+        if host_primary_gids and hbm_gids:
+            hbm_blocks_by_gid.update(_size_hisparse_hbm())
+        elif linear_gids and paged_gids:
             # 混合模型（如 KDA + MLA）：按显式槽数或可用显存比例切分 LinearState 与页式 KV 池。
-            if linear_state_slots < 0:
-                raise ValueError(f"linear_state_slots must be non-negative, got {linear_state_slots}")
-            if not math.isfinite(linear_state_memory_fraction) or not (0.0 <= linear_state_memory_fraction < 1.0):
-                raise ValueError(
-                    f"linear_state_memory_fraction must be in [0, 1), got {linear_state_memory_fraction}"
-                )
+            _validate_linear_args()
             linear_bpb = sum(group_specs[gid].bytes_per_block for gid in linear_gids)
             paged_bpb = sum(group_specs[gid].bytes_per_block for gid in paged_gids)
             # 页式 KV 池至少保留 1 有效页 + 1 个 0 号 padding sink（共 2 * paged_bpb），线性池自身另占 1 个 0 号 sink。
@@ -346,37 +438,71 @@ class KVPoolStore:
                 )
 
         if (dram_kv_gb > 0.0 or dram_kv_blocks > 0) and hbm_gids:
-            if dram_kv_gb > 0.0:
-                # dram_kv_gb 表示整机共享 DRAM 总预算：仅对 HBM 主池组配置 L2 降级池。
-                host_bytes_per_block = sum(
-                    group_specs[gid].bytes_per_block
-                    * (1 if group_specs[gid].tp_shared_dram else (group_specs[gid].shard_size or tp_size))
-                    * pp_size
-                    for gid in hbm_gids
+            # HiSparse 下若 Full 组（Indexer K）HBM 已覆盖全部 MLA 主池页数，跳过为其建冗余 L2 池，专供 KDA/SWA 降级。
+            l2_gids = [
+                gid
+                for gid in hbm_gids
+                if not (
+                    host_primary_gids
+                    and group_specs[gid].cache_group.kind == CacheGroupKind.FULL
+                    and hbm_blocks_by_gid[gid] >= host_primary_blocks
                 )
-                dram_blocks = int(dram_kv_gb * (1024**3)) // host_bytes_per_block
-                if dram_kv_blocks > 0:
-                    dram_blocks = min(dram_blocks, dram_kv_blocks)
-            else:
-                dram_blocks = dram_kv_blocks
-            if dram_blocks < 1:
-                raise RuntimeError(
-                    f"insufficient HostDRAM budget for KV cache on rank {rank}: "
-                    f"dram_kv_gb={dram_kv_gb}, dram_kv_blocks={dram_kv_blocks}"
-                )
-            for gid in hbm_gids:
-                g = group_specs[gid]
-                pools.append(
-                    LocalPoolSpec(
-                        local_pool_id=num_groups + gid,
-                        available_blocks=int(dram_blocks),
-                        group_indices=[gid],
-                        tier=PoolTier.HOST_DRAM,
-                        tp_shared=g.tp_shared_dram,
-                        bytes_per_block=g.bytes_per_block,
-                        shard_size=g.shard_size,
+            ]
+            if l2_gids:
+                has_l2_full = any(group_specs[gid].cache_group.kind == CacheGroupKind.FULL for gid in l2_gids)
+                if dram_kv_gb > 0.0 and not has_l2_full:
+                    # 仅含 KDA / SWA 时按每冷会话权重（KDA=1 槽，SWA=window_pages 页）切分整机共享 DRAM。
+                    weights = {
+                        gid: (
+                            max(1, math.ceil(group_specs[gid].cache_group.window_tokens / page_size))
+                            if group_specs[gid].cache_group.kind == CacheGroupKind.SWA
+                            else 1
+                        )
+                        for gid in l2_gids
+                    }
+                    session_host_bytes = sum(weights[gid] * _host_bpb(gid) for gid in l2_gids)
+                    l2_sessions = int(dram_kv_gb * (1024**3)) // session_host_bytes
+                    if l2_sessions < 1:
+                        raise RuntimeError(
+                            f"insufficient HostDRAM budget for KDA/SWA L2 cache on rank {rank}: "
+                            f"dram_kv_gb={dram_kv_gb}, session_host_bytes={session_host_bytes}"
+                        )
+                    l2_blocks_by_gid = {
+                        gid: (
+                            min(l2_sessions * weights[gid], dram_kv_blocks)
+                            if dram_kv_blocks > 0
+                            else l2_sessions * weights[gid]
+                        )
+                        for gid in l2_gids
+                    }
+                else:
+                    if dram_kv_gb > 0.0:
+                        host_bytes_per_block = sum(_host_bpb(gid) for gid in l2_gids)
+                        dram_blocks = int(dram_kv_gb * (1024**3)) // host_bytes_per_block
+                        if dram_kv_blocks > 0:
+                            dram_blocks = min(dram_blocks, dram_kv_blocks)
+                    else:
+                        dram_blocks = dram_kv_blocks
+                    if dram_blocks < 1:
+                        raise RuntimeError(
+                            f"insufficient HostDRAM budget for KV cache on rank {rank}: "
+                            f"dram_kv_gb={dram_kv_gb}, dram_kv_blocks={dram_kv_blocks}"
+                        )
+                    l2_blocks_by_gid = {gid: int(dram_blocks) for gid in l2_gids}
+
+                for gid in l2_gids:
+                    g = group_specs[gid]
+                    pools.append(
+                        LocalPoolSpec(
+                            local_pool_id=num_groups + gid,
+                            available_blocks=int(l2_blocks_by_gid[gid]),
+                            group_indices=[gid],
+                            tier=PoolTier.HOST_DRAM,
+                            tp_shared=g.tp_shared_dram,
+                            bytes_per_block=g.bytes_per_block,
+                            shard_size=g.shard_size,
+                        )
                     )
-                )
 
         return WorkerSpec(rank=rank, page_size=page_size, groups=groups, pools=pools, numa_node=numa_node)
 

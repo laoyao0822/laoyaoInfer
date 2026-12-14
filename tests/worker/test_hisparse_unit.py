@@ -251,18 +251,24 @@ def test_hisparse_gather_compact_uva_all_formats() -> None:
 def test_hisparse_pool_sizing_and_fail_fast() -> None:
     dev = torch.device("cuda", 0)
     page_size = 64
-    kda_spec = GroupPoolSpec(CacheGroupSpec(CacheGroupKind.LINEAR_STATE, 0, 256), 69, 256 * 1024, tp_shared_dram=False)
-    mla_backend = MlaDsaBackend(24, KVCacheFormat.FP8_E4M3, KVCacheFormat.MXFP4, dev, index_topk=2048)
-    mla_backend.configure_hisparse(max_reqs=128, decode_tokens_per_req=8, hot_tokens_per_req=0)
+    # 旗舰 DP=8, TP=1, kda_tp=8 真实字节规模：KDA ~27.7 MiB/GPU(shard=8), MLA FP8_DS_MLA 1 MiB/页, Idx MXFP4 102 KiB/页, SWA FP8 640 KiB/页。
+    kda_spec = GroupPoolSpec(
+        CacheGroupSpec(CacheGroupKind.LINEAR_STATE, 0, 256), 69, 421 * 1024, tp_shared_dram=False, shard_size=8
+    )
+    mla_backend = MlaDsaBackend(24, KVCacheFormat.FP8_DS_MLA, KVCacheFormat.MXFP4, dev, index_topk=2048)
+    mla_backend.configure_hisparse(max_reqs=64, decode_tokens_per_req=8, hot_tokens_per_req=0)
     mla_specs = mla_backend.group_pool_specs(page_size)
     assert len(mla_specs) == 2
     assert mla_specs[0].primary_tier == PoolTier.HOST_DRAM and mla_specs[1].primary_tier == PoolTier.DEVICE_HBM
-    swa_spec = GroupPoolSpec(CacheGroupSpec(CacheGroupKind.SWA, window_tokens=128), 5, 256 * 1024, tp_shared_dram=False)
+    swa_spec = GroupPoolSpec(CacheGroupSpec(CacheGroupKind.SWA, window_tokens=1024), 5, 128 * 1024, tp_shared_dram=False)
 
-    ws_bytes = mla_backend.profile_workspace_bytes(128, 131072, page_size)
-    assert ws_bytes > 20 * 1024**3  # GPU Slab (~33 GiB for BS=128, hot=18432) accounted upfront!
+    ws_bytes = mla_backend.profile_workspace_bytes(64, 131072, page_size)
+    assert ws_bytes > 10 * 1024**3  # GPU Slab (~16.5 GiB for BS=64, hot=18432) accounted upfront!
 
-    with patch.object(torch.cuda, "mem_get_info", return_value=(90 * 1024**3, 275 * 1024**3)):
+    # 1. HBM 闲置回流 + L2 dram_kv_gb 专供 KDA+SWA（跳过已满配 HBM 的 Indexer K，按 1:16 会话配比切分）。
+    avail_free = 85 * 1024**3
+    total_mem = 275 * 1024**3
+    with patch.object(torch.cuda, "mem_get_info", return_value=(avail_free, total_mem)):
         spec = KVPoolStore.build_worker_spec(
             rank=0,
             page_size=page_size,
@@ -270,22 +276,79 @@ def test_hisparse_pool_sizing_and_fail_fast() -> None:
             device=dev,
             gpu_memory_utilization=0.95,
             activation_peak_bytes=ws_bytes + 2 * 1024**3,
-            max_reqs=128,
+            max_reqs=64,
             max_model_len=131072,
-            hisparse_host_pool_gb=250.0,
+            hisparse_host_pool_gb=128.0,
+            dram_kv_gb=256.0,
             numa_node=0,
             tp_size=1,
         )
     assert spec.numa_node == 0
-    assert spec.pools[1].tier == PoolTier.HOST_DRAM and spec.pools[1].tp_shared is True
-    assert spec.pools[2].tier == PoolTier.DEVICE_HBM
-    # INDEXER_K HBM blocks clamped <= HostDRAM MLA_KV blocks, and SWA capped by window instead of stealing HBM!
-    assert spec.pools[2].available_blocks <= spec.pools[1].available_blocks
-    assert spec.pools[2].available_blocks > 100_000
-    assert spec.pools[3].available_blocks == max(128 * 4, 131072 // 64)
+    pools_by_id = {p.local_pool_id: p for p in spec.pools}
+    assert set(pools_by_id) == {0, 1, 2, 3, 4, 7}  # L2 仅建 KDA(4) + SWA(7)，跳过已满配的 Indexer K(6) 与 MLA(5)！
+    assert pools_by_id[1].tier == PoolTier.HOST_DRAM and pools_by_id[1].tp_shared is True
+    assert pools_by_id[2].tier == PoolTier.DEVICE_HBM
+    # Indexer K 100% 匹配 MLA HostDRAM，剩余 HBM 全部回流给 KDA + SWA（KDA 远超原 25% 上限 ~580 槽，SWA 远超原 2048 封顶）。
+    assert pools_by_id[2].available_blocks == pools_by_id[1].available_blocks
+    assert pools_by_id[0].available_blocks > 1200
+    assert pools_by_id[3].available_blocks > 4000
+    # 验证 HBM 基本吃满（剩余碎片 < 1 个 KDA 槽）。
+    used_hbm = sum((pools_by_id[g].available_blocks + 1) * pools_by_id[g].bytes_per_block for g in (0, 2, 3))
+    target_kv = int(total_mem * 0.95) - (total_mem - avail_free) - (ws_bytes + 2 * 1024**3) - 4 * 65 * 2048 * 4
+    assert 0 <= target_kv - used_hbm < kda_spec.bytes_per_block
+    # 验证 L2 KDA : SWA 精确 1 : window_pages (1:16)，总预算贴近 256 GiB。
+    assert pools_by_id[4].tier == PoolTier.HOST_DRAM and pools_by_id[4].shard_size == 8
+    assert pools_by_id[7].tier == PoolTier.HOST_DRAM and pools_by_id[7].shard_size == 0
+    assert pools_by_id[7].available_blocks == pools_by_id[4].available_blocks * 16
+    l2_total_bytes = pools_by_id[4].available_blocks * kda_spec.bytes_per_block * 8 + pools_by_id[7].available_blocks * swa_spec.bytes_per_block
+    assert 255 * 1024**3 <= l2_total_bytes <= 256 * 1024**3
+
+    # 2. 显式 linear_state_slots 时，剩余 HBM 全量回流给 SWA（上限封顶 MLA_Host）。
+    with patch.object(torch.cuda, "mem_get_info", return_value=(avail_free, total_mem)):
+        spec_exp = KVPoolStore.build_worker_spec(
+            rank=0,
+            page_size=page_size,
+            group_specs=[kda_spec, mla_specs[0], mla_specs[1], swa_spec],
+            device=dev,
+            gpu_memory_utilization=0.95,
+            activation_peak_bytes=ws_bytes + 2 * 1024**3,
+            max_reqs=64,
+            max_model_len=131072,
+            linear_state_slots=600,
+            hisparse_host_pool_gb=128.0,
+            numa_node=0,
+            tp_size=1,
+        )
+    exp_by_id = {p.local_pool_id: p for p in spec_exp.pools}
+    assert exp_by_id[0].available_blocks == 600
+    assert exp_by_id[2].available_blocks == exp_by_id[1].available_blocks
+    assert exp_by_id[3].available_blocks > pools_by_id[3].available_blocks
+
+    # 3. 紧 HBM 场景（Indexer K HBM < MLA_Host）时，Indexer K 必须被纳入 L2 降级池。
+    with patch.object(torch.cuda, "mem_get_info", return_value=(30 * 1024**3, 80 * 1024**3)):
+        spec_tight = KVPoolStore.build_worker_spec(
+            rank=0,
+            page_size=page_size,
+            group_specs=[kda_spec, mla_specs[0], mla_specs[1], swa_spec],
+            device=dev,
+            gpu_memory_utilization=0.95,
+            activation_peak_bytes=4 * 1024**3,
+            max_reqs=8,
+            max_model_len=131072,
+            hisparse_host_pool_gb=256.0,
+            dram_kv_gb=64.0,
+            numa_node=0,
+            tp_size=1,
+        )
+    tight_ids = {p.local_pool_id: p for p in spec_tight.pools}
+    assert tight_ids[2].available_blocks < tight_ids[1].available_blocks
+    assert 6 in tight_ids  # Indexer K(gid=2) HBM 未满配 -> 创建 L2 池(4+2=6)
+
     print(
-        f"[PASS] test_hisparse_pool_sizing: MLA_Host={spec.pools[1].available_blocks}, "
-        f"Idx_HBM={spec.pools[2].available_blocks}, SWA={spec.pools[3].available_blocks}, slab={ws_bytes / 1024**3:.1f} GiB"
+        f"[PASS] test_hisparse_pool_sizing: MLA_Host={pools_by_id[1].available_blocks}, "
+        f"Idx_HBM={pools_by_id[2].available_blocks}, KDA_HBM={pools_by_id[0].available_blocks}, "
+        f"SWA_HBM={pools_by_id[3].available_blocks}, KDA_L2={pools_by_id[4].available_blocks}, "
+        f"SWA_L2={pools_by_id[7].available_blocks}, slab={ws_bytes / 1024**3:.1f} GiB"
     )
 
 

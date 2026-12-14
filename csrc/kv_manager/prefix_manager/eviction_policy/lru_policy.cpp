@@ -260,9 +260,9 @@ public:
             return false;
         };
 
-        // 阶段 1：检查各 HostDRAM 池是否超过高水位，按 LRU 选出最冷页 Drop 至低水位。
+        // 阶段 1：检查各 L2 HostDRAM 池（跳过 HiSparse 主池）是否超过高水位，按 LRU 选出最冷页 Drop 至低水位。
         for (PoolId p = 0; p < n; ++p) {
-            if (metas[p].tier != PoolTier::HostDRAM || caps[p].total == 0) continue;
+            if (metas[p].tier != PoolTier::HostDRAM || metas[p].is_host_primary || caps[p].total == 0) continue;
             const double ratio = static_cast<double>(used[p]) / static_cast<double>(caps[p].total);
             if (ratio <= config_.dram_high_watermark) continue;
             const auto target_used =
@@ -270,70 +270,69 @@ public:
             while (used[p] > target_used && pick_drop_on(p)) {}
         }
 
-        // 阶段 2：检查各 DeviceHBM 池是否超过高水位，有配对 DRAM 池时平滑 Demote，无配对池时直接 Drop。
+        // 阶段 2：检查配置了 L2 demote_pool 的 DeviceHBM 池是否超过高水位，平滑 Demote 至低水位；无 L2 池走按需满池淘汰。
         for (PoolId p = 0; p < n; ++p) {
-            if (metas[p].tier != PoolTier::DeviceHBM || caps[p].total == 0) continue;
+            if (metas[p].tier != PoolTier::DeviceHBM || !metas[p].demote_pool || *metas[p].demote_pool >= n ||
+                caps[p].total == 0) {
+                continue;
+            }
             const double ratio = static_cast<double>(used[p]) / static_cast<double>(caps[p].total);
             if (ratio <= config_.hbm_high_watermark) continue;
             const auto target_used =
                 static_cast<std::size_t>(std::floor(config_.hbm_low_watermark * static_cast<double>(caps[p].total)));
 
-            if (metas[p].demote_pool && *metas[p].demote_pool < n) {
-                // Demote 仅迁址不删节点，所有无 pin 的 HBM 槽（含完整前缀链非叶节点）均可安全降级至共享 DRAM。
-                const auto* set = pool_demotable_set(p);
-                if (!set) continue;
-                for (const auto& [_, key_ptr] : *set) {
-                    if (used[p] <= target_used || decision.demotions.size() >= config_.max_demote_per_step) break;
-                    if (chosen.contains(*key_ptr)) continue;
+            // Demote 仅迁址不删节点，所有无 pin 的 HBM 槽（含完整前缀链非叶节点）均可安全降级至共享 DRAM。
+            const auto* set = pool_demotable_set(p);
+            if (!set) continue;
+            for (const auto& [_, key_ptr] : *set) {
+                if (used[p] <= target_used || decision.demotions.size() >= config_.max_demote_per_step) break;
+                if (chosen.contains(*key_ptr)) continue;
 
-                    const auto* pools_ptr = entry_page_pools(*key_ptr);
-                    if (!pools_ptr || pools_ptr->empty()) continue;
+                const auto* pools_ptr = entry_page_pools(*key_ptr);
+                if (!pools_ptr || pools_ptr->empty()) continue;
 
-                    // 规整整槽全部源池对应的目标池：tp_shared=true 时多 HBM 副本折叠为单份共享 DRAM 页。
-                    std::vector<PoolId> src_pools = *pools_ptr;
-                    std::vector<PoolId> dst_pools;
-                    dst_pools.reserve(src_pools.size());
-                    std::vector<std::size_t> dst_need(n, 0);
-                    bool can_demote = true;
-                    for (const PoolId sp : src_pools) {
-                        if (sp >= n || metas[sp].tier != PoolTier::DeviceHBM || !metas[sp].demote_pool ||
-                            *metas[sp].demote_pool >= n) {
-                            can_demote = false;
+                // 规整整槽全部源池对应的目标池：tp_shared=true 时多 HBM 副本折叠为单份共享 DRAM 页。
+                std::vector<PoolId> src_pools = *pools_ptr;
+                std::vector<PoolId> dst_pools;
+                dst_pools.reserve(src_pools.size());
+                std::vector<std::size_t> dst_need(n, 0);
+                bool can_demote = true;
+                for (const PoolId sp : src_pools) {
+                    if (sp >= n || metas[sp].tier != PoolTier::DeviceHBM || !metas[sp].demote_pool ||
+                        *metas[sp].demote_pool >= n) {
+                        can_demote = false;
+                        break;
+                    }
+                    const PoolId dp = *metas[sp].demote_pool;
+                    if (metas[dp].tp_shared && dst_need[dp] > 0) continue;
+                    dst_pools.push_back(dp);
+                    ++dst_need[dp];
+                }
+                if (!can_demote || dst_pools.empty()) continue;
+
+                // 若目标 DRAM 池余量不足，按叶优先淘汰更冷的 DRAM 页腾位，防止新冷页无处降级。
+                bool has_space = true;
+                for (PoolId dp = 0; dp < n; ++dp) {
+                    while (avail[dp] < dst_need[dp]) {
+                        if (!pick_drop_on(dp)) {
+                            has_space = false;
                             break;
                         }
-                        const PoolId dp = *metas[sp].demote_pool;
-                        if (metas[dp].tp_shared && dst_need[dp] > 0) continue;
-                        dst_pools.push_back(dp);
-                        ++dst_need[dp];
                     }
-                    if (!can_demote || dst_pools.empty()) continue;
-
-                    // 若目标 DRAM 池余量不足，按叶优先淘汰更冷的 DRAM 页腾位，防止新冷页无处降级。
-                    bool has_space = true;
-                    for (PoolId dp = 0; dp < n; ++dp) {
-                        while (avail[dp] < dst_need[dp]) {
-                            if (!pick_drop_on(dp)) {
-                                has_space = false;
-                                break;
-                            }
-                        }
-                        if (!has_space) break;
-                    }
-                    if (!has_space) continue;
-
-                    chosen.insert(*key_ptr);
-                    for (const PoolId sp : src_pools) {
-                        if (used[sp] > 0) --used[sp];
-                        ++avail[sp];
-                    }
-                    for (const PoolId dp : dst_pools) {
-                        --avail[dp];
-                        ++used[dp];
-                    }
-                    decision.demotions.push_back({*key_ptr, std::move(src_pools), std::move(dst_pools)});
+                    if (!has_space) break;
                 }
-            } else {
-                while (used[p] > target_used && pick_drop_on(p)) {}
+                if (!has_space) continue;
+
+                chosen.insert(*key_ptr);
+                for (const PoolId sp : src_pools) {
+                    if (used[sp] > 0) --used[sp];
+                    ++avail[sp];
+                }
+                for (const PoolId dp : dst_pools) {
+                    --avail[dp];
+                    ++used[dp];
+                }
+                decision.demotions.push_back({*key_ptr, std::move(src_pools), std::move(dst_pools)});
             }
         }
         return decision;

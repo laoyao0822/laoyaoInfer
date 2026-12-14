@@ -34,7 +34,12 @@ DomainPlacement::DomainPlacement(std::size_t dp_size, std::span<const PoolMeta> 
     }
 
     hbm_pool_views_.reserve(dp_size);
-    for (const auto& pools : hbm_pools_) hbm_pool_views_.emplace_back(pools);
+    allowed_pool_views_.reserve(dp_size);
+    for (std::size_t dp = 0; dp < dp_size; ++dp) {
+        hbm_pool_views_.emplace_back(hbm_pools_[dp]);
+        allowed_pool_views_.emplace_back(allowed_pools_[dp]);
+        if (allowed_pools_[dp].size() > hbm_pools_[dp].size()) has_l2_pools_ = true;
+    }
 }
 
 void DomainPlacement::bind(const std::string& request_id, std::size_t domain_id) {

@@ -28,11 +28,17 @@ public:
     // 返回该 DP 域入场前缀匹配允许的池集合（本域 DeviceHBM ∪ 配对共享 HostDRAM；未开 L2 时等同 hbm_pools）。
     [[nodiscard]] std::span<const PoolId> allowed_pools(std::size_t domain_id) const;
     [[nodiscard]] std::span<const std::span<const PoolId>> all_hbm_pools() const noexcept { return hbm_pool_views_; }
+    [[nodiscard]] std::span<const std::span<const PoolId>> all_allowed_pools() const noexcept {
+        return allowed_pool_views_;
+    }
+    [[nodiscard]] bool has_l2_pools() const noexcept { return has_l2_pools_; }
 
 private:
     std::vector<std::vector<PoolId>> hbm_pools_;
     std::vector<std::vector<PoolId>> allowed_pools_;
     std::vector<std::span<const PoolId>> hbm_pool_views_;
+    std::vector<std::span<const PoolId>> allowed_pool_views_;
+    bool has_l2_pools_ = false;
     std::unordered_map<std::string, std::size_t> by_request_;
 };
 

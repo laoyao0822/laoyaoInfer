@@ -232,6 +232,60 @@ void multi_dp_scheduler_one_domain_oom_does_not_block_other_domain() {
     CHECK(plan->items[0].request_id == "ok-dp1" && plan->items[0].compute_domains == (std::vector<std::size_t>{1}));
 }
 
+void multi_dp_hisparse_l2_kda_swa_routes_to_owning_domain() {
+    // 模拟 DP=2 HiSparse（G0 MLA 每域 HostDRAM 主池 + G1 KDA 共享 HBM/L2 DRAM）：
+    // 在 DP1 上预热前缀后将 KDA 降级到 L2 DRAM，下轮同前缀到达时 DpRouter 应精准路由到 DP1（而非误判全 0 落 DP0）！
+    const WatermarkConfig wm{.hbm_high_watermark = 0.20, .hbm_low_watermark = 0.0, .max_demote_per_step = 4};
+    KVManager kv({
+        .page_size = 4,
+        .cache_namespace = "dp2-hisparse-l2-route",
+        .groups = {CacheGroup::full(), CacheGroup::kda(4)},
+        .policy_factory = [wm] { return make_watermark_lru_policy(wm); },
+        .pool_sizes = {8, 8, 2, 4},  // 0: DP0 MLA HostPrimary, 1: DP1 MLA HostPrimary, 2: KDA HBM, 3: KDA L2
+        .group_pools = {{0, 1}, {2, 3}},
+        .pool_metas = {
+            {.tier = PoolTier::HostDRAM, .domain_id = 0, .tp_shared = true, .is_host_primary = true},
+            {.tier = PoolTier::HostDRAM, .domain_id = 1, .tp_shared = true, .is_host_primary = true},
+            {.tier = PoolTier::DeviceHBM, .domain_id = 0, .demote_pool = PoolId{3}, .domain_count = 2, .shard_size = 2},
+            {.tier = PoolTier::HostDRAM, .domain_id = 0, .domain_count = 2, .shard_size = 2},
+        },
+    });
+    const std::vector<TokenId> shared_prompt{10, 20, 30, 40, 50, 60, 70, 80};
+    const std::array<PoolId, 2> dp1_target{1, 2};
+    const std::array<PoolId, 3> dp1_allow{1, 2, 3};
+    const std::array<PendingKV::Target, 1> kda_target{{{1, 8, {}}}};
+    auto g0 = kv.exchange(std::array{KVManager::Request{"seed-dp1", shared_prompt, kda_target, dp1_allow}});
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{"seed-dp1", 0, 8}}, dp1_target).admitted == 1);
+    kv.confirm("seed-dp1", shared_prompt);
+    const auto kda_page = kv.find_request("seed-dp1")->groups[1].slot(0)[0];
+    CHECK(kv.exchange({}, std::array{KVManager::Completion{g0.grants[0].pending, 0, {kda_page}}},
+                      std::array<std::string, 1>{"seed-dp1"})
+              .accepted[0]);
+    g0.grants.clear();
+    // Demote KDA checkpoint -> L2 (pool 3)
+    auto dem = kv.exchange({}, {}, {}, {}, /*plan_watermark=*/true);
+    CHECK(dem.migrations.size() == 1);
+    (void)kv.exchange({}, {}, {}, std::array{KVManager::MigrationCompletion{dem.migrations[0], true}});
+    CHECK(kv.capacities()[2].used() == 0 && kv.capacities()[3].used() == 1);
+
+    // 此时 DP0 与 DP1 均完全空闲；提交共享前 8 token 的新请求，DpRouter 必须识别 DP1 的 HostPrimary+L2 亲和并路由到 DP1！
+    RequestIO io;
+    SchedulerArgs args;
+    args.dp_balance_policy = DpBalancePolicy::PrefixAffinity;
+    Scheduler scheduler(io, args, InstanceRole::Hybrid, &kv, nullptr, /*dp_size=*/2, /*enable_watermark=*/true);
+    const std::vector<DomainLoad> idle_loads{
+        {.domain_id = 0, .hbm_free_pages = 8, .hbm_total_pages = 8},
+        {.domain_id = 1, .hbm_free_pages = 8, .hbm_total_pages = 8},
+    };
+    const std::vector<TokenId> turn2{10, 20, 30, 40, 50, 60, 70, 80, 90, 91};
+    CHECK(io.try_submit(make_req("turn2", turn2)));
+    const auto plan = scheduler.step(idle_loads);
+    CHECK(plan.has_value() && plan->items.size() == 1);
+    CHECK(plan->items[0].compute_domains == (std::vector<std::size_t>{1}));
+    CHECK(plan->items[0].begin == 8 && plan->items[0].end == 10);
+    CHECK(plan->migrations.size() == 1 && plan->migrations[0]->kind() == MigrationLease::Kind::Promote);
+}
+
 }  // namespace
 
 int main() {
@@ -240,5 +294,6 @@ int main() {
     multi_dp_scheduler_batch_routing_per_domain_budget_and_load();
     multi_dp_scheduler_prefix_affinity_and_overload_spillover();
     multi_dp_scheduler_one_domain_oom_does_not_block_other_domain();
+    multi_dp_hisparse_l2_kda_swa_routes_to_owning_domain();
     return 0;
 }
