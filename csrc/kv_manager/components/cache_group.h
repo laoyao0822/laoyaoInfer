@@ -46,6 +46,10 @@ public:
     [[nodiscard]] std::vector<ConfirmedSnapshot> take_confirmed_snapshots(std::size_t prev_confirmed,
                                                                           std::size_t confirmed_tokens,
                                                                           std::size_t page_size, bool is_terminal);
+    // Decode 阶段无需再次 prepare 的最高覆盖终点与下次需要 confirm 的触发终点（按组件规则统一上报）。
+    [[nodiscard]] std::size_t decode_prepared_until(std::size_t confirmed_tokens, std::size_t page_size) const;
+    [[nodiscard]] std::size_t decode_confirm_at(std::size_t confirmed_tokens, std::size_t page_size) const;
+    [[nodiscard]] bool has_pending_step_export() const;
 
 private:
     friend class CacheGroup;

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <numeric>
 #include <span>
 #include <stdexcept>
@@ -272,6 +273,35 @@ public:
         }
         return std::exchange(restore_from_, std::move(new_pages));
     }
+    std::size_t decode_prepared_until(std::size_t, std::size_t) const {
+        if (slot_.empty()) return 0;
+        if (checkpoint_interval_ == 0 || decode_mode_ == DecodeSnapshotMode::Off) {
+            return std::numeric_limits<std::size_t>::max();
+        }
+        if (use_mtp_decode_) {
+            if (!pending_decode_ckpt_.pages.empty()) return std::numeric_limits<std::size_t>::max();
+            const auto next_ckpt = ((confirmed_end_ / checkpoint_interval_) + 1) * checkpoint_interval_;
+            return next_ckpt - 1;
+        }
+        if (!restore_from_.empty()) return std::numeric_limits<std::size_t>::max();
+        const auto min_begin = std::max<std::size_t>(confirmed_end_, last_published_end_ + 1);
+        return ((min_begin + checkpoint_interval_ - 1) / checkpoint_interval_) * checkpoint_interval_;
+    }
+    std::size_t decode_confirm_at(std::size_t confirmed_tokens, std::size_t) const {
+        auto next = std::numeric_limits<std::size_t>::max();
+        for (const auto& exp : pending_exports_) next = std::min(next, exp.snapshot_end);
+        if (!pending_decode_ckpt_.pages.empty()) next = std::min(next, pending_decode_ckpt_.target_pos);
+        if (pending_rotation_publish_ && !restore_from_.empty()) {
+            next = std::min(next, restore_end_);
+        } else if (!restore_from_.empty()) {
+            next = std::min(next, restore_end_ + 1);
+        }
+        if (checkpoint_interval_ > 0 && decode_mode_ != DecodeSnapshotMode::Off) {
+            next = std::min(next, (confirmed_tokens / checkpoint_interval_ + 1) * checkpoint_interval_);
+        }
+        return next;
+    }
+    bool has_pending_step_export() const { return !pending_exports_.empty(); }
 
 private:
     struct PendingExport {

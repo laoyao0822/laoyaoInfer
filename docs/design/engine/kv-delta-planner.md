@@ -21,7 +21,7 @@ flowchart LR
 ## 接口与三类缓存组差量规则
 
 - `plan_step(draft)` / `on_finish(ids)`：接入 `StepPlanPipeline`（`PlannerPhase::Resource`），对本步参与的 `(rank, req)` 设置 `is_new` 并填入 `slots`；退场时清除全部 rank 游标。
-- `diff(rank, id, kv)` / `erase(ids)`：底层纯差量入口，首次返回全量初始槽位，后续仅返回发生变化的组，可脱离流水线独立单测。
+- `diff(rank, id, kv)` / `erase(ids)`：底层纯差量入口，首次返回全量初始槽位，后续仅返回发生变化的组，可脱离流水线独立单测；对已跟踪请求结合 `RequestKV::version` 与活跃 KDA 步级标记做 O(1) 快路径，稳态 Decode 块表未变更时零拷贝、零遍历直接返回空差量。
 
 每个 rank 对每条请求的每个本地组记录 1 个游标 `{synced_base, synced_end, synced_working, synced_restore_from, synced_ckpt_pos}`，按组件类型分别产出类型安全的 `SlotDeltaPayload`：
 

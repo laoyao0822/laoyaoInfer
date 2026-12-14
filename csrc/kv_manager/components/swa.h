@@ -191,6 +191,17 @@ public:
         }
         return ready;
     }
+    std::size_t decode_prepared_until(std::size_t, std::size_t page_size) const {
+        if (pages_.empty() || pages_.back().empty()) return 0;
+        const auto covered = (base_page_ + pages_.size()) * page_size;
+        return covered > extra_query_tokens_ ? covered - extra_query_tokens_ : 0;
+    }
+    std::size_t decode_confirm_at(std::size_t confirmed_tokens, std::size_t page_size) const {
+        const auto next_publish = (confirmed_tokens / page_size + 1) * page_size;
+        const auto next_trim = window_tokens_ + (trimmed_before_ + 1) * page_size;
+        return std::min(next_publish, next_trim);
+    }
+    bool has_pending_step_export() const { return false; }
 
 private:
     std::size_t first_live_page(std::size_t confirmed_tokens, std::size_t page_size) const {

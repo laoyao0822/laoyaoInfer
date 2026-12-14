@@ -805,6 +805,80 @@ void pending_kv_multi_domain_pool_isolation_and_dedup() {
     CHECK(kv.capacities()[0].free == 4 && kv.capacities()[1].free == 8);
 }
 
+void decode_watermarks_and_request_kv_version_across_groups() {
+    // 1) Full + SWA(window=8, extra=3) + MTP KDA(interval=8) 混合组水位与版本号联动验证。
+    KVManager kv({
+        .page_size = 4,
+        .cache_namespace = "decode-watermarks-mtp",
+        .groups = {CacheGroup::full(), CacheGroup::swa(8, /*extra_query_tokens=*/3),
+                   CacheGroup::kda(8, DecodeSnapshotMode::LatestOnly, 4, /*use_mtp_decode=*/true)},
+        .pool_sizes = {16, 16, 8},
+        .group_pools = {{0}, {1}, {2}},
+    });
+    const std::array<std::int32_t, 4> p4{1, 2, 3, 4};
+    CHECK(kv.prepare(std::array{
+                         KVManager::StepRequest{.request_id = "r1", .begin = 0, .end = 4, .prompt_tokens = p4, .is_prefill = true}})
+              .admitted == 1);
+    const auto* r1 = kv.find_request("r1");
+    CHECK(r1 && r1->version > 0);
+    // Full=4, SWA=2*4-3=5, KDA=8-1=7 -> min=4；confirm_at: Full=4, SWA=min(4,12)=4, KDA=8 -> min=4。
+    CHECK(r1->decode_prepared_until() == 4 && r1->decode_confirm_at() == 4);
+
+    const auto v_pre_confirm = r1->version;
+    kv.confirm("r1", p4);
+    CHECK(r1->version > v_pre_confirm && r1->decode_confirm_at() == 8);
+
+    // Decode [4, 8)：Full 补第 1 页(->8)，SWA 补第 2 页(12-3=9)，KDA 挂钩 ckpt@8(->SIZE_MAX)。
+    const auto v_before_dec = r1->version;
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{.request_id = "r1", .begin = 4, .end = 8, .is_prefill = false}})
+              .admitted == 1);
+    CHECK(r1->version > v_before_dec);
+    CHECK(r1->decode_prepared_until() == 8 && r1->decode_confirm_at() == 8);
+
+    // 页内无变更 prepare 与页内 confirm(6) 不应递增 version。
+    const auto v_steady = r1->version;
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{.request_id = "r1", .begin = 4, .end = 8, .is_prefill = false}})
+              .admitted == 1);
+    CHECK(r1->version == v_steady);
+    const std::array<std::int32_t, 6> t6{1, 2, 3, 4, 5, 6};
+    kv.confirm("r1", t6);
+    CHECK(r1->version == v_steady);
+
+    // 确认到 8：发布 Full/SWA 页 1 与 KDA@8，version 自增，confirm_at 推至 12（Full=12, SWA=min(12,12)=12, KDA=16）。
+    const std::array<std::int32_t, 8> t8{1, 2, 3, 4, 5, 6, 7, 8};
+    kv.confirm("r1", t8);
+    CHECK(r1->version > v_steady);
+    CHECK(r1->decode_prepared_until() == 8 && r1->decode_confirm_at() == 12);
+    (void)kv.exchange({}, {}, std::array<std::string, 1>{"r1"});
+
+    // 2) 非 MTP KDA(interval=8) 双槽 COW 轮转水位：轮转前锁在 8，轮转后 restore_from 驱动 confirm_at=8。
+    KVManager kv_cow({
+        .page_size = 4,
+        .cache_namespace = "decode-watermarks-cow",
+        .groups = {CacheGroup::full(), CacheGroup::kda(8, DecodeSnapshotMode::LatestOnly, 4, false)},
+        .pool_sizes = {16, 8},
+        .group_pools = {{0}, {1}},
+    });
+    CHECK(kv_cow.prepare(std::array{
+                             KVManager::StepRequest{.request_id = "r2", .begin = 0, .end = 4, .prompt_tokens = p4, .is_prefill = true}})
+              .admitted == 1);
+    kv_cow.confirm("r2", p4);
+    CHECK(kv_cow.prepare(std::array{KVManager::StepRequest{.request_id = "r2", .begin = 4, .end = 5, .is_prefill = false}})
+              .admitted == 1);
+    const auto* r2 = kv_cow.find_request("r2");
+    CHECK(r2->decode_prepared_until() == 8 && r2->decode_confirm_at() == 8);
+    kv_cow.confirm("r2", t8);
+    CHECK(kv_cow.prepare(std::array{KVManager::StepRequest{.request_id = "r2", .begin = 8, .end = 9, .is_prefill = false}})
+              .admitted == 1);
+    CHECK(!r2->groups[1].restore_from().empty());
+    CHECK(r2->decode_prepared_until() == 12 && r2->decode_confirm_at() == 8);
+    const std::array<std::int32_t, 9> t9{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    kv_cow.confirm("r2", t9);
+    CHECK(r2->groups[1].restore_from().empty());
+    CHECK(r2->decode_prepared_until() == 12 && r2->decode_confirm_at() == 12);
+    (void)kv_cow.exchange({}, {}, std::array<std::string, 1>{"r2"});
+}
+
 }  // namespace
 
 // 从 Scheduler 视角验证请求级分配/确认/复用/裁剪/释放闭环，以及批量租约交接与查询。
@@ -822,4 +896,5 @@ int main() {
     prefix_hits_by_pools_and_allowed_pools_isolation();
     kda_prefill_export_decode_cow_rotation_latest_only_and_full_pool();
     pending_kv_multi_domain_pool_isolation_and_dedup();
+    decode_watermarks_and_request_kv_version_across_groups();
 }

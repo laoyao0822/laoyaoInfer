@@ -76,11 +76,22 @@ void Scheduler::apply_result(StepResult result) {
             in_flight_.mark_draining(item.request_id);
             continue;
         }
+        const bool was_decode = request->state() == RequestState::Decode;
         auto update = request->confirm_computation(item.confirmed_end, item.output_tokens);
         if (!update.accepted) continue;
         if (observer_ && !item.output_tokens.empty()) observer_->on_tokens_generated(item.output_tokens.size());
         const bool is_terminal = request->finish_reason().has_value();
-        if (kv_manager_) confirm_kv(*request, item.confirmed_end, is_terminal);
+        if (kv_manager_) {
+            bool need_confirm = !was_decode || is_terminal;
+            if (!need_confirm) {
+                const auto wm = decode_watermarks_.find(item.request_id);
+                need_confirm = wm == decode_watermarks_.end() || item.confirmed_end >= wm->second.confirm_at;
+            }
+            if (need_confirm) {
+                confirm_kv(*request, item.confirmed_end, is_terminal);
+                if (was_decode && !is_terminal) refresh_decode_watermark(item.request_id);
+            }
+        }
         if (update.output) request_io_.enqueue_output(std::move(*update.output));
         if (is_terminal) in_flight_.mark_draining(item.request_id);
     }
@@ -235,6 +246,7 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
 
     for (const auto& id : released) {
         router_.unbind(id);
+        decode_watermarks_.erase(id);
         pull_done_fallback_.erase(id);
         pending_handoff_tokens_.erase(id);
         if (dispatched_requests_.erase(id) > 0) pending_finished_.push_back(id);
@@ -290,36 +302,89 @@ void Scheduler::admit_domain_batches(StepKind kind, std::span<const std::vector<
         if (by_domain[dp].empty()) continue;
         const auto selected =
             policy_.select_batch(by_domain[dp], {args_.max_batch_size, args_.max_batch_tokens}, is_prefill);
-        std::vector<KVManager::StepRequest> step_reqs;
-        std::vector<std::vector<MultimodalSpan>> step_mm_spans;
-        step_reqs.reserve(selected.size());
-        step_mm_spans.reserve(selected.size());
-        const auto allowed = router_.allowed_pools(dp);
-        for (const auto& item : selected) {
-            const auto& req = item.request.get();
-            KVManager::StepRequest sr{req.input().request_id, item.begin, item.end};
-            sr.is_prefill = is_prefill;
-            if (is_prefill && req.state() == RequestState::Waiting) {
-                sr.prompt_tokens = req.input().prompt_token_ids;
-                sr.allowed_pools = allowed;
-                step_mm_spans.push_back(extract_multimodal_spans(req.input().multimodal_items));
-                sr.mm_spans = step_mm_spans.back();
+        const auto targets = router_.target_pools(dp);
+        if (is_prefill) {
+            std::vector<KVManager::StepRequest> step_reqs;
+            std::vector<std::vector<MultimodalSpan>> step_mm_spans;
+            step_reqs.reserve(selected.size());
+            step_mm_spans.reserve(selected.size());
+            const auto allowed = router_.allowed_pools(dp);
+            for (const auto& item : selected) {
+                const auto& req = item.request.get();
+                KVManager::StepRequest sr{req.input().request_id, item.begin, item.end};
+                sr.is_prefill = true;
+                if (req.state() == RequestState::Waiting) {
+                    sr.prompt_tokens = req.input().prompt_token_ids;
+                    sr.allowed_pools = allowed;
+                    step_mm_spans.push_back(extract_multimodal_spans(req.input().multimodal_items));
+                    sr.mm_spans = step_mm_spans.back();
+                }
+                step_reqs.push_back(std::move(sr));
             }
-            step_reqs.push_back(std::move(sr));
+            const auto prep = kv_manager_->prepare(step_reqs, targets, &promotions);
+            for (std::size_t i = 0; i < prep.admitted; ++i) {
+                const auto& item = selected[i];
+                const auto& req = item.request.get();
+                const auto prompt_size = req.input().prompt_token_ids.size();
+                auto begin = item.begin;
+                if (req.state() == RequestState::Waiting) {
+                    const auto ready = prompt_size == 0 ? 0 : std::min(prep.matched_tokens[i], prompt_size - 1);
+                    admitted_waiting_ready.emplace(req.input().request_id, ready);
+                    begin = ready;
+                }
+                plan.items.push_back({req.input().request_id, begin, item.end, item.end == prompt_size, {dp}});
+            }
+            continue;
         }
-        const auto prep = kv_manager_->prepare(step_reqs, router_.target_pools(dp), &promotions);
-        for (std::size_t i = 0; i < prep.admitted; ++i) {
+
+        // Decode 按页水位快路径：本步与下一步均在已备槽范围内则零 KVManager 交互；
+        // 仅当本步已覆盖而下一步将溢页时，best-effort 提前 1 步预备下一页；本步超界或首步走必选准入。
+        std::vector<KVManager::StepRequest> mandatory_reqs;
+        std::vector<std::size_t> mandatory_indices;
+        std::vector<KVManager::StepRequest> prealloc_reqs;
+        std::vector<bool> admitted_mask(selected.size(), true);
+
+        for (std::size_t i = 0; i < selected.size(); ++i) {
             const auto& item = selected[i];
             const auto& req = item.request.get();
-            const auto prompt_size = req.input().prompt_token_ids.size();
-            auto begin = item.begin;
-            if (is_prefill && req.state() == RequestState::Waiting) {
-                const auto ready = prompt_size == 0 ? 0 : std::min(prep.matched_tokens[i], prompt_size - 1);
-                admitted_waiting_ready.emplace(req.input().request_id, ready);
-                begin = ready;
+            const auto& id = req.input().request_id;
+            const auto wm = decode_watermarks_.find(id);
+            if (wm == decode_watermarks_.end() || item.end > wm->second.prepared_until) {
+                mandatory_reqs.push_back(
+                    KVManager::StepRequest{.request_id = id, .begin = item.begin, .end = item.end, .is_prefill = false});
+                mandatory_indices.push_back(i);
+                continue;
             }
-            const bool sample = !is_prefill || item.end == prompt_size;
-            plan.items.push_back({req.input().request_id, begin, item.end, sample, {dp}});
+            const auto max_end =
+                req.confirmed_kv_tokens() + (req.input().max_new_tokens - req.generated_tokens().size());
+            const auto next_end = std::min(max_end, item.end + decode_step_tokens_);
+            if (next_end > wm->second.prepared_until) {
+                prealloc_reqs.push_back(
+                    KVManager::StepRequest{.request_id = id, .begin = item.begin, .end = next_end, .is_prefill = false});
+            }
+        }
+
+        bool mandatory_oom = false;
+        if (!mandatory_reqs.empty()) {
+            const auto prep = kv_manager_->prepare(mandatory_reqs, targets, &promotions);
+            for (std::size_t k = 0; k < prep.admitted; ++k) {
+                refresh_decode_watermark(mandatory_reqs[k].request_id);
+            }
+            for (std::size_t k = prep.admitted; k < mandatory_reqs.size(); ++k) {
+                admitted_mask[mandatory_indices[k]] = false;
+                mandatory_oom = true;
+            }
+        }
+        if (!prealloc_reqs.empty() && !mandatory_oom) {
+            const auto pre_prep = kv_manager_->prepare(prealloc_reqs, targets, &promotions);
+            for (std::size_t k = 0; k < pre_prep.admitted; ++k) {
+                refresh_decode_watermark(prealloc_reqs[k].request_id);
+            }
+        }
+        for (std::size_t i = 0; i < selected.size(); ++i) {
+            if (!admitted_mask[i]) continue;
+            const auto& item = selected[i];
+            plan.items.push_back({item.request.get().input().request_id, item.begin, item.end, true, {dp}});
         }
     }
 }
@@ -448,6 +513,13 @@ void Scheduler::confirm_kv(const ActiveRequest& request, std::size_t confirmed_e
     inputs.insert(inputs.end(), generated.begin(), generated.begin() + static_cast<std::ptrdiff_t>(extra));
     // 仅当 EOS 未中途截断确认区间时允许 LinearState 走终态工作槽直出，避免将已推进更远的工作槽误发给较早边界。
     kv_manager_->confirm(request.input().request_id, inputs, is_terminal && inputs.size() == confirmed_end);
+}
+
+void Scheduler::refresh_decode_watermark(const std::string& request_id) {
+    if (!kv_manager_) return;
+    if (const auto* kv = kv_manager_->find_request(request_id)) {
+        decode_watermarks_[request_id] = {kv->decode_prepared_until(), kv->decode_confirm_at()};
+    }
 }
 
 SchedulerLoad Scheduler::load() const {

@@ -95,6 +95,22 @@ std::vector<ConfirmedSnapshot> GroupKV::take_confirmed_snapshots(std::size_t pre
     }, state_);
 }
 
+std::size_t GroupKV::decode_prepared_until(std::size_t confirmed_tokens, std::size_t page_size) const {
+    return std::visit([confirmed_tokens, page_size](const auto& state) {
+        return state.decode_prepared_until(confirmed_tokens, page_size);
+    }, state_);
+}
+
+std::size_t GroupKV::decode_confirm_at(std::size_t confirmed_tokens, std::size_t page_size) const {
+    return std::visit([confirmed_tokens, page_size](const auto& state) {
+        return state.decode_confirm_at(confirmed_tokens, page_size);
+    }, state_);
+}
+
+bool GroupKV::has_pending_step_export() const {
+    return std::visit([](const auto& state) { return state.has_pending_step_export(); }, state_);
+}
+
 // 创建要求整个历史前缀连续就绪的缓存组。
 CacheGroup CacheGroup::full() { return CacheGroup{detail::FullGroup{}}; }
 

@@ -117,6 +117,14 @@ public:
         }
         return ready;
     }
+    std::size_t decode_prepared_until(std::size_t, std::size_t page_size) const {
+        if (pages_.empty() || pages_.back().empty()) return 0;
+        return pages_.size() * page_size;
+    }
+    std::size_t decode_confirm_at(std::size_t confirmed_tokens, std::size_t page_size) const {
+        return (confirmed_tokens / page_size + 1) * page_size;
+    }
+    bool has_pending_step_export() const { return false; }
 
 private:
     std::vector<SlotPages> pages_;

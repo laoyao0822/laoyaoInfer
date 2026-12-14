@@ -66,6 +66,7 @@ void KVManager::apply_prefix_resource(RequestKV& req, const PrefixResource& reso
     const auto result = req.groups[resource.group_id].apply_prefix(resource.end, resource.pages, req.page_size());
     if (result.retained) reserver_.acquire_pages(resource.pages);
     if (!result.replaced.empty()) reserver_.release_pages(result.replaced);
+    if (result.retained || !result.replaced.empty()) ++req.version;
 }
 
 namespace {
@@ -116,13 +117,20 @@ void KVManager::sync_pending_ready(RequestKV& req) {
 
 void KVManager::trim_request(RequestKV& req, std::size_t confirmed_tokens) {
     if (confirmed_tokens > req.confirmed_tokens) req.confirmed_tokens = confirmed_tokens;
+    bool changed = false;
     for (std::size_t g = 0; g < req.groups.size(); ++g) {
+        const auto prev_base = req.groups[g].slot_base();
         const auto freed = req.groups[g].trim(req.confirmed_tokens, req.page_size());
-        if (!freed.empty()) reserver_.release_pages(freed);
+        if (!freed.empty()) {
+            reserver_.release_pages(freed);
+            changed = true;
+        }
+        if (req.groups[g].slot_base() != prev_base) changed = true;
         if (req.groups[g].restore_from().empty()) req.transient_pins[g] = PrefixPin{};
         const auto base = req.groups[g].slot_base();
         std::erase_if(req.published_pins[g], [base](const auto& item) { return item.first < base; });
     }
+    if (changed) ++req.version;
 }
 
 void KVManager::release_request(const std::string& request_id) {
@@ -434,6 +442,7 @@ bool KVManager::settle(const Completion& completion) {
         const auto logical_idx =
             prefixes_.groups()[g].publishes_working_slot() ? (segment.end - 1) / req.page_size() : std::size_t{0};
         auto replaced = req.groups[g].install_slot(logical_idx, SlotPages(pages.begin(), pages.end()));
+        ++req.version;
         reserver_.acquire_pages(pages);
         if (!replaced.empty()) reserver_.release_pages(replaced);
         segment.state = PendingKV::State::Ready;
@@ -511,6 +520,7 @@ bool KVManager::prepare_mandatory(RequestKV& req, std::size_t target_tokens, std
 
     if (!promote_slots.empty()) {
         migrator_->commit_promotions(req, promote_slots, *reservation, per_group_pools, *promotions);
+        ++req.version;
     }
     for (std::size_t g = 0; g < group_count; ++g) {
         if (missing_indices[g].empty()) continue;
@@ -526,6 +536,7 @@ bool KVManager::prepare_mandatory(RequestKV& req, std::size_t target_tokens, std
         }
         req.groups[g].fill_missing(req.confirmed_tokens, target_tokens, req.page_size(), allocated);
     }
+    if (total_missing > 0) ++req.version;
     return true;
 }
 
@@ -596,6 +607,7 @@ KVManager::PrepareResult KVManager::prepare(
             if (!reservation) continue;
             req.groups[g].commit_step_extra(begin, item.end, plan,
                                             reserver_.acquire_slot(all_group_pools[g], *reservation));
+            ++req.version;
         }
     }
     return result;
@@ -613,9 +625,12 @@ void KVManager::confirm(const std::string& request_id, std::span<const std::int3
     // 仅在 Decode 跨出已有链长度时增量计算新增整页哈希，避免每步从头重算。
     if (confirmed_inputs.size() / page_size > req.chain.pages().size()) req.chain.extend(confirmed_inputs);
 
+    bool snapshots_changed = false;
     for (std::size_t g = 0; g < req.groups.size(); ++g) {
-        for (auto& snap :
-             req.groups[g].take_confirmed_snapshots(prev_confirmed, confirmed_inputs.size(), page_size, is_terminal)) {
+        auto snaps =
+            req.groups[g].take_confirmed_snapshots(prev_confirmed, confirmed_inputs.size(), page_size, is_terminal);
+        if (!snaps.empty()) snapshots_changed = true;
+        for (auto& snap : snaps) {
             const auto page_idx = snap.end / page_size - 1;
             const PrefixKey key{req.chain.pages()[page_idx], g};
             if (producers_->by_key.contains(key)) {
@@ -642,6 +657,7 @@ void KVManager::confirm(const std::string& request_id, std::span<const std::int3
             }
         }
     }
+    if (snapshots_changed) ++req.version;
     trim_request(req, confirmed_inputs.size());
 }
 

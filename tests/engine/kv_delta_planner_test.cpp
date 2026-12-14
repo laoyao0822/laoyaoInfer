@@ -459,11 +459,21 @@ void kda_checkpoint_export_and_working_slot_rotation_deltas() {
     CHECK(it_clr != d_clr.end());
     const auto& kda_clr = std::get<LinearStateDelta>(it_clr->payload);
     CHECK(!kda_clr.working_slot && !kda_clr.restore_from && kda_clr.clear_restore_from);
-    // 确认 [8, 9) 裁剪 restore_from 后，再排 [10, 11) 不应重复发 KDA 差量。
+    // 确认 [8, 9) 裁剪 restore_from 后，再排 [10, 11) 不应重复发 KDA 差量；
+    // 且后续页内稳态步版本号未变时快路径直接返回空差量，跨新页后版本号自增即精准补发新页。
     kv.confirm("R", seq);
     CHECK(kv.find_request("R")->groups[1].restore_from().empty());
     CHECK(kv.prepare(std::array{KVManager::StepRequest{"R", 10, 11}}).admitted == 1);
     for (const auto& d : planner.diff(0, "R", *kv.find_request("R"), 10, 11)) CHECK(d.local_group_id != 1);
+    const auto v_steady = kv.find_request("R")->version;
+    CHECK(planner.diff(0, "R", *kv.find_request("R"), 11, 12).empty());
+    CHECK(kv.find_request("R")->version == v_steady);
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{"R", 11, 13}}).admitted == 1);
+    CHECK(kv.find_request("R")->version > v_steady);
+    const auto d_new_page = planner.diff(0, "R", *kv.find_request("R"), 11, 12);
+    CHECK(d_new_page.size() == 1 && d_new_page[0].local_group_id == 0 &&
+          std::get<FullSlotDelta>(d_new_page[0].payload).appended_pages.size() == 1);
+    CHECK(planner.diff(0, "R", *kv.find_request("R"), 12, 13).empty());
 }
 
 }  // namespace

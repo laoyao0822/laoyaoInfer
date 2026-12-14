@@ -452,6 +452,90 @@ void mtp_decode_bounded_overlap_swa_lookahead_and_kda_checkpoint() {
     CHECK(kv.capacities()[1].free == 7);  // KDA@8 快照以 pins==0 留存缓存，无任何泄漏
 }
 
+void decode_page_watermark_skip_and_proactive_lookahead_prealloc() {
+    // 1) 页内跳过 prepare/confirm，感知下步溢页时提前 1 步预备下一页，并在页末触发发布与 SWA 裁剪。
+    KVManager kv({
+        .page_size = 4,
+        .cache_namespace = "sched-page-watermark",
+        .groups = {CacheGroup::full(), CacheGroup::swa(4)},
+        .pool_sizes = {8, 8},
+        .group_pools = {{0}, {1}},
+    });
+    RequestIO io;
+    SchedulerArgs args{.max_batch_size = 2, .max_batch_tokens = 8, .chunked_prefill_size = 8, .max_in_flight_steps = 1};
+    Scheduler scheduler(io, args, InstanceRole::Hybrid, &kv);
+
+    CHECK(io.try_submit(make_request("A", {1, 2, 3, 4}, 8, {99}, Stage::Prefill, 0)));
+    const auto p0 = scheduler.step();
+    CHECK(p0 && p0->kind == StepKind::Prefill);
+    scheduler.apply_result({p0->step_id, {{"A", 4, {10}, false}}});
+    const auto* rkv = kv.find_request("A");
+    CHECK(rkv && rkv->confirmed_tokens == 4 && rkv->groups[0].slot_count() == 1 && rkv->groups[1].slot_count() == 1);
+
+    // Decode Step 1 [4, 5)：首步 Decode 走必选准入，分配第 1 页 [4, 8)；回包 5 仍在页内 -> 跳过 confirm_kv。
+    const auto d1 = scheduler.step();
+    CHECK(d1 && d1->kind == StepKind::Decode && d1->items[0] == (ScheduledItem{"A", 4, 5, true}));
+    CHECK(rkv->groups[0].slot_count() == 2 && rkv->groups[1].slot_count() == 2);
+    const auto v_page1 = rkv->version;
+    scheduler.apply_result({d1->step_id, {{"A", 5, {11}, false}}});
+    CHECK(rkv->confirmed_tokens == 4 && rkv->version == v_page1);
+
+    // Decode Step 2 [5, 6) & Step 3 [6, 7)：本步与下步均在页 1 内 -> 零 KVManager 交互。
+    const auto d2 = scheduler.step();
+    CHECK(d2 && d2->items[0] == (ScheduledItem{"A", 5, 6, true}) && rkv->version == v_page1);
+    scheduler.apply_result({d2->step_id, {{"A", 6, {12}, false}}});
+    CHECK(rkv->confirmed_tokens == 4 && rkv->version == v_page1);
+
+    const auto d3 = scheduler.step();
+    CHECK(d3 && d3->items[0] == (ScheduledItem{"A", 6, 7, true}) && rkv->version == v_page1);
+    scheduler.apply_result({d3->step_id, {{"A", 7, {13}, false}}});
+    CHECK(rkv->confirmed_tokens == 4 && rkv->version == v_page1);
+
+    // Decode Step 4 [7, 8)：下步 [8, 9) 将溢页 -> 提前 1 步预备第 2 页 [8, 12)；回包 8 跨整页 -> 触发 confirm 发布并裁剪 SWA 页 0。
+    const auto d4 = scheduler.step();
+    CHECK(d4 && d4->items[0] == (ScheduledItem{"A", 7, 8, true}));
+    CHECK(rkv->groups[0].slot_count() == 3 && rkv->groups[1].slot_count() == 3 && rkv->version > v_page1);
+    scheduler.apply_result({d4->step_id, {{"A", 8, {14}, false}}});
+    CHECK(rkv->confirmed_tokens == 8 && rkv->groups[1].slot_base() == 1 && rkv->groups[1].slot_count() == 2);
+    const std::vector<TokenId> seq8{1, 2, 3, 4, 10, 11, 12, 13};
+    CHECK(kv.search(std::array{KVManager::Request{"q8", seq8}})[0].ready_tokens == 8);
+
+    // Decode Step 5 [8, 9)：第 2 页已在 Step 4 预备好 -> 零 prepare 交互，version 不变；EOS 终态退场释放全部页。
+    const auto v_page2 = rkv->version;
+    const auto d5 = scheduler.step();
+    CHECK(d5 && d5->items[0] == (ScheduledItem{"A", 8, 9, true}) && rkv->version == v_page2);
+    scheduler.apply_result({d5->step_id, {{"A", 9, {99}, false}}});
+    CHECK(!scheduler.step().has_value());
+    CHECK(kv.find_request("A") == nullptr && kv.capacities(/*include_reclaimable=*/true)[0].free == 8);
+
+    // 2) 池满时提前预备为 best-effort：绝不误拒本步仍在已分配页内的请求（零假 OOM）。
+    KVManager tight_kv({
+        .page_size = 4,
+        .cache_namespace = "sched-lookahead-tight",
+        .groups = {CacheGroup::full()},
+        .pool_sizes = {2},
+        .group_pools = {{0}},
+    });
+    RequestIO tight_io;
+    Scheduler tight_sched(tight_io, args, InstanceRole::Hybrid, &tight_kv);
+    CHECK(tight_io.try_submit(make_request("B", {1, 2, 3, 4}, 8, {99}, Stage::Prefill, 0)));
+    const auto bp0 = tight_sched.step();
+    CHECK(bp0.has_value());
+    tight_sched.apply_result({bp0->step_id, {{"B", 4, {10}, false}}});
+    for (std::size_t pos = 4; pos < 7; ++pos) {
+        const auto bd = tight_sched.step();
+        CHECK(bd && bd->items[0] == (ScheduledItem{"B", pos, pos + 1, true}));
+        tight_sched.apply_result({bd->step_id, {{"B", pos + 1, {static_cast<TokenId>(11 + pos - 4)}, false}}});
+    }
+    CHECK(tight_kv.capacities()[0].free == 0);
+    // [7, 8) 本步仍在页 1 内，池已满（无法预备页 2），但本步仍必须正常放行并经 EOS 收尾释放。
+    const auto bd4 = tight_sched.step();
+    CHECK(bd4 && bd4->items[0] == (ScheduledItem{"B", 7, 8, true}));
+    tight_sched.apply_result({bd4->step_id, {{"B", 8, {99}, false}}});
+    CHECK(!tight_sched.step().has_value());
+    CHECK(tight_kv.find_request("B") == nullptr && tight_kv.capacities(/*include_reclaimable=*/true)[0].free == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -465,5 +549,6 @@ int main() {
     hybrid_role_prefill_first_transitions_to_decode_and_batches();
     waiting_delayed_admission_and_hybrid_full_pool_runs_decode();
     mtp_decode_bounded_overlap_swa_lookahead_and_kda_checkpoint();
+    decode_page_watermark_skip_and_proactive_lookahead_prealloc();
     return 0;
 }

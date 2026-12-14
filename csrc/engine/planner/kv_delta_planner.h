@@ -5,6 +5,7 @@
 #include "engine/types/kv_delta.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -44,13 +45,19 @@ private:
         std::size_t synced_ckpt_pos = 0;
     };
 
+    struct RequestCursor {
+        std::uint64_t synced_version = 0;
+        bool needs_step_check = false;
+        std::vector<GroupCursor> groups;
+    };
+
     static std::optional<GroupSlotDelta> diff_group(const RankGroupBinding& binding, const GroupKV& group_kv,
                                                     GroupCursor& cursor, bool is_new, std::size_t step_begin,
                                                     std::size_t step_end);
 
     PoolBindingTable bindings_;
-    // rank -> (request_id -> 按 bindings_.by_rank[rank] 下标对齐的同步游标)。
-    std::vector<std::unordered_map<std::string, std::vector<GroupCursor>>> cursors_;
+    // rank -> (request_id -> 请求级版本号与按 bindings_.by_rank[rank] 下标对齐的同步游标)。
+    std::vector<std::unordered_map<std::string, RequestCursor>> cursors_;
 };
 
 }  // namespace laoyao::infer

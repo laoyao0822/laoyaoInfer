@@ -143,23 +143,34 @@ std::vector<GroupSlotDelta> KvDeltaPlanner::diff(std::size_t rank, const std::st
     auto& rank_cursors = cursors_.at(rank);
     auto it = rank_cursors.find(request_id);
     const bool is_new = it == rank_cursors.end();
+    if (!is_new && it->second.synced_version == kv.version && !it->second.needs_step_check) {
+        return {};
+    }
 
     // 在临时副本上计算游标，确保越界或缺失页抛异常时不破坏已有游标状态。
-    std::vector<GroupCursor> next_cursors = is_new ? std::vector<GroupCursor>(rank_bindings.size()) : it->second;
+    std::vector<GroupCursor> next_cursors =
+        is_new ? std::vector<GroupCursor>(rank_bindings.size()) : it->second.groups;
     std::vector<GroupSlotDelta> deltas;
     deltas.reserve(rank_bindings.size());
+    bool needs_step_check = false;
     for (std::size_t b = 0; b < rank_bindings.size(); ++b) {
         const auto& binding = rank_bindings[b];
         if (!binding.is_primary) continue;
-        if (auto delta = diff_group(binding, kv.groups.at(binding.global_group_id), next_cursors[b], is_new, step_begin,
-                                    step_end)) {
+        const auto& group_kv = kv.groups.at(binding.global_group_id);
+        if (auto delta = diff_group(binding, group_kv, next_cursors[b], is_new, step_begin, step_end)) {
             deltas.push_back(std::move(*delta));
+        }
+        if (binding.kind == CacheGroupKind::LinearState &&
+            (!group_kv.restore_from().empty() || group_kv.has_pending_step_export())) {
+            needs_step_check = true;
         }
     }
     if (is_new) {
-        rank_cursors.emplace(request_id, std::move(next_cursors));
+        rank_cursors.emplace(request_id, RequestCursor{kv.version, needs_step_check, std::move(next_cursors)});
     } else {
-        it->second = std::move(next_cursors);
+        it->second.synced_version = kv.version;
+        it->second.needs_step_check = needs_step_check;
+        it->second.groups = std::move(next_cursors);
     }
     return deltas;
 }

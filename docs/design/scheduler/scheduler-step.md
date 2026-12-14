@@ -33,7 +33,9 @@ GPU 执行第 N 步 forward 期间，控制线程可为第 N+1 步取件和组�
 Scheduler 将本轮可执行请求、单步区间上限和剩余预算交给 `SchedulingPolicy::select_batch()`：[选批策略](scheduling-policy.md)
 
 - **Prefill**：已完成 chunk 的 KV 可供续块使用；续块沿用原收件时间，按剩余 uncached token 预算动态截短。
-- **Decode**：常规解码每条入选请求安排一个 token 位置（Decode 上界按 `confirmed_kv_tokens + (max_new_tokens - generated_tokens.size())` 精确计算，避免首 token 已产出时双步流水线多余预提交）。
+- **Decode**：常规解码每条入选请求安排 `1 + num_speculative_tokens` 上界区间（精确封顶在 `confirmed_kv_tokens + (max_new_tokens - generated_tokens.size())`，避免首 token 已产出时双步流水线多余预提交）。为消除页内高频重复交互，Scheduler 按请求缓存 `RequestKV` 统一汇总的两个标量水位 `{prepared_until, confirm_at}`：
+  - **页内跳过与提前 1 步预备下一页**：本步 `end` 与下一步上界 `next_end = min(max_end, end + decode_step_tokens)` 均未超过 `prepared_until` 时直接跳过 `KVManager::prepare()`；若本步仍在页内但感知到 `next_end > prepared_until`（下步将溢页），本步正常放行并 best-effort 提前 1 步调 `KVManager::prepare(end = next_end)` 预备下一页随本步 `ExecutionPlan` 下发（池满静默跳过、不误拒本步）；仅首步 Decode 或 `end > prepared_until` 走必选准入。
+  - **按页确认**：`apply_result()` 对非终态 Decode 回包仅在 `confirmed_end >= confirm_at`（跨满整页 / SWA 裁剪 / 释放 KDA `restore_from` / KDA 快照边界）或 `is_terminal` 时调一次 `KVManager::confirm()` 并刷新水位，省去页内步的 O(seq_len) token 拷贝与空转。
 - **Hybrid（单机 P+D 混布）**：采用 Prefill-First 分步交替策略——任一 DP 域存在待算 Prefill 候选时优先尝试 `StepKind::Prefill`，若因显存不足导致全部待算 Prefill 均未放行（`admitted == 0`，留在 `WAITING` 排队）且存在在跑 Decode，本步自动转排 `StepKind::Decode` 推进收尾以释放显存，避免在跑 Decode 被排队 Prefill 饿死；正常无待算 Prefill 时将全部在跑 Decode 合批下发 `StepKind::Decode`（直接命中 `CudaGraphPlanner` Full Decode CUDA Graph）。请求完成 Prefill 末块且未触发停止条件时，在下一轮 `retire_and_admit()` 原地经 `ActiveRequest::begin_decode()` 转入 Decode，不触发跨实例交接。
 
 两种 step 都由 Scheduler 通过批量 `KVManager::prepare(..., target_pools)` 向本步目标存储池统一备齐 KV 槽位（已有命中页和已分配页自动沿用，仅补缺口；计算落点与页存储归属解耦，Decode Sparse Offload 当前暂不实现，仅预留冷热分层接口位）；某条请求显存不足时按 FCFS 结束该域本轮放行，未放行的新请求留在 `WAITING` 排队。Engine 读取 `StepPlan` 的计算落点与 `KVManager::find_request()` 的只读页表，按 rank 生成增量打包进 `ExecutionPlan`。

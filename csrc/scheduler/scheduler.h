@@ -62,6 +62,12 @@ private:
     void commit_plan_requests(StepPlan& plan, const std::unordered_map<std::string, std::size_t>& admitted_waiting_ready);
     void settle_migrations(std::span<const TransferResult> results);
     void confirm_kv(const ActiveRequest& request, std::size_t confirmed_end, bool is_terminal);
+    void refresh_decode_watermark(const std::string& request_id);
+
+    struct DecodeKvWatermark {
+        std::size_t prepared_until = 0;
+        std::size_t confirm_at = 0;
+    };
 
     RequestIO& request_io_;
     SchedulerArgs args_;
@@ -75,6 +81,7 @@ private:
     InFlightSteps in_flight_;
     bool enable_watermark_ = false;
     std::size_t decode_step_tokens_ = 1;
+    std::unordered_map<std::string, DecodeKvWatermark> decode_watermarks_;
     std::unordered_set<std::string> dispatched_requests_;
     std::unordered_set<std::string> exported_handoffs_;
     std::unordered_set<std::string> pulling_requests_;

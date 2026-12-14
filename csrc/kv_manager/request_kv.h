@@ -4,7 +4,10 @@
 #include "kv_manager/prefix_manager/block_hash.h"
 #include "kv_manager/types/kv_exchange.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -38,9 +41,28 @@ struct RequestKV {
         return pages;
     }
 
+    [[nodiscard]] std::size_t decode_prepared_until() const {
+        auto limit = std::numeric_limits<std::size_t>::max();
+        const auto ps = page_size();
+        for (const auto& group : groups) {
+            limit = std::min(limit, group.decode_prepared_until(confirmed_tokens, ps));
+        }
+        return limit;
+    }
+
+    [[nodiscard]] std::size_t decode_confirm_at() const {
+        auto next = std::numeric_limits<std::size_t>::max();
+        const auto ps = page_size();
+        for (const auto& group : groups) {
+            next = std::min(next, group.decode_confirm_at(confirmed_tokens, ps));
+        }
+        return next;
+    }
+
     BlockHashChain chain;
     kv::Grant grant{};
     std::size_t confirmed_tokens = 0;
+    std::uint64_t version = 0;
     std::vector<GroupKV> groups;
     // 保护本请求通过 confirm() 刚发布且仍在块表中的槽位，避免存活期间被无意义淘汰；裁剪或退出时自动解除。
     std::vector<std::unordered_map<std::size_t, PrefixPin>> published_pins;

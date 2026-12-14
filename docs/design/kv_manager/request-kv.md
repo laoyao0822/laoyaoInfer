@@ -17,7 +17,7 @@
 
 - **请求侧独立引用**：进入 `RequestKV` 的每份物理页均独立持有 1 份物理引用，裁剪或请求退出时由 `KVManager` 统一归还，不依赖 `PrefixPin` 续命。
 - **流水线安全**：GPU 执行第 `N` 步时，CPU 可为第 `N+1` 步调用 `prepare()` 扩展块表；未确认的窗口页和 KDA 初态快照保持存活，直到 GPU 回报 `confirm()` 推进已确认进度后才裁剪释放。
-- **增量归属 Engine**：`RequestKV` 只维护当前真实块表。各 rank Worker 的块表增量由 Engine 结合本 rank 已下发进度自行计算，不把跨进程同步状态耦合进 `KVManager`。[KV 总体设计](kv-cache.md)
+- **增量归属 Engine 与版本号快路径**：`RequestKV` 只维护当前真实块表及单调递增的变更版本号 `version`（仅在槽位/快照/裁剪实际变化时自增），同时经各组多态聚合出纯标量 Decode 水位 `decode_prepared_until()` / `decode_confirm_at()`，供 `Scheduler` 按页节流交互、`Engine` (`KvDeltaPlanner`) 按版本号 O(1) 跳过未变更请求，不把跨进程或步级同步状态耦合进 `KVManager`。[KV 总体设计](kv-cache.md)
 
 ## 单步闭环
 
