@@ -56,6 +56,9 @@ inline void validate_runtime_topology(const ServerArgs& args) {
             throw std::invalid_argument("engine.enable_hisparse requires parallel.pp_size == 1");
         }
     }
+    if (args.kv_transfer.backend == "fake" && args.role == InstanceRole::Hybrid) {
+        throw std::invalid_argument("kv_transfer.backend='fake' requires role=prefill or role=decode");
+    }
 }
 
 }  // namespace laoyao::infer

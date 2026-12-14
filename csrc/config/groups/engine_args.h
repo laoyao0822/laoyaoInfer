@@ -36,6 +36,7 @@ struct EngineArgs {
     std::size_t cuda_graph_max_bs = 0;                        // 0 表示沿用 scheduler.max_batch_size 自动解析档位。
     std::vector<std::size_t> cuda_graph_capture_sizes = {};   // 显式指定严格递增正整数采集列表（与 cuda_graph_max_bs 互斥）。
     std::string dtype = {};                                   // 留空沿用模型默认精度。
+    std::string load_format = "auto";                         // auto（加载 safetensors）| dummy（仅读 config.json 并在 GPU 随机初始化）。
     std::string kv_cache_dtype = "auto";                      // auto / bf16 / fp8_e4m3 / fp8_ds_mla（主 Attention KV）。
     std::string indexer_kv_dtype = "auto";                    // auto / fp8_e4m3 / mxfp4（DSA Indexer KV）。
     std::string linear_state_dtype = "auto";                  // auto / bf16 / fp32（KDA 等线性状态 ssm_state）。
@@ -90,6 +91,9 @@ inline void validate_engine_args(const EngineArgs& args) {
     }
     if (!args.model_path.empty() && args.num_speculative_tokens > 0 && args.speculative_model_path.empty()) {
         throw std::invalid_argument("engine.speculative_model_path must be set when num_speculative_tokens > 0");
+    }
+    if (args.load_format != "auto" && args.load_format != "dummy") {
+        throw std::invalid_argument("engine.load_format must be auto or dummy");
     }
     if (args.kv_cache_dtype != "auto" && args.kv_cache_dtype != "bf16" && args.kv_cache_dtype != "fp8_e4m3" &&
         args.kv_cache_dtype != "fp8_ds_mla") {

@@ -511,6 +511,7 @@ class KVPoolStore:
         shm_fds: Sequence[int] = (),
         *,
         register_cuda: bool = True,
+        zero_init_hbm: bool = False,
     ) -> KVPoolStore:
         """Allocate all HBM/DRAM pools for group_specs and verify every group received its primary-tier pool."""
         store = cls.allocate(
@@ -519,6 +520,7 @@ class KVPoolStore:
             device,
             shm_fds,
             register_cuda=register_cuda,
+            zero_init_hbm=zero_init_hbm,
         )
         try:
             for gid, g in enumerate(group_specs):
@@ -540,6 +542,7 @@ class KVPoolStore:
         shm_fds: Sequence[int] = (),
         *,
         register_cuda: bool = True,
+        zero_init_hbm: bool = False,
     ) -> KVPoolStore:
         """Allocate all GPU HBM pools and map/pin all shared Host DRAM pools specified in KVInitPlan."""
         fds_list = list(shm_fds)
@@ -564,13 +567,17 @@ class KVPoolStore:
                     )
 
                 if alloc.tier == PoolTier.DEVICE_HBM:
-                    # 0 号物理块永久保留作 padding sink（与 C++ PageId + 1 对齐），仅清零槽 0 避免大显存初始化开销。
+                    # 0 号物理块永久保留作 padding sink（与 C++ PageId + 1 对齐）；常规模式仅清零槽 0，
+                    # Fake Prefill 压测模式（zero_init_hbm=True）一次性清零全池防未初始化 NaN。
                     data = torch.empty(
                         (spec.num_layers, alloc.num_blocks + 1, spec.page_bytes_per_layer),
                         dtype=torch.uint8,
                         device=device,
                     )
-                    data[:, 0, :].zero_()
+                    if zero_init_hbm:
+                        data.zero_()
+                    else:
+                        data[:, 0, :].zero_()
                     pools[pid] = PhysicalKVPool(
                         local_pool_id=pid,
                         tier=PoolTier.DEVICE_HBM,

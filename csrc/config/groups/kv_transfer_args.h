@@ -7,9 +7,9 @@ namespace laoyao::infer {
 
 class Options;
 
-// 跨实例 KV 传输配置：backend 留空时默认关闭（零开销、不建异步传输通道、不加载 NIXL）。
+// 跨实例 KV 传输配置：backend 留空时默认关闭（零开销、不建异步传输通道、不加载 NIXL）；"fake" 启用单边压测用合成交接。
 struct KVTransferArgs {
-    std::string backend = "";            // ""（关闭）| "nixl"
+    std::string backend = "";            // ""（关闭）| "nixl" | "fake"
     std::string direction = "read";      // "read"（RDMA READ）| "write"（RDMA WRITE）
     int export_ttl_ms = 30000;           // 源端导出租约 TTL（毫秒）
     int rpc_timeout_ms = 5000;           // 控制面 gRPC 超时（毫秒）
@@ -20,7 +20,7 @@ struct KVTransferArgs {
 };
 
 inline void validate_kv_transfer_args(const KVTransferArgs& args) {
-    if (!args.backend.empty() && args.backend != "nixl") {
+    if (!args.backend.empty() && args.backend != "nixl" && args.backend != "fake") {
         throw std::invalid_argument("unsupported kv_transfer.backend: " + args.backend);
     }
     if (args.direction != "read" && args.direction != "write") {

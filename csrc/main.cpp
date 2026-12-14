@@ -89,6 +89,8 @@ int main(int argc, char** argv) {
             if (args.engine.indexer_kv_dtype != "auto") std::clog << " idx=" << args.engine.indexer_kv_dtype;
             if (args.engine.linear_state_dtype != "auto") std::clog << " state=" << args.engine.linear_state_dtype;
             if (args.engine.draft_kv_cache_dtype != "auto") std::clog << " draft_kv=" << args.engine.draft_kv_cache_dtype;
+            if (args.engine.load_format != "auto") std::clog << " load_format=" << args.engine.load_format;
+            if (!args.kv_transfer.backend.empty()) std::clog << " kv_transfer=" << args.kv_transfer.backend;
         }
         std::clog << std::endl;
 #if defined(__unix__) || defined(__APPLE__)

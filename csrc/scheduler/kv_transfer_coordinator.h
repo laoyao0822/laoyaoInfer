@@ -32,6 +32,9 @@ class KVTransferCoordinator {
 public:
     virtual ~KVTransferCoordinator() = default;
 
+    // 仅 Fake 传输协调器返回 true：允许 Decode 实例对无 remote_kv 的本地请求合成前缀跳过 Prefill。
+    [[nodiscard]] virtual bool accepts_synthetic_pull() const { return false; }
+
     // 控制线程每轮统一驱动（位于 Engine 收口之后、Scheduler 排班之前）：
     // 处理远端 AcquireSource(prefix)/ReleaseSource、清理 TTL 过期导出并批量结算已完成 Pull。
     virtual bool drive() = 0;

@@ -633,6 +633,10 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
         cfg.command.push_back("--dtype");
         cfg.command.push_back(e.dtype);
     }
+    if (e.load_format != "auto") {
+        cfg.command.push_back("--load-format");
+        cfg.command.push_back(e.load_format);
+    }
     if (e.kv_cache_dtype != "auto") {
         cfg.command.push_back("--kv-cache-dtype");
         cfg.command.push_back(e.kv_cache_dtype);
@@ -649,17 +653,19 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
         cfg.command.push_back("--draft-kv-cache-dtype");
         cfg.command.push_back(e.draft_kv_cache_dtype);
     }
-    if (!args.kv_transfer.backend.empty()) {
+    if (args.kv_transfer.backend == "nixl") {
         cfg.enable_transfer_channel = true;
         cfg.command.push_back("--kv-transfer-backend");
         cfg.command.push_back(args.kv_transfer.backend);
+    } else if (args.kv_transfer.backend == "fake" && args.role == InstanceRole::Decode) {
+        cfg.command.push_back("--zero-init-kv");
     }
     cfg.env = {
         {"PYTHONDONTWRITEBYTECODE", "1"},
         {"MASTER_ADDR", e.master_addr},
         {"MASTER_PORT", std::to_string(e.master_port)},
     };
-    if (!args.kv_transfer.backend.empty()) {
+    if (args.kv_transfer.backend == "nixl") {
         const std::string inst =
             !args.kv_transfer.instance_id.empty()
                 ? args.kv_transfer.instance_id

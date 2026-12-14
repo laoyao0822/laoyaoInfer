@@ -31,6 +31,7 @@ target_link_libraries(laoyao_kv_transfer_proto PUBLIC gRPC::grpc++ protobuf::lib
 install(FILES "${proto_file}" DESTINATION share/laoyaoInfer/proto)
 
 add_library(laoyao_kv_transfer STATIC
+    fake_transfer_coordinator.cpp
     transfer_planner.cpp
     mock_transport.cpp
     wire_convert.cpp

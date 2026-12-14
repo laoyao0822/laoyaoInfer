@@ -43,6 +43,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--enable-cuda-graph", action="store_true")
     parser.add_argument("--cuda-graph-capture-sizes", type=str, default=None)
     parser.add_argument("--dtype", type=str, default=None)
+    parser.add_argument("--load-format", choices=("auto", "dummy"), default="auto")
+    parser.add_argument("--zero-init-kv", action="store_true")
     parser.add_argument("--kv-cache-dtype", type=str, default="auto")
     parser.add_argument("--indexer-kv-dtype", type=str, default="auto")
     parser.add_argument("--linear-state-dtype", type=str, default="auto")
@@ -112,6 +114,8 @@ def main(argv: list[str] | None = None) -> int:
             enable_cuda_graph=args.enable_cuda_graph,
             cuda_graph_capture_sizes=cg_sizes,
             dtype=args.dtype,
+            load_format=args.load_format,
+            zero_init_kv=args.zero_init_kv,
             kv_cache_dtype=args.kv_cache_dtype,
             indexer_kv_dtype=args.indexer_kv_dtype,
             linear_state_dtype=args.linear_state_dtype,

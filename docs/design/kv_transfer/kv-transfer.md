@@ -59,5 +59,9 @@ flowchart LR
   - **Decode 零同步 PD 强一致护栏**：
     - **按需 GPU Event 替代每步全流同步**：Worker 启用跨实例传输时，Decode 步**不执行 `stream.synchronize()`**，仅在步尾非阻塞记录 8 槽环形 `torch.cuda.Event(blocking=True)`（`ModelRunner.record_kv_ready()`）；`TransferWorkerLoop` 仅在实际发起 RDMA 批次前按需调 `wait_kv_ready()` 等待最新 GPU KV 写入落盘；Prefill 步为保障单边 `P→D` / `P→P` `RDMA READ` 可见性保留步尾同步与 CP/TP 屏障；
     - **完成态严格顺序保证**：Decode `D→P` 经 `AsyncOutputSender` 在该步计算与副流全部落盘后才回传 `WorkerOutput` 触发 `KVManager::confirm()` 发布整页；请求结束/取消/Handoff 退场由 `Scheduler` 门禁 `!in_flight_.has_in_flight(id)` 保证全部在途 GPU 步完成后才释放物理页，`KVManager` 保持零 `step_id` 侵入。
+- **单边压测与开发辅助（`--kv-transfer-backend fake`）**：
+  - 由轻量级 `FakeTransferCoordinator` 实现同一 [KVTransferCoordinator](../../../csrc/scheduler/kv_transfer_coordinator.h) 接口，**零请求协议污染、零 gRPC、零 NIXL、零 Worker 传输线程/socket，且零侵入 `KVManager`**，仅允许 `role=prefill` 或 `role=decode`（`role=hybrid` fail-fast）：
+  - **Fake Prefill（`role=decode`）**：无 `remote_kv` 请求按 `max_batch_size * dp_size` 槽位上限经 `DpRouter` 选域后，与真实 `TransferManager` 复用完全同一套 `KVManager::exchange()` + `PendingKV::Target(publish=false)` 契约（跳过远端 RPC 与 RDMA 拷贝），按各组 `required_pages()` 原子预留并原地结算 `[0, prompt_len)` 存活槽（Full/HiSparse 全量页、SWA 仅尾部窗口页、KDA 1 份工作槽；池满留在排队队列随 `drive()` 按目标池 FCFS 背压重试；`publish=false` 绝不发布假前缀），以空 `handoff_tokens` 走真实 Decode 路径生成完整 `max_new_tokens`；Worker 同步启 `--zero-init-kv` 在 `init_kv()` 一次性清零 HBM 物理池与 HiSparse GPU Slab 防止未初始化 NaN。
+  - **Fake Decode（`role=prefill`）**：Prefill 完成后 `export_request()` 立即返回合成 `HandoffMeta` 并入队 `ExportRelease`，下一轮 `retire_and_admit()` 立刻退出 `PromptLast` 释放 `RequestKV`，免去起真实 D 实例或等 TTL。
 
 [设计总览](../README.md) · [PendingKV](../kv_manager/pending-kv.md) · [PrefixPin](../kv_manager/prefix-pin.md) · [Request 生命周期](../scheduler/request/request.md) · [物理 KV 池](../worker/kv-pool.md)

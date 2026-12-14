@@ -2,6 +2,7 @@
 #include "engine/worker_channel/in_process_worker_channel.h"
 #include "engine/worker_channel/ipc_socket.h"
 #include "engine/worker_channel/wire_codec.h"
+#include "kv_transfer/fake_transfer_coordinator.h"
 #include "kv_transfer/ipc_transport_backend.h"
 #include "kv_transfer/mock_transport.h"
 #include "kv_transfer/transfer_planner.h"
@@ -1041,6 +1042,125 @@ void test_transfer_planner_hetero_pcp_to_hisparse_dp() {
     CHECK(mla_cnt == 8 && idx_cnt == 8 && kda_cnt == kN && swa_cnt == 1);
 }
 
+// 11. 验证 FakeTransferCoordinator：Fake Prefill（Decode 跳过 P、SWA 仅尾窗、OOM 背压、零前缀污染）与 Fake Decode（Prefill 导出即释放）。
+void test_fake_transfer_coordinator_prefill_decode_backpressure_and_no_prefix_pollution() {
+    // (a) Fake Prefill：role=decode，page_size=4，Full(6 页) + SWA(window=4, extra=2, 8 页) + KDA(interval=8, 4 槽)。
+    KVManager d_kv({
+        .page_size = 4,
+        .cache_namespace = "fake-decode-ns",
+        .groups = {CacheGroup::full(), CacheGroup::swa(4, /*extra_query_tokens=*/2),
+                   CacheGroup::kda(8, DecodeSnapshotMode::LatestOnly, 4, true)},
+        .pool_sizes = {6, 8, 4},
+        .group_pools = {{0}, {1}, {2}},
+    });
+    int d_wakes = 0;
+    FakeTransferCoordinator d_fake(d_kv, [&] { ++d_wakes; });
+    RequestIO d_io;
+    SchedulerArgs d_args{.max_batch_size = 2, .max_batch_tokens = 16, .chunked_prefill_size = 16, .max_in_flight_steps = 1};
+    Scheduler d_sched(d_io, d_args, InstanceRole::Decode, &d_kv, nullptr, 1, false, &d_fake, 0);
+
+    // 16-token 长 prompt（4 Full 页），无需 remote_kv；同时提交 R1、R2、R3（max_batch_size=2 限流 R3 留在 Waiting，R2 触发池满背压留在 pending_pulls_）。
+    std::vector<TokenId> p16(16);
+    for (std::size_t i = 0; i < 16; ++i) p16[i] = static_cast<TokenId>(10 + i);
+    CHECK(d_io.try_submit(GatewayRequest{.request_id = "R1",
+                                         .prompt_token_ids = p16,
+                                         .max_new_tokens = 5,
+                                         .eos_token_ids = {99},
+                                         .received_at = std::chrono::steady_clock::time_point{0ms}}));
+    CHECK(d_io.try_submit(GatewayRequest{.request_id = "R2",
+                                         .prompt_token_ids = p16,
+                                         .max_new_tokens = 2,
+                                         .eos_token_ids = {99},
+                                         .received_at = std::chrono::steady_clock::time_point{1ms}}));
+    CHECK(d_io.try_submit(GatewayRequest{.request_id = "R3",
+                                         .prompt_token_ids = p16,
+                                         .max_new_tokens = 1,
+                                         .eos_token_ids = {99},
+                                         .received_at = std::chrono::steady_clock::time_point{2ms}}));
+
+    // 第 1 轮：Scheduler 按 max_batch_size=2 仅送入 R1/R2（R3 留 Waiting）；R1 立即放行，R2 因 Full 池余量不足（剩 2 < 4）留在 pending_pulls_。
+    CHECK(!d_sched.step().has_value());
+    CHECK(d_wakes > 0 && d_fake.pending_pull_count() == 1 && !d_sched.domain_of("R3").has_value());
+    const auto* r1_kv = d_kv.find_request("R1");
+    CHECK(r1_kv && r1_kv->confirmed_tokens == 16);
+    CHECK(r1_kv->groups[0].slot_count() == 4);
+    // SWA window=4 @ confirmed=16 -> required_pages=1 -> 仅分尾部第 3 页（而非全量 4 页），首步 Decode 再补 extra 尾槽！
+    CHECK(r1_kv->groups[1].slot_base() == 3 && r1_kv->groups[1].slot_count() == 1);
+    CHECK(r1_kv->groups[2].slot_count() == 1);
+    // publish=false 假前缀绝不污染 PrefixManager。
+    CHECK(d_kv.search(std::array{KVManager::Request{"probe", p16}})[0].ready_tokens == 0);
+
+    // 第 2 轮：R1 正式进入 Decode（从 16 生成全部 5 个 token，无吞首 token），推进跨过页 4 (confirmed=20) 验证 SWA 裁剪且前缀仍 0 命中。
+    std::vector<TokenId> r1_out;
+    for (std::size_t i = 0; i < 5; ++i) {
+        const auto plan = d_sched.step();
+        CHECK(plan && plan->kind == StepKind::Decode && plan->items.size() == 1 && plan->items[0].request_id == "R1");
+        CHECK(plan->items[0].begin == 16 + i && plan->items[0].end == 17 + i);
+        if (i == 0) CHECK(plan->new_requests.size() == 1 && !plan->new_requests[0].initial_decode_token.has_value());
+        const auto tok = static_cast<TokenId>(30 + i);
+        d_sched.apply_result({plan->step_id, {{"R1", 17 + i, {tok}, false}}});
+        for (const auto& out : d_io.take_outputs()) {
+            r1_out.insert(r1_out.end(), out.new_token_ids.begin(), out.new_token_ids.end());
+        }
+    }
+    CHECK(r1_out.size() == 5);
+    CHECK(r1_kv->groups[1].slot_base() == 4);  // confirmed=20 触发 SWA 裁剪页 3
+    CHECK(d_kv.search(std::array{KVManager::Request{"probe2", p16}})[0].ready_tokens == 0);
+
+    // R1 退场先归还全部页，随后同轮按空出的 batch 槽位送入 R3 并立刻放行队首 R2（R3 因余量 2<4 留在 pending_pulls_）。
+    CHECK(!d_sched.step().has_value());
+    CHECK(d_kv.find_request("R1") == nullptr);
+    CHECK(d_sched.domain_of("R3").has_value() && d_fake.pending_pull_count() == 1);
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto plan = d_sched.step();
+        CHECK(plan && plan->kind == StepKind::Decode && plan->items.size() == 1 && plan->items[0].request_id == "R2");
+        d_sched.apply_result({plan->step_id, {{"R2", 17 + i, {static_cast<TokenId>(50 + i)}, false}}});
+    }
+    // R2 退场后 drive() 放行最后一条 R3，完成后全部物理池 100% 归还。
+    CHECK(!d_sched.step().has_value());
+    CHECK(d_kv.find_request("R2") == nullptr);
+    CHECK(d_fake.drive() && d_fake.pending_pull_count() == 0);
+    {
+        const auto plan = d_sched.step();
+        CHECK(plan && plan->kind == StepKind::Decode && plan->items.size() == 1 && plan->items[0].request_id == "R3");
+        d_sched.apply_result({plan->step_id, {{"R3", 17, {60}, false}}});
+    }
+    CHECK(!d_sched.step().has_value());
+    CHECK(d_kv.find_request("R3") == nullptr);
+    const auto final_caps = d_kv.capacities(/*include_reclaimable=*/true);
+    CHECK(final_caps[0].free == 6 && final_caps[1].free == 8 && final_caps[2].free == 4);
+
+    // (b) Fake Decode：role=prefill，Prefill 完成后立刻导出 fake HandoffMeta 并在下一轮立刻退出 PromptLast 释放 KV。
+    KVManager p_kv({
+        .page_size = 4,
+        .cache_namespace = "fake-prefill-ns",
+        .groups = {CacheGroup::full()},
+        .pool_sizes = {4},
+        .group_pools = {{0}},
+    });
+    int p_wakes = 0;
+    FakeTransferCoordinator p_fake(p_kv, [&] { ++p_wakes; });
+    RequestIO p_io;
+    Scheduler p_sched(p_io, d_args, InstanceRole::Prefill, &p_kv, nullptr, 1, false, &p_fake, 0);
+    CHECK(p_io.try_submit(GatewayRequest{.request_id = "P1",
+                                         .prompt_token_ids = {1, 2, 3, 4},
+                                         .max_new_tokens = 4,
+                                         .received_at = std::chrono::steady_clock::time_point{0ms}}));
+    const auto p_plan = p_sched.step();
+    CHECK(p_plan && p_plan->kind == StepKind::Prefill);
+    p_sched.apply_result({p_plan->step_id, {{"P1", 4, {10}, false}}});
+    (void)p_io.take_outputs();
+
+    // 第 1 次空轮：进入 PromptLast 导出合成 HandoffMeta 并登记立即释放。
+    CHECK(!p_sched.step().has_value());
+    const auto handoff_outs = p_io.take_outputs();
+    CHECK(handoff_outs.size() == 1 && handoff_outs[0].handoff_complete && handoff_outs[0].handoff_meta &&
+          handoff_outs[0].handoff_meta->source_address == "fake" && p_wakes > 0);
+    // 第 2 次空轮：消费 released_exports_，立即退出 PromptLast 并释放 RequestKV（满页保留于前缀树、可回收容量满额）。
+    CHECK(!p_sched.step().has_value());
+    CHECK(p_kv.find_request("P1") == nullptr && p_kv.capacities(/*include_reclaimable=*/true)[0].free == 4);
+}
+
 }  // namespace
 
 int main() {
@@ -1054,5 +1174,6 @@ int main() {
     test_e2e_pd_handoff(TransferDirection::RdmaWrite);
     test_e2e_pd_ttl_reclaim_and_fail_fast();
     test_e2e_p2p_dedup_fallback_and_d2p_return();
+    test_fake_transfer_coordinator_prefill_decode_backpressure_and_no_prefix_pollution();
     return 0;
 }

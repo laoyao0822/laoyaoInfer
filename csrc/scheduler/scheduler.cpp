@@ -5,6 +5,7 @@
 #include "scheduler/request/request_io/request_io.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -222,7 +223,11 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
                     released.push_back(id);
                 }
             } else if (kv_manager_) {
-                if (transfer_ && request.input().remote_kv && !pull_done_fallback_.contains(id)) {
+                const bool want_pull =
+                    transfer_ && !pull_done_fallback_.contains(id) &&
+                    (request.input().remote_kv.has_value() ||
+                     (role_ == InstanceRole::Decode && transfer_->accepts_synthetic_pull()));
+                if (want_pull) {
                     if (!pulling_requests_.contains(id)) waiting_pull.push_back(&request);
                 } else if (role_ == InstanceRole::Decode) {
                     // 纯 Decode 实例需提前经 exchange() 核验本地前缀是否已覆盖完整 prompt；
@@ -230,17 +235,6 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
                     waiting_kv.push_back(&request);
                 }
             }
-        }
-    }
-
-    if (transfer_ && kv_manager_ && !waiting_pull.empty()) {
-        for (const auto& entry : router_.route_waiting(std::move(waiting_pull), domain_loads, *kv_manager_)) {
-            const auto& in = entry.request->input();
-            const auto mm_spans = extract_multimodal_spans(in.multimodal_items);
-            transfer_->submit_pull(in.request_id, *in.remote_kv, in.prompt_token_ids,
-                                   router_.allowed_pools(entry.domain_id), router_.target_pools(entry.domain_id),
-                                   mm_spans);
-            pulling_requests_.insert(in.request_id);
         }
     }
 
@@ -270,6 +264,7 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
     const bool plan_watermark =
         enable_watermark_ && allow_watermark && in_flight_.in_flight_migration_count() == 0;
 
+    std::vector<std::shared_ptr<const MigrationLease>> migrations;
     if (kv_manager_ && (!kv_requests.empty() || !released.empty() || plan_watermark)) {
         auto batch = kv_manager_->exchange(kv_requests, {}, released, {}, plan_watermark);
         for (const auto& id : released) (void)active_requests_.erase_finished(id);
@@ -287,10 +282,34 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
                 (void)request->confirm_prefix(matched);
             }
         }
-        return std::move(batch.migrations);
+        migrations = std::move(batch.migrations);
+    } else {
+        for (const auto& id : released) (void)active_requests_.erase_finished(id);
     }
-    for (const auto& id : released) (void)active_requests_.erase_finished(id);
-    return {};
+
+    if (transfer_ && kv_manager_ && !waiting_pull.empty()) {
+        // Synthetic pull（Fake Prefill）无远端 P 端 TTL，按全局 Decode 批槽位上限限流准入，避免突发流量提前占满 KV 池。
+        std::size_t max_pull_candidates = std::numeric_limits<std::size_t>::max();
+        if (role_ == InstanceRole::Decode && transfer_->accepts_synthetic_pull()) {
+            std::size_t occupied = 0;
+            for (const auto& [id, req] : active_requests_) {
+                if (req.state() != RequestState::Waiting || pulling_requests_.contains(id)) ++occupied;
+            }
+            const auto cap = args_.max_batch_size * router_.dp_size();
+            max_pull_candidates = occupied < cap ? cap - occupied : 0;
+        }
+        for (const auto& entry :
+             router_.route_waiting(std::move(waiting_pull), domain_loads, *kv_manager_, max_pull_candidates)) {
+            const auto& in = entry.request->input();
+            const auto mm_spans = extract_multimodal_spans(in.multimodal_items);
+            const RemoteKVHint hint = in.remote_kv.value_or(RemoteKVHint{});
+            transfer_->submit_pull(in.request_id, hint, in.prompt_token_ids,
+                                   router_.allowed_pools(entry.domain_id), router_.target_pools(entry.domain_id),
+                                   mm_spans);
+            pulling_requests_.insert(in.request_id);
+        }
+    }
+    return migrations;
 }
 
 void Scheduler::admit_domain_batches(StepKind kind, std::span<const std::vector<Candidate>> by_domain, StepPlan& plan,

@@ -204,6 +204,14 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
         parse({"infer", "--role=decode", "--enable_hisparse=true", "--hisparse_host_pool_gb=64",
                "--hisparse_hot_tokens_per_req=65536"});
     }));
+
+    // Fake PD（--kv_transfer_backend=fake）与 Dummy Weights（--load_format=dummy）校验与 Fail-Fast
+    const auto fake_d = parse({"infer", "--role=decode", "--kv_transfer_backend=fake", "--load_format=dummy"});
+    CHECK(fake_d.kv_transfer.backend == "fake" && fake_d.engine.load_format == "dummy");
+    const auto fake_p = parse({"infer", "--role=prefill", "--kv_transfer_backend=fake", "--load_format=auto"});
+    CHECK(fake_p.kv_transfer.backend == "fake" && fake_p.engine.load_format == "auto");
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role=hybrid", "--kv_transfer_backend=fake"}); }));
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role=decode", "--load_format=invalid"}); }));
 }
 
 void register_group_fields(const char* config_path) {

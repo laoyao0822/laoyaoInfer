@@ -60,6 +60,9 @@ private:
     bool stop_if_unhealthy();
     bool drive_once();
     void sync_monitor();
+    KVTransferCoordinator* transfer_coordinator() const noexcept {
+        return transfer_manager_ ? static_cast<KVTransferCoordinator*>(transfer_manager_.get()) : fake_transfer_.get();
+    }
 
     struct PendingTransferSpec {
         std::string instance_id;
@@ -79,6 +82,7 @@ private:
     KVManager* kv_manager_ = nullptr;
     std::optional<PendingTransferSpec> pending_transfer_;
     std::unique_ptr<TransferManager> transfer_manager_;
+    std::unique_ptr<KVTransferCoordinator> fake_transfer_;
     bool transfer_service_registered_ = false;
     std::optional<Scheduler> scheduler_;
     std::uint64_t next_cleanup_step_id_ = 1;

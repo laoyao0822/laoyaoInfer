@@ -5,6 +5,7 @@
 #include "engine/planner/ep_meta_planner.h"
 #include "engine/planner/kv_delta_planner.h"
 #include "engine/planner/kv_transfer_planner.h"
+#include "kv_transfer/fake_transfer_coordinator.h"
 #if defined(__unix__) || defined(__APPLE__)
 #include "kv_transfer/ipc_transport_backend.h"
 #include <unistd.h>
@@ -63,9 +64,12 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, KVManager* kv_manager)
     validate_runtime_topology(args_);
     validate_kv_manager_args(args_.kv_manager);
     validate_kv_transfer_args(args_.kv_transfer);
+    if (args_.kv_transfer.backend == "fake" && kv_manager_) {
+        fake_transfer_ = std::make_unique<FakeTransferCoordinator>(*kv_manager_, wakeup_callback());
+    }
     SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
     scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size,
-                       args_.kv_manager.enable_watermark, nullptr, args_.engine.num_speculative_tokens);
+                       args_.kv_manager.enable_watermark, transfer_coordinator(), args_.engine.num_speculative_tokens);
     sync_monitor();
 }
 
@@ -150,6 +154,8 @@ void InstanceRuntime::start_engine() {
             transfer_manager_ = std::make_unique<TransferManager>(
                 *kv_manager_, std::move(peer_info), std::move(spec.transport), wakeup_callback(),
                 std::move(spec.config));
+        } else if (args_.kv_transfer.backend == "fake") {
+            fake_transfer_ = std::make_unique<FakeTransferCoordinator>(*kv_manager_, wakeup_callback());
         } else if (!args_.kv_transfer.backend.empty()) {
 #if defined(__unix__) || defined(__APPLE__)
             auto fds = engine_->take_transfer_fds();
@@ -179,7 +185,7 @@ void InstanceRuntime::start_engine() {
 #endif
         }
         scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size,
-                           args_.kv_manager.enable_watermark, transfer_manager_.get(),
+                           args_.kv_manager.enable_watermark, transfer_coordinator(),
                            args_.engine.num_speculative_tokens);
         sync_monitor();
     }
@@ -237,7 +243,7 @@ bool InstanceRuntime::drive_once() {
     // 固定三阶段顺序：1. Engine 收口 -> 2. TransferManager 统一结算/响应远端 RPC -> 3. Scheduler 排班与新意图。
     bool progressed = drain_engine_results();
     if (stop_if_unhealthy()) return true;
-    if (transfer_manager_ && transfer_manager_->drive()) progressed = true;
+    if (auto* coord = transfer_coordinator(); coord && coord->drive()) progressed = true;
     if (!scheduler_) return progressed;
     if (!engine_) return scheduler_->step(monitor_.domains()).has_value() || progressed;
 

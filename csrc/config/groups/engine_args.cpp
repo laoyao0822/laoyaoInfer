@@ -39,6 +39,7 @@ void register_engine_args(Options& options, EngineArgs& args) {
     options.add_arg("engine", "cuda_graph_max_bs", args.cuda_graph_max_bs);
     options.add_arg("engine", "cuda_graph_capture_sizes", args.cuda_graph_capture_sizes);
     options.add_arg("engine", "dtype", args.dtype);
+    options.add_arg("engine", "load_format", args.load_format);
     options.add_arg("engine", "kv_cache_dtype", args.kv_cache_dtype);
     options.add_arg("engine", "indexer_kv_dtype", args.indexer_kv_dtype);
     options.add_arg("engine", "linear_state_dtype", args.linear_state_dtype);

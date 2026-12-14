@@ -35,6 +35,7 @@ from laoyao_infer.layers.latent_moe import LatentMoE
 from laoyao_infer.layers.sampler import Sampler
 from laoyao_infer.models.registry import build_model, load_model_config, resolve_dtype
 from laoyao_infer.spec_decode import Speculator, create_speculator
+from laoyao_infer.weights.dummy_loader import initialize_dummy_weights
 from laoyao_infer.weights.weight_loader import iter_safetensors_weights
 from laoyao_infer.worker.async_output import AsyncOutputSender
 from laoyao_infer.worker.cuda_graph_runner import (
@@ -68,6 +69,8 @@ class WorkerConfig:
     enable_cuda_graph: bool = False
     cuda_graph_capture_sizes: Optional[Sequence[int]] = None
     dtype: Optional[str] = None
+    load_format: str = "auto"
+    zero_init_kv: bool = False
     kv_cache_dtype: str = "auto"
     indexer_kv_dtype: str = "auto"
     linear_state_dtype: str = "auto"
@@ -101,6 +104,8 @@ class ModelRunner:
             raise ValueError("hisparse_hot_tokens_per_req must be in [0, 32768]")
         if config.role not in ("hybrid", "prefill", "decode"):
             raise ValueError(f"role must be 'hybrid', 'prefill', or 'decode', got {config.role!r}")
+        if config.load_format not in ("auto", "dummy"):
+            raise ValueError(f"load_format must be 'auto' or 'dummy', got {config.load_format!r}")
         if bool(config.speculative_model_path) != (config.num_speculative_tokens > 0):
             raise ValueError(
                 "speculative_model_path and num_speculative_tokens > 0 must both be set or both unset"
@@ -148,10 +153,15 @@ class ModelRunner:
             load_vision=(config.role != "decode"),
         )
         self.model.eval()
-        key_filter = getattr(self.model, "should_load_weight", None)
-        self.model.load_weights(
-            iter_safetensors_weights(config.model_path, key_filter=key_filter, rank=ps.rank, world_size=ps.world_size)
-        )
+        if config.load_format == "dummy":
+            initialize_dummy_weights(self.model)
+        else:
+            key_filter = getattr(self.model, "should_load_weight", None)
+            self.model.load_weights(
+                iter_safetensors_weights(
+                    config.model_path, key_filter=key_filter, rank=ps.rank, world_size=ps.world_size
+                )
+            )
         self.multimodal = MultimodalRuntime(
             vision_tower=getattr(self.model, "vision_tower", None),
             media_placeholder_token_id=getattr(self.model, "media_placeholder_token_id", None),
@@ -184,6 +194,7 @@ class ModelRunner:
                 device=self.device,
                 output_rank=output_rank,
                 draft_kv_cache_dtype=config.draft_kv_cache_dtype,
+                load_format=config.load_format,
             )
             if self.speculator.aux_hidden_layer_ids:
                 setter = getattr(self.model, "set_aux_hidden_layer_ids", None)
@@ -485,7 +496,11 @@ class ModelRunner:
             raise ValueError(f"KVInitPlan page_size ({init_plan.page_size}) != config ({self.config.page_size})")
 
         store = KVPoolStore.allocate_for_groups(
-            init_plan, self._group_pool_specs(init_plan.page_size), self.device, shm_fds
+            init_plan,
+            self._group_pool_specs(init_plan.page_size),
+            self.device,
+            shm_fds,
+            zero_init_hbm=self.config.zero_init_kv,
         )
         cg_runner: Optional[CudaGraphRunner] = None
         try:
@@ -493,6 +508,10 @@ class ModelRunner:
                 backend.init_pools(
                     [store.get(gid) for gid in gids], init_plan.page_size, self.config.max_reqs, self.max_model_len
                 )
+            if self.config.zero_init_kv:
+                for hs in self._hisparse_executors:
+                    if hs._gpu_slab_pool is not None:
+                        hs._gpu_slab_pool.data.zero_()
             if self.speculator is not None:
                 self.speculator.init_post_kv(self.config.max_reqs, self.max_model_len, init_plan.page_size)
             if self.cuda_graph_capture_sizes:

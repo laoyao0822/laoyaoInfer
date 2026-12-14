@@ -151,6 +151,7 @@ def create_speculator(
     device: torch.device,
     output_rank: int,
     draft_kv_cache_dtype: str = "auto",
+    load_format: str = "auto",
 ) -> Speculator:
     from laoyao_infer.spec_decode.dspark_runner import DSparkSpeculator
 
@@ -172,4 +173,5 @@ def create_speculator(
         device=device,
         output_rank=output_rank,
         kv_cache_dtype=kv_dtype,
+        load_format=load_format,
     )

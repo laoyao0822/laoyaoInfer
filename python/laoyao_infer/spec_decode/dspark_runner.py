@@ -15,6 +15,7 @@ from laoyao_infer.spec_decode.base import Speculator, VerifyResult
 from laoyao_infer.spec_decode.config import DSparkConfig
 from laoyao_infer.spec_decode.dspark_backend import DraftSwaAttnBackend
 from laoyao_infer.spec_decode.dspark_model import Qwen3DSparkModel
+from laoyao_infer.weights.dummy_loader import initialize_dummy_weights
 from laoyao_infer.weights.weight_loader import iter_safetensors_weights
 from laoyao_infer.worker.forward_context import StepBatch
 
@@ -38,6 +39,7 @@ class DSparkSpeculator(Speculator):
         device: torch.device,
         output_rank: int,
         kv_cache_dtype: torch.dtype = torch.bfloat16,
+        load_format: str = "auto",
     ) -> None:
         ps = get_parallel_state()
         self.cfg = config
@@ -63,14 +65,19 @@ class DSparkSpeculator(Speculator):
             context_kv_only=self.context_kv_only,
         )
         self.draft_model.eval()
-        self.draft_model.load_weights(
-            iter_safetensors_weights(
-                model_path,
-                key_filter=self.draft_model.should_load_weight,
-                rank=ps.rank,
-                world_size=ps.world_size,
+        if load_format == "dummy":
+            initialize_dummy_weights(self.draft_model)
+        elif load_format == "auto":
+            self.draft_model.load_weights(
+                iter_safetensors_weights(
+                    model_path,
+                    key_filter=self.draft_model.should_load_weight,
+                    rank=ps.rank,
+                    world_size=ps.world_size,
+                )
             )
-        )
+        else:
+            raise ValueError(f"unsupported load_format: {load_format!r}")
 
         self.swa_backend = DraftSwaAttnBackend(
             num_layers=config.num_hidden_layers,
