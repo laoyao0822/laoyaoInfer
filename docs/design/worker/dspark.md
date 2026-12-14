@@ -1,6 +1,6 @@
 # Kimi K3.1 Pro DSpark 专有设计
 
-> **这篇文档讲什么**：在通用 MTP 框架（[mtp.md](mtp.md)）之上，Kimi K3.1 Pro 配套的 **DSpark**（`Qwen3DSparkForCausalLM`，`K = 7`）在模型结构、Target 联动（Block AttnRes 隐态采集、KDA RecoverSSM 副流提交与边界导出、MLA+DSA 统一 Verify）及 Draft 流水线（SWA-2048 GQA + 7 步 Markov Head + Draft Full CUDA Graph）的专有实现。  
+> **这篇文档讲什么**：在通用 MTP 框架（[mtp.md](mtp.md)）之上，Kimi K3.1 Pro 配套的 **DSpark**（`Qwen3DSparkForCausalLM`，`K = 7`）在模型结构、Target 联动（Block AttnRes 隐态采集、KDA RecoverSSM 副流提交与边界导出、MLA+DSA 统一 Verify）及 Draft 流水线（SWA-2048 GQA + 7 步 Markov Head + 统一单图 Decode Full CUDA Graph）的专有实现。  
 > **核心设计**：全路径直调 `laoyaoOps` SM103 AOT 算子（零回退）；Draft 5 层 Causal SWA KV 作为标准 `CacheGroupKind::SWA` 纳入 `KVPoolStore` 与 NIXL `KVTransfer`（原生支持 PD 分离）；Target KDA 状态提交放在副流与 Draft 零同步并行，并将 256 网格边界快照顺路折叠进同一次 `kda_recoverssm_commit` 核内。
 
 ## 模型结构与权重规格（`Kimi-K3.1-Pro-DSpark`）
@@ -80,9 +80,9 @@ flowchart TD
   - 复用 Target 的 `lm_head` 一次算出 `base_logits [B, 7, V]`；
   - 循环 `step = 0..6`，将上一步采出的 token（`step = 0` 时为 `bonus_token`）送入 `laoyao_ops.dspark_markov_sample_step`（单核融合 `markov_w1` gather + `markov_w2` GEMM + `base_logits` 加和 + Murmur3 Gumbel/Greedy Split-V argmax）；
   - 非 Greedy 请求启用 `out_draft_logits` 原地 alias 复用预分配缓冲 `draft_logits [max_reqs, 7, V]`（`max_reqs = 16` 约 35 MiB，`max_reqs = 128` 约 280 MiB），供下一步 `dspark_rejection_sample(mode="logits")` 精确计算接受率，全面支持 Greedy + Temperature + Top-K + Top-P。
-- **Draft Full CUDA Graph**：
-  - Stage 2（5 层 Draft Forward）与 Stage 3（`lm_head` + 7 步 Markov）形状严格固定为 `padded_bs × 7`，按与 Target 相同的 `decode_capture_sizes` 降序捕获为独立 `DraftGraph`（与 Target 共享同一 `graph_pool`，避免翻倍临时显存）；
-  - Stage 1（Context-KV Prefill）也可按固定最大宽度 `padded_bs × 8`（无效位 `slot_mapping = 0`）一并纳入 Draft Full CUDA Graph，实现全步 100% 静态图零 Python launch 气泡。
+- **统一单图 Full CUDA Graph（`CudaGraphRunner`）**：
+  - Full CUDA Graph 模式下不再拆分为独立的 `TargetGraph` + `DraftGraph`，而是由 `CudaGraphRunner` 按 `decode_capture_sizes` 降序捕获**每 bucket 单张统一图**，一并囊括 Stage 0（`prepare_graph_verify_batch` + 后端图内元数据派生）、Stage 1（Target 前向）、Stage 2（`compute_logits` + 统一核内按温度分流的 `dspark_rejection_sample(mode="logits")` + 原地更新 `gpu_seq_len`/`last_sampled_token`/`packed_out` + 图内分叉 `_kda_stream` / HiSparse `_d2h_stream`）及 Stage 3（Context-KV + 5 层 SWA + 共享 `lm_head` + 7 步 Markov + 写回 `draft_tokens`/`draft_logits` + 副流汇合）；
+  - 彻底消除 Target 与 Draft 之间的全部 eager 微算子与 `aux_hidden` / `base_logits` 双份缓冲拷贝，同时单图原生覆盖纯 Greedy、随机采样与混合批量及 `Dummy` 锁步空槽。
 
 ### 3. PD 分离端到端流转
 

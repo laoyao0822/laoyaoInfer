@@ -16,6 +16,7 @@ import torch
 
 from laoyao_infer.distributed.parallel_state import get_parallel_state
 from laoyao_infer.ipc.wire_codec import FullSlotDelta, GroupSlotDelta, PoolTier
+from laoyao_infer.kernels.hisparse_mirror import mirror_decode_rows_uva
 from laoyao_infer.kernels.kv_copy import copy_kv_pages, copy_kv_row_spans
 from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
 from laoyao_infer.worker.forward_context import StepBatch
@@ -41,7 +42,7 @@ class HiSparseDecodeMeta:
     """Per-step decode metadata shared across all MLA+DSA layers (static views under Full CG)."""
 
     tok_req_slots: torch.Tensor                  # int32 [T] (-1 = padding/inactive)
-    valid_tokens: torch.Tensor                   # int32 [1] GPU-side active token count
+    valid_tokens: Optional[torch.Tensor] = None  # int32 [1] optional GPU-side active token count
     out_phys_topk: Optional[torch.Tensor] = None
     out_valid_counts: Optional[torch.Tensor] = None
     out_miss_host: Optional[torch.Tensor] = None
@@ -111,13 +112,16 @@ class HiSparseMlaExecutor:
         self._ev_h2d: Optional[torch.cuda.Event] = None
         self._ev_before_d2h: Optional[torch.cuda.Event] = None
         self._ev_d2h: Optional[torch.cuda.Event] = None
+        self._ev_before_d2h_cg: Optional[torch.cuda.Event] = None
+        self._ev_d2h_cg: Optional[torch.cuda.Event] = None
+        self._d2h_pending = False
+        self._ones_commit: Optional[torch.Tensor] = None
 
         self._prefill_ws_raw: Optional[torch.Tensor] = None
 
         # Static Full CUDA Graph state (populated in init_cuda_graph_state).
         self._cg_q_per_req = 1
         self._cg_tok_req_slots: Optional[torch.Tensor] = None
-        self._cg_valid_tokens: Optional[torch.Tensor] = None
         self._cg_phys_topk: Optional[torch.Tensor] = None
         self._cg_valid_counts: Optional[torch.Tensor] = None
         self._cg_miss_host: Optional[torch.Tensor] = None
@@ -224,7 +228,35 @@ class HiSparseMlaExecutor:
         self._d2h_stream = torch.cuda.Stream(device=dev)
         self._ev_h2d = torch.cuda.Event()
         self._ev_before_d2h = torch.cuda.Event()
-        self._ev_d2h = torch.cuda.Event()
+        self._ev_d2h = torch.cuda.Event(blocking=True)
+        self._ev_before_d2h_cg = torch.cuda.Event()
+        self._ev_d2h_cg = torch.cuda.Event()
+        self._d2h_pending = False
+        self._ones_commit = torch.ones((max_reqs,), dtype=torch.int32, device=dev)
+
+        # 预编译 Triton UVA 镜像内核（槽 0 零写入空跑），避免首步或 CUDA Graph 捕获期间触发 JIT 编译。
+        if get_parallel_state().tp_rank == 0:
+            zero_i32 = torch.zeros((1,), dtype=torch.int32, device=dev)
+            for q_warm in {1, self.decode_tokens_per_req}:
+                mirror_decode_rows_uva(
+                    self._gpu_slab_pool.data,
+                    int(self._host_mla_pool.data.data_ptr()),
+                    num_layers=num_layers,
+                    gpu_layer_stride_bytes=self._gpu_slab_pool.layer_stride_bytes,
+                    gpu_page_stride_bytes=self._gpu_slab_pool.page_bytes_per_layer,
+                    host_layer_stride_bytes=self._host_mla_pool.layer_stride_bytes,
+                    host_page_stride_bytes=self._host_mla_pool.page_bytes_per_layer,
+                    req_slots=zero_i32,
+                    seq_len_before=zero_i32,
+                    commit_lens=zero_i32,
+                    tail_gpu_blocks=self.tail_gpu_blocks,
+                    host_block_table=self.backend.block_table,
+                    q_per_req=q_warm,
+                    page_size=page_size,
+                    row_bytes=row_bytes,
+                    stream=self._d2h_stream,
+                )
+            self._d2h_stream.synchronize()
 
     def release(self) -> None:
         if self._h2d_stream is not None:
@@ -236,6 +268,10 @@ class HiSparseMlaExecutor:
         self._ev_h2d = None
         self._ev_before_d2h = None
         self._ev_d2h = None
+        self._ev_before_d2h_cg = None
+        self._ev_d2h_cg = None
+        self._d2h_pending = False
+        self._ones_commit = None
         self._host_mla_pool = None
         if self._gpu_slab_pool is not None:
             self._gpu_slab_pool.close()
@@ -251,7 +287,6 @@ class HiSparseMlaExecutor:
         self._lru_init_row = None
         self._prefill_ws_raw = None
         self._cg_tok_req_slots = None
-        self._cg_valid_tokens = None
         self._cg_phys_topk = None
         self._cg_valid_counts = None
         self._cg_miss_host = None
@@ -405,7 +440,6 @@ class HiSparseMlaExecutor:
         max_tok = max_bs * q_per_req
         top_k = self.backend.index_topk
         self._cg_tok_req_slots = torch.full((max_tok,), -1, dtype=torch.int32, device=dev)
-        self._cg_valid_tokens = torch.zeros((1,), dtype=torch.int32, device=dev)
         self._cg_phys_topk = torch.full((max_tok, top_k), -1, dtype=torch.int32, device=dev)
         self._cg_valid_counts = torch.zeros((max_tok,), dtype=torch.int32, device=dev)
         self._cg_miss_host = torch.zeros((max_tok, top_k), dtype=torch.int32, device=dev)
@@ -418,7 +452,6 @@ class HiSparseMlaExecutor:
         del static_batch, cg_block_table
         assert (
             self._cg_tok_req_slots is not None
-            and self._cg_valid_tokens is not None
             and self._cg_phys_topk is not None
             and self._cg_valid_counts is not None
             and self._cg_miss_host is not None
@@ -427,10 +460,10 @@ class HiSparseMlaExecutor:
         )
         n_tok = bs * self._cg_q_per_req
         self._cg_tok_req_slots[:n_tok].fill_(-1)
-        self._cg_valid_tokens.zero_()
+        # tok_req_slots == -1 核内直接跳过 padding 行，valid_tokens=None 自动取静态张量行数 bs * q_per_req。
         return HiSparseDecodeMeta(
             tok_req_slots=self._cg_tok_req_slots[:n_tok],
-            valid_tokens=self._cg_valid_tokens,
+            valid_tokens=None,
             out_phys_topk=self._cg_phys_topk[:n_tok],
             out_valid_counts=self._cg_valid_counts[:n_tok],
             out_miss_host=self._cg_miss_host[:n_tok],
@@ -438,20 +471,16 @@ class HiSparseMlaExecutor:
             out_miss_counts=self._cg_miss_counts[:n_tok],
         )
 
-    def prepare_metadata_for_replay(self, bs: int, raw_bs: int, step_batch: Optional[StepBatch]) -> None:
-        assert self._cg_tok_req_slots is not None and self._cg_valid_tokens is not None
+    def derive_graph_metadata(
+        self, bs: int, req_slots_l: torch.Tensor, positions: torch.Tensor
+    ) -> None:
+        """Derive per-step Active Tail bounds and token slot map purely on GPU inside CUDA Graph."""
+        assert self._cg_tok_req_slots is not None
         q = self._cg_q_per_req
         n_tok = bs * q
-        raw_tok = raw_bs * q
-        if raw_bs > 0:
-            assert step_batch is not None
-            req_slots = step_batch.req_slots
-            self._update_tail_min_page(req_slots.long(), step_batch.positions[::q])
-            tok_slots = req_slots if q == 1 else req_slots.repeat_interleave(q)
-            self._cg_tok_req_slots[:raw_tok].copy_(torch.where(tok_slots > 0, tok_slots, -1))
-        if raw_bs < bs:
-            self._cg_tok_req_slots[raw_tok:n_tok].fill_(-1)
-        self._cg_valid_tokens.fill_(raw_tok)
+        self._update_tail_min_page(req_slots_l, positions[::q])
+        tok_slots = req_slots_l if q == 1 else req_slots_l.repeat_interleave(q)
+        self._cg_tok_req_slots[:n_tok].copy_(torch.where(tok_slots > 0, tok_slots, -1).to(torch.int32))
 
     def forward_mla(
         self,
@@ -662,50 +691,116 @@ class HiSparseMlaExecutor:
 
         return backend._run_sparse_mla(q_mla, ws_mla, meta.q_token_to_seq, pf_meta.ws_bt, topk, layer.scale)  # type: ignore[arg-type]
 
-    def mirror_decode_rows_to_host(self, accepted_ranges: Sequence[tuple[int, int, int]]) -> None:
-        """Async D2H-mirror only accepted Decode/MTP rows from Active Tail to HostDRAM and wait completion."""
-        if not accepted_ranges or self._host_mla_pool is None or self._gpu_slab_pool is None:
-            return
-        if get_parallel_state().tp_rank != 0:
-            return
+    @property
+    def d2h_done_event(self) -> Optional[torch.cuda.Event]:
+        return self._ev_d2h if self._d2h_pending else None
 
-        row_spans: list[tuple[int, int, int, int, int]] = []
-        for req_slot, begin, end in accepted_ranges:
-            if end <= begin:
-                continue
-            host_pages = self._req_host_pages[req_slot]
-            tail_gpu = self._tail_gpu_blocks_cpu[req_slot]
-            for p_idx, off, cnt in _iter_page_spans(begin, end, self.page_size):
-                row_spans.append((tail_gpu[p_idx % 3], off, host_pages[p_idx] + 1, off, cnt))
+    def sync_before_decode_step(self) -> None:
+        """GPU-side wait ensuring any prior step's async UVA mirror finished reading Active Tail."""
+        if self._d2h_pending:
+            assert self._ev_d2h is not None
+            torch.cuda.current_stream(self.backend.device).wait_event(self._ev_d2h)
+            self._d2h_pending = False
 
-        if not row_spans:
+    def launch_mirror_decode_uva(
+        self,
+        req_slots: torch.Tensor,
+        seq_len_before: torch.Tensor,
+        commit_lens: Optional[torch.Tensor],
+        *,
+        q_per_req: int,
+        stream: torch.cuda.Stream,
+    ) -> None:
+        """Launch single-kernel GPU->HostDRAM UVA mirror on `stream` (100% CUDA Graph capturable)."""
+        if self._host_mla_pool is None or self._gpu_slab_pool is None or get_parallel_state().tp_rank != 0:
+            return
+        bs = int(req_slots.shape[0])
+        if bs <= 0:
+            return
+        assert self.tail_gpu_blocks is not None and self._ones_commit is not None
+        eff_commit = commit_lens if commit_lens is not None else self._ones_commit[:bs]
+        mirror_decode_rows_uva(
+            self._gpu_slab_pool.data,
+            int(self._host_mla_pool.data.data_ptr()),
+            num_layers=self.backend.num_layers,
+            gpu_layer_stride_bytes=self._gpu_slab_pool.layer_stride_bytes,
+            gpu_page_stride_bytes=self._gpu_slab_pool.page_bytes_per_layer,
+            host_layer_stride_bytes=self._host_mla_pool.layer_stride_bytes,
+            host_page_stride_bytes=self._host_mla_pool.page_bytes_per_layer,
+            req_slots=req_slots,
+            seq_len_before=seq_len_before,
+            commit_lens=eff_commit,
+            tail_gpu_blocks=self.tail_gpu_blocks,
+            host_block_table=self.backend.block_table,
+            q_per_req=q_per_req,
+            page_size=self.page_size,
+            row_bytes=self.backend._mla_row_bytes,
+            stream=stream,
+        )
+
+    def mirror_decode_rows_gpu(
+        self,
+        req_slots: torch.Tensor,
+        seq_len_before: torch.Tensor,
+        commit_lens: Optional[torch.Tensor] = None,
+        *,
+        q_per_req: int = 1,
+        sync: bool = False,
+    ) -> None:
+        """Async GPU-driven UVA mirror of accepted Active Tail rows onto `_d2h_stream` (zero CPU sync)."""
+        if self._host_mla_pool is None or self._gpu_slab_pool is None or get_parallel_state().tp_rank != 0:
+            return
+        if int(req_slots.shape[0]) <= 0:
             return
         assert self._d2h_stream is not None and self._ev_before_d2h is not None and self._ev_d2h is not None
-        dev = self.backend.device
-        dev_id = 0 if dev.index is None else int(dev.index)
-        compute_stream = torch.cuda.current_stream(dev)
+        compute_stream = torch.cuda.current_stream(self.backend.device)
         self._ev_before_d2h.record(compute_stream)
         self._d2h_stream.wait_event(self._ev_before_d2h)
-        copy_kv_row_spans(
-            src_base=int(self._gpu_slab_pool.data.data_ptr()),
-            src_layer_stride=self._gpu_slab_pool.layer_stride_bytes,
-            src_page_bytes=self._gpu_slab_pool.page_bytes_per_layer,
-            src_is_host=False,
-            src_device_id=dev_id,
-            dst_base=int(self._host_mla_pool.data.data_ptr()),
-            dst_layer_stride=self._host_mla_pool.layer_stride_bytes,
-            dst_page_bytes=self._host_mla_pool.page_bytes_per_layer,
-            dst_is_host=True,
-            dst_device_id=0,
-            row_spans=row_spans,
-            row_bytes=self.backend._mla_row_bytes,
-            num_layers=self.backend.num_layers,
+        self.launch_mirror_decode_uva(
+            req_slots,
+            seq_len_before,
+            commit_lens,
+            q_per_req=q_per_req,
             stream=self._d2h_stream,
         )
         self._ev_d2h.record(self._d2h_stream)
-        self._ev_d2h.synchronize()
+        self._d2h_pending = True
+        if sync:
+            self._ev_d2h.synchronize()
+            self._d2h_pending = False
+
+    def fork_mirror_decode_in_graph(
+        self,
+        req_slots: torch.Tensor,
+        seq_len_before: torch.Tensor,
+        commit_lens: Optional[torch.Tensor],
+        *,
+        q_per_req: int,
+    ) -> bool:
+        """Fork `_d2h_stream` inside CUDA Graph capture to mirror accepted Active Tail rows via UVA."""
+        if self._host_mla_pool is None or self._gpu_slab_pool is None or get_parallel_state().tp_rank != 0:
+            return False
+        assert self._d2h_stream is not None and self._ev_before_d2h_cg is not None and self._ev_d2h_cg is not None
+        capture_stream = torch.cuda.current_stream(self.backend.device)
+        self._ev_before_d2h_cg.record(capture_stream)
+        self._d2h_stream.wait_event(self._ev_before_d2h_cg)
+        self.launch_mirror_decode_uva(
+            req_slots,
+            seq_len_before,
+            commit_lens,
+            q_per_req=q_per_req,
+            stream=self._d2h_stream,
+        )
+        self._ev_d2h_cg.record(self._d2h_stream)
+        return True
+
+    def join_mirror_decode_in_graph(self) -> None:
+        """Join forked `_d2h_stream` back onto the capture stream before ending CUDA Graph capture."""
+        assert self._ev_d2h_cg is not None
+        torch.cuda.current_stream(self.backend.device).wait_event(self._ev_d2h_cg)
 
     def sync_host_visible(self) -> None:
-        """Ensure async Prefill D2H copies on `_d2h_stream` have landed in HostDRAM before KVManager::confirm()."""
+        """Ensure async Prefill/Decode D2H copies on `_d2h_stream` have landed in HostDRAM."""
         if get_parallel_state().tp_rank == 0 and self._ev_d2h is not None:
             self._ev_d2h.synchronize()
+            self._d2h_pending = False

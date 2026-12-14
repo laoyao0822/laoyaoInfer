@@ -41,11 +41,10 @@ flowchart TD
         KPB --> TP
     end
 
-    subgraph WK["Python Worker · attention/hisparse_mla.py（100% Full CUDA Graph）"]
-        PRE["Pre-Replay (Eager)\nNIXL 新导入请求: H2D 恢复末 2 页进 Active Tail\n刷新静态 host_block_table / tail_min_page / tail_slot_map"]
-        CG["Full Decode CUDA Graph (24 层 MLA+DSA)\n1. dsa_fused_prologue: 新 MLA->Active Tail, 新 Idx->HBM\n2. Indexer 读 HBM idx_cache -> logical_topk\n3. hisparse_resolve_residency: 判 3页 Tail -> 查/更 LRU Hot\n4. hisparse_gather_compact: 零拷贝 UVA 拉 Miss 到 Hot\n5. sparse_mla_fwd: 单次前向通读 Tail + Hot 同块 Slab"]
-        POST["Post-Replay (Eager, MTP 采样后)\n仅把本步 accepted 的 1..q 行经 cuMemcpyBatchAsync_v2\n异步 D2H 镜像到 HostDRAM"]
-        PRE --> CG --> POST
+    subgraph WK["Python Worker · attention/hisparse_mla.py（100% 统一单图 Full CUDA Graph）"]
+        PRE["Pre-Replay (仅新导入请求)\nNIXL 新导入请求: H2D 恢复末 2 页进 Active Tail\n稳态步零宿主预处理"]
+        CG["统一 Decode Full CUDA Graph\n0. 图内派生 host_block_table / tail_min_page / tail_slot_map\n1. dsa_fused_prologue: 新 MLA->Active Tail, 新 Idx->HBM\n2. Indexer 读 HBM idx_cache -> logical_topk\n3. hisparse_resolve_residency: 判 3页 Tail -> 查/更 LRU Hot\n4. hisparse_gather_compact: 零拷贝 UVA 拉 Miss 到 Hot\n5. sparse_mla_fwd: 单次前向通读 Tail + Hot 同块 Slab\n6. 采样后图内分叉 _d2h_stream: 单核 GPU UVA 镜像 accepted 行到 HostDRAM (∥ Draft)"]
+        PRE --> CG
     end
 
     DP -->|"ExecutionPlan (HostDRAM PageId + HBM PageId)"| PRE
@@ -162,10 +161,8 @@ flowchart TD
 1. **NIXL 导入初始化（首次调度该 `req_slot` 前，Eager）**：
    - 计算 `last_page = (prompt_len - 1) // page_size`、`tail_lo = max(0, last_page - 1)`；
    - 经现有 `copy_kv_pages`（`cuMemcpyBatchAsync_v2`）在 `_h2d_stream` 上仅 H2D 恢复末 `<= 2` 页 `[tail_lo, last_page]` 至 `tail_gpu_blocks[s, p % 3]`（`<= 1.7 MB/req`，`< 20 µs`），并在前向开始前等待该事件。
-2. **Pre-Replay 元数据刷新（Eager，零 Host Sync）**：
-   - 刷新静态 `_cg_idx_slot_mapping` / `_cg_idx_block_table`（HBM `INDEXER_K`）；
-   - 刷新静态 `_cg_host_block_table`（HostDRAM `MLA_KV` 页表）、`_cg_tail_min_page` 与 `_cg_mla_slot_mapping`（按 `tail_gpu_blocks[s, (pos // page_size) % 3] * page_size + pos % page_size` 计算，padding 行填 `-1`）；
-   - 写入 `_cg_valid_tokens[0] = raw_bs * q_per_req`。
+2. **图内元数据派生（100% CUDA Graph 内部，零 Host Sync）**：
+   - `derive_graph_metadata` 在图内直接按静态 `req_slots` 与 `positions` 刷新 `_cg_idx_slot_mapping` / `_cg_idx_block_table`（HBM `INDEXER_K`）、`_cg_block_table`（HostDRAM `MLA_KV`）、`tail_min_page`、`tail_slot_mapping` 与 `_cg_tok_req_slots`（padding 行填 `-1`，`valid_tokens = None` 核内按 `tok_req_slots < 0` 自动跳过）。
 3. **Full Decode CUDA Graph 主体（24 层 MLA+DSA）**：
    - `dsa_fused_prologue`：新 MLA 写入 `gpu_mla_slab[l]`（落入 Active Tail），新 Indexer K 写入 HBM `idx_cache[l]`；
    - `q_proj` + `W_UK` 吸收 + `mla_q_concat_quant` → `q_mla`；
@@ -173,9 +170,9 @@ flowchart TD
    - `laoyao_ops.hisparse_resolve_residency(...)` → 产出 `phys_topk`、`valid_counts` 与紧凑 miss 列表 `(miss_host_rows, miss_gpu_rows, miss_counts)`；
    - `laoyao_ops.hisparse_gather_compact(...)` → 零拷贝 UVA 将缺失行从 `host_mla_cache[l]` 拉入 `gpu_mla_slab[l]`；
    - `laoyao_ops.sparse_mla_fwd(q_mla, gpu_mla_slab[l], phys_topk, valid_counts=valid_counts, ...)` → `mla_value_gate` → `o_proj`。
-4. **Post-Replay 异步 D2H 镜像（Eager，紧接 `dspark_rejection_sample` 之后）**：
-   - 仅将本步确认接收的 `accepted` 行（`1..q_per_req` 个 token，典型 ~70 KB/req）通过 `copy_kv_row_spans`（`cuMemcpyBatchAsync_v2`）在 `_d2h_stream` 镜像到 `host_mla_cache[host_block_table[s, page]]`（TP 共享 `memfd` 下仅 `tp_rank == 0` 写入）；
-   - 在返回 `WorkerOutput`（即 `KVManager::confirm()` 发布新满页至 `PrefixManager` / `TransferManager`）前等待 `_d2h_done_event`（~15–20 µs），保证 HostDRAM 强一致持久化。
+4. **GPU 驱动单核 UVA 异步镜像（`kernels/hisparse_mirror.py`，零 `.tolist()`、零 Host Sync）**：
+   - 紧接 `dspark_rejection_sample` 之后，直接读取设备侧 `req_slots`、`seq_len_before` 与 `commit_lens`，在 `_d2h_stream` 上发射**单次**跨全部 24 层的 GPU UVA 写入核 `mirror_decode_rows_uva`（仅 `tp_rank == 0` 写入共享 `memfd`，核内自动跳过 `q_i >= commit_len` 的被拒草稿行与槽 0 padding）；
+   - 在统一单图 Decode 下直接作为图内分叉流与 Draft 并行并在图尾汇回主流（关键路径零新增延迟，且保证在 `AsyncOutputSender` 发送 `WorkerOutput` / `KVManager::confirm()` 发布新满页前 100% 落盘 HostDRAM）；Eager 路径在 `_d2h_stream` 上异步执行，由 `AsyncOutputSender` 凭 `_ev_d2h` 事件收口并在下步开头做 GPU 侧 `wait_event` 隔离。
 5. **Eager Prefill 兼容路径（`role == hybrid`）**：
    - Prefill 步不占用常驻 Resident 池：24 层共享 1 层临时 GPU 工作区 `ws_mla`，每层由 `_h2d_stream` 拉入历史前缀行 → Prologue 写入本 chunk 新行并经 `_d2h_stream` 与本层 MLA/MoE 计算重叠异步回写 HostDRAM → 同步复制末 2 页至 GPU Active Tail 以无缝转入 Decode → 直接在 `ws_mla` 上调用 `sparse_mla_fwd`。
 

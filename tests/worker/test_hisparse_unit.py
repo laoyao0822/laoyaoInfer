@@ -717,7 +717,13 @@ def test_hisparse_mtp_verify_partial_reject_parity() -> None:
                             torch.tensor([clen], dtype=torch.int32, device=dev),
                         )
                         if enable_hisparse:
-                            runner._hisparse_executors[0].mirror_decode_rows_to_host([(slot, sp, sp + clen)])
+                            runner._hisparse_executors[0].mirror_decode_rows_gpu(
+                                b.req_slots,
+                                torch.tensor([sp], dtype=torch.int32, device=dev),
+                                torch.tensor([clen], dtype=torch.int32, device=dev),
+                                q_per_req=q,
+                                sync=True,
+                            )
                     return out_logits
                 finally:
                     runner.close()

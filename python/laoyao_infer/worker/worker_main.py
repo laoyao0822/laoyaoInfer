@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import sys
 import traceback
@@ -16,10 +17,10 @@ from laoyao_infer.ipc.wire_codec import (
     decode_execution_plan,
     decode_kv_init_plan,
     encode_init_ack,
-    encode_worker_output,
     encode_worker_spec,
 )
 from laoyao_infer.kv_transfer import TransferWorkerLoop, WorkerTransferBackend, create_transfer_backend
+from laoyao_infer.worker.async_output import AsyncOutputSender
 from laoyao_infer.worker.model_runner import ModelRunner, WorkerConfig
 
 
@@ -70,6 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     sock = IpcSocket(ipc_fd)
     ps = None
     runner = None
+    async_sender: AsyncOutputSender | None = None
     transfer_backend: WorkerTransferBackend | None = None
     transfer_loop: TransferWorkerLoop | None = None
     nixl_loaded = False
@@ -118,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
             speculative_model_path=args.speculative_model_path,
             num_speculative_tokens=args.num_speculative_tokens,
         )
-        runner = ModelRunner(cfg, output_rank=output_rank, sync_after_step=bool(args.kv_transfer_backend))
+        runner = ModelRunner(cfg, output_rank=output_rank, kv_transfer_enabled=bool(args.kv_transfer_backend))
 
         # 阶段 1：上报本卡模型缓存组与可用块数。
         spec = runner.probe_worker_spec()
@@ -153,7 +155,12 @@ def main(argv: list[str] | None = None) -> int:
                     agent_metadata=transfer_backend.get_agent_metadata(),
                     pools=reg_pools,
                 )
-                transfer_loop = TransferWorkerLoop(transfer_fd, transfer_backend, device_id=runner.device.index)
+                transfer_loop = TransferWorkerLoop(
+                    transfer_fd,
+                    transfer_backend,
+                    device_id=runner.device.index,
+                    on_before_transfer=runner.wait_kv_ready,
+                )
                 transfer_loop.start()
         except Exception as exc:
             sock.send_frame(encode_init_ack(InitAck(False, str(exc))))
@@ -161,7 +168,12 @@ def main(argv: list[str] | None = None) -> int:
             return exit_code
         sock.send_frame(encode_init_ack(InitAck(True, "", transfer_meta)))
 
-        # 阶段 3：单线程阻塞读帧循环，逐条执行 C++ 下发的 ExecutionPlan。
+        # 冻结初始化期常驻对象（模型权重/KV 池/CUDA Graph），避免稳态 Decode 触发数十 ms 的全量 GC 停顿。
+        async_sender = AsyncOutputSender(sock, runner.device)
+        gc.collect()
+        gc.freeze()
+
+        # 阶段 3：主线程专职解包与发射 GPU Kernel/Graph，D2H 拷贝与 IPC 回传交由 AsyncOutputSender 后台线程重叠执行。
         while True:
             frame = sock.recv_frame()
             if frame is None:
@@ -173,9 +185,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(f"unexpected IPC message type: {msg_type}")
 
             plan = decode_execution_plan(payload)
-            output = runner.execute_plan(plan)
-            if output is not None:
-                sock.send_frame(encode_worker_output(output))
+            runner.execute_plan(plan, async_sender=async_sender)
     except BaseException:
         exit_code = 1
         if nixl_loaded:
@@ -183,6 +193,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             raise
     finally:
+        if async_sender is not None:
+            try:
+                async_sender.close()
+            except BaseException:
+                if exit_code == 0:
+                    raise
         if transfer_loop is not None:
             transfer_loop.close()
         if transfer_backend is not None:

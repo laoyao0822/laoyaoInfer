@@ -55,7 +55,9 @@ flowchart LR
 - **数据面薄接口与 C++/Python 隔离边界**：
   - 复用连续 `Layer-First` [PhysicalKVPool](../worker/kv-pool.md)（每个 HBM / 共享 DRAM 池在 `InitKV` 后仅注册 1 次，由 `InitAck` 回报不透明 `agent_metadata` 与每池 `Layer-First` 几何，C++ 侧零 NIXL/UCX 外部依赖）；
   - 拓扑校验、`Layer-First` 逐层切片展开与连续页合并统一收口在 C++ `TransferPlanner`（按 `(pp, shard_rank)` 与 `shard_size` 统一对齐，支持同构 TP、`tp_shared` 异构 TP、同 `shard_size` 的跨 DP/CP 共享池 1-to-1 直传（如 P(`TP=8/4` 或 `CP=8`) ↔ D(`DP=8, TP=1, kda_tp=8/4`) KDA）、双向异构 `CP>1 ↔ CP=1` PCP 条带页 8→1 / 1→8 并行直拉（含 D 侧 HiSparse `HostDRAM` 主池与 KDA/SWA L2 `HostDRAM` 零回迁直供 `D→P` `PrefixPull`，见 [PCP 设计](../worker/pcp.md) 与 [HiSparse 设计](../worker/hisparse.md)）、源/目标异构 `num_blocks` 与 HBM↔DRAM 跨层，未支持组合 fail-fast）；
-  - C++ `IpcTransportBackend` 经每 rank 独立异步 Unix socket（`LAOYAO_TRANSFER_FD`）向 Python Worker 的专用后台线程（`TransferWorkerLoop`）派发按需 `LoadPeerAgent` 与 `SubmitTransferBatch`，Python 侧按需懒加载可插拔传输后端（当前接入 NVIDIA NIXL UCX，未启用时不 import，全程零侵入 `model.forward()` 与 Full CUDA Graph）。
-- **分期落地**：**Phase T1** 落 C++ 控制面、`PendingKV`/`exchange()` 统一托管扩展、`KVTransferService` 与进程内 Mock 闭环；**Phase T2** 落 `IpcTransportBackend`、Python 侧懒加载 `NixlTransferBackend` + 独立传输线程与多卡真实 NIXL E2E（支持 `RDMA READ` / `RDMA WRITE`、P→D / P→P / D→P、混合 MLA+KDA 及 TP=2）。
+  - C++ `IpcTransportBackend` 经每 rank 独立异步 Unix socket（`LAOYAO_TRANSFER_FD`）向 Python Worker 的专用后台线程（`TransferWorkerLoop`）派发按需 `LoadPeerAgent` 与 `SubmitTransferBatch`，Python 侧按需懒加载可插拔传输后端（当前接入 NVIDIA NIXL UCX，未启用时不 import，全程零侵入 `model.forward()` 与 Full CUDA Graph）；
+  - **Decode 零同步 PD 强一致护栏**：
+    - **按需 GPU Event 替代每步全流同步**：Worker 启用跨实例传输时，Decode 步**不执行 `stream.synchronize()`**，仅在步尾非阻塞记录 8 槽环形 `torch.cuda.Event(blocking=True)`（`ModelRunner.record_kv_ready()`）；`TransferWorkerLoop` 仅在实际发起 RDMA 批次前按需调 `wait_kv_ready()` 等待最新 GPU KV 写入落盘；Prefill 步为保障单边 `P→D` / `P→P` `RDMA READ` 可见性保留步尾同步与 CP/TP 屏障；
+    - **完成态严格顺序保证**：Decode `D→P` 经 `AsyncOutputSender` 在该步计算与副流全部落盘后才回传 `WorkerOutput` 触发 `KVManager::confirm()` 发布整页；请求结束/取消/Handoff 退场由 `Scheduler` 门禁 `!in_flight_.has_in_flight(id)` 保证全部在途 GPU 步完成后才释放物理页，`KVManager` 保持零 `step_id` 侵入。
 
 [设计总览](../README.md) · [PendingKV](../kv_manager/pending-kv.md) · [PrefixPin](../kv_manager/prefix-pin.md) · [Request 生命周期](../scheduler/request/request.md) · [物理 KV 池](../worker/kv-pool.md)

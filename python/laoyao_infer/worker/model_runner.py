@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import threading
 from typing import Any, Optional, Sequence, Union
 
 import laoyao_ops
@@ -35,6 +36,7 @@ from laoyao_infer.layers.sampler import Sampler
 from laoyao_infer.models.registry import build_model, load_model_config, resolve_dtype
 from laoyao_infer.spec_decode import Speculator, create_speculator
 from laoyao_infer.weights.weight_loader import iter_safetensors_weights
+from laoyao_infer.worker.async_output import AsyncOutputSender
 from laoyao_infer.worker.cuda_graph_runner import (
     CudaGraphRunner,
     default_decode_capture_sizes,
@@ -78,7 +80,7 @@ class WorkerConfig:
 class ModelRunner:
     """Executes C++ ExecutionPlans on one GPU rank in Eager or Full Decode CUDA Graph mode."""
 
-    def __init__(self, config: WorkerConfig, output_rank: int = 0, *, sync_after_step: bool = False) -> None:
+    def __init__(self, config: WorkerConfig, output_rank: int = 0, *, kv_transfer_enabled: bool = False) -> None:
         if config.page_size <= 0:
             raise ValueError("page_size must be positive")
         if not (0.0 < config.gpu_memory_utilization <= 1.0):
@@ -108,8 +110,20 @@ class ModelRunner:
         self.config = config
         self.rank = ps.rank
         self.output_rank = output_rank
-        self._sync_after_step = sync_after_step
+        self._kv_transfer_enabled = kv_transfer_enabled
         self.device = torch.device("cuda", torch.cuda.current_device())
+        self._kv_ready_lock = threading.Lock()
+        self._kv_ready_ring: list[torch.cuda.Event] = [torch.cuda.Event(blocking=True) for _ in range(8)]
+        self._kv_ready_idx = 0
+        self._latest_kv_events: tuple[torch.cuda.Event, ...] = ()
+        # 常规纯 Decode 零可分页 H2D 环形锁页缓冲（[3, max_reqs]: req_slots, positions, seq_lens）与静态索引。
+        self._decode_pinned_ring: list[torch.Tensor] = [
+            torch.zeros((3, config.max_reqs), dtype=torch.int32, pin_memory=True) for _ in range(4)
+        ]
+        self._decode_pinned_np = [t.numpy() for t in self._decode_pinned_ring]
+        self._decode_pinned_idx = 0
+        self._decode_cu_seqlens = torch.arange(0, config.max_reqs + 1, dtype=torch.int32, device=self.device)
+        self._decode_logits_idx = torch.arange(0, config.max_reqs, dtype=torch.long, device=self.device)
 
         self.model_config = load_model_config(config.model_path)
         self.dtype = resolve_dtype(self.model_config, config.dtype)
@@ -493,10 +507,12 @@ class ModelRunner:
                     aux_hidden_size=self.speculator.aux_hidden_size if self.speculator is not None else 0,
                     aux_stream=self._aux_stream,
                     aux_events=self._aux_events,
+                    speculator=self.speculator,
+                    request_slots=self.request_slots,
+                    hisparse_executors=self._hisparse_executors,
+                    output_rank=self.output_rank,
                 )
                 cg_runner.capture()
-                if self.speculator is not None:
-                    self.speculator.capture_cuda_graphs(self.cuda_graph_capture_sizes, cg_runner.graph_pool)
         except Exception:
             if self.speculator is not None:
                 self.speculator.close()
@@ -640,16 +656,31 @@ class ModelRunner:
                 sampled_req_slots.append(slot)
                 sampled_positions.append(req.end)
 
-        req_slots_t = torch.tensor(req_slots_cpu, dtype=torch.int32, device=self.device)
-        cu_seqlens_t = torch.tensor(cu_seqlens_cpu, dtype=torch.int32, device=self.device)
-        seq_lens_t = torch.tensor(seq_lens_cpu, dtype=torch.int32, device=self.device)
-        logits_indices_t = torch.tensor(logits_indices_cpu, dtype=torch.long, device=self.device)
-
         if pure_decode:
+            bs = len(items)
+            ring_i = self._decode_pinned_idx
+            self._decode_pinned_idx = (ring_i + 1) & 3
+            arr = self._decode_pinned_np[ring_i]
+            arr[0, :bs] = req_slots_cpu
+            arr[1, :bs] = [req.begin for req, _ in items]
+            arr[2, :bs] = seq_lens_cpu
+            meta_gpu = self._decode_pinned_ring[ring_i][:, :bs].to(self.device, non_blocking=True)
+            req_slots_t = meta_gpu[0]
+            positions = meta_gpu[1]
+            seq_lens_t = meta_gpu[2]
+            cu_seqlens_t = self._decode_cu_seqlens[: bs + 1]
+            logits_indices_t = (
+                self._decode_logits_idx[:bs]
+                if len(logits_indices_cpu) == bs
+                else torch.tensor(logits_indices_cpu, dtype=torch.long, device=self.device)
+            )
             # 纯 Decode 零 H2D：直接从 GPU 原地 last_sampled_token[req_slot] 收集本步输入 token。
             input_ids = self.request_slots.last_sampled_token.index_select(0, req_slots_t.long()).long()
-            positions = torch.tensor([req.begin for req, _ in items], dtype=torch.int32, device=self.device)
         else:
+            req_slots_t = torch.tensor(req_slots_cpu, dtype=torch.int32, device=self.device)
+            cu_seqlens_t = torch.tensor(cu_seqlens_cpu, dtype=torch.int32, device=self.device)
+            seq_lens_t = torch.tensor(seq_lens_cpu, dtype=torch.int32, device=self.device)
+            logits_indices_t = torch.tensor(logits_indices_cpu, dtype=torch.long, device=self.device)
             input_ids_cpu: list[int] = []
             positions_cpu: list[int] = []
             decode_positions: list[int] = []
@@ -705,15 +736,67 @@ class ModelRunner:
             return WorkerOutput(step_id=None, rank=self.rank, items=[], completed_transfers=done_xfers)
         return None
 
+    def _collect_side_events(self) -> list[torch.cuda.Event]:
+        events: list[torch.cuda.Event] = []
+        if self.speculator is not None:
+            ev = self.speculator.side_stream_done_event
+            if ev is not None:
+                events.append(ev)
+        for hs in self._hisparse_executors:
+            ev = hs.d2h_done_event
+            if ev is not None:
+                events.append(ev)
+        return events
+
+    def record_kv_ready(self, extra_events: Sequence[torch.cuda.Event] = ()) -> None:
+        """Record a non-blocking GPU event snapshot for on-demand TransferWorkerLoop synchronization."""
+        if not self._kv_transfer_enabled:
+            return
+        ev = self._kv_ready_ring[self._kv_ready_idx]
+        self._kv_ready_idx = (self._kv_ready_idx + 1) & 7
+        ev.record(torch.cuda.current_stream(self.device))
+        snapshot = (ev, *extra_events) if extra_events else (ev,)
+        with self._kv_ready_lock:
+            self._latest_kv_events = snapshot
+
+    def wait_kv_ready(self) -> None:
+        """Block the calling TransferWorkerLoop thread until the latest recorded GPU KV writes have landed."""
+        with self._kv_ready_lock:
+            events = self._latest_kv_events
+        for ev in events:
+            ev.synchronize()
+
+    def _emit_immediate(
+        self,
+        plan: ExecutionPlan,
+        out_items: list[WorkerItemOutput],
+        done_xfers: list[TransferResult],
+        async_sender: Optional[AsyncOutputSender],
+    ) -> Optional[WorkerOutput]:
+        out = self._build_step_output(plan, out_items, done_xfers)
+        if async_sender is not None:
+            if out is not None:
+                async_sender.enqueue_immediate(out)
+            return None
+        return out
+
     @torch.inference_mode()
-    def execute_plan(self, plan: ExecutionPlan) -> Optional[WorkerOutput]:
-        """Execute one ExecutionPlan step and return WorkerOutput (step_id=None for transfer-only acks)."""
+    def execute_plan(
+        self,
+        plan: ExecutionPlan,
+        *,
+        async_sender: Optional[AsyncOutputSender] = None,
+    ) -> Optional[WorkerOutput]:
+        """Execute one ExecutionPlan step (synchronously or non-blocking via `async_sender`)."""
         if not self._kv_initialized or self._transfer_executor is None:
             raise RuntimeError("init_kv must complete before execute_plan")
 
-        # 0. 若上步有副流异步提交（如 KDA RecoverSSM Commit），先以 GPU Event 同步至主流再动任何槽位或前向。
+        # 0. 若上步有副流异步提交（KDA RecoverSSM Commit / HiSparse UVA Mirror），以 GPU Event 同步至主流（零 CPU 阻塞）。
         if self.speculator is not None:
             self.speculator.sync_before_target_step()
+        if self._hisparse_executors:
+            for hs in self._hisparse_executors:
+                hs.sync_before_decode_step()
 
         # 1. 先释放退场请求槽位（支持同步同名 request_id 重入），随后启动本步双流异步 HBM<->DRAM 搬运。
         if plan.finished_request_ids:
@@ -733,23 +816,25 @@ class ModelRunner:
         xfer_handles = self._transfer_executor.start(plan.transfers, per_layer_h2d=per_layer_h2d)
 
         if plan.kind == ExecutionKind.CLEANUP:
-            return self._build_step_output(plan, [], self._transfer_executor.drain_all())
+            return self._emit_immediate(plan, [], self._transfer_executor.drain_all(), async_sender)
 
-        # 2. Dummy 步走完模型前向以配合多卡集合通信（Graph 锁步下直接回放对应 bucket 且全行 is_padding=True）。
+        # 2. Dummy 步走完模型前向以配合多卡集合通信（统一 MTP 单图下直接回放空槽图，自动包含跨 DP KDA 提交）。
         if plan.kind == ExecutionKind.DUMMY:
             self._wait_h2d_done(xfer_handles)
             if use_graph:
                 assert plan.graph_meta is not None and self.cuda_graph_runner is not None
-                _ = self.cuda_graph_runner.replay(plan.graph_meta.padded_bs, 0, None, ep_meta=plan.ep_meta)
+                if self.cuda_graph_runner.is_unified_mtp:
+                    _ = self.cuda_graph_runner.replay_mtp_decode(
+                        plan.graph_meta.padded_bs, (), ep_meta=plan.ep_meta
+                    )
+                else:
+                    _ = self.cuda_graph_runner.replay(plan.graph_meta.padded_bs, 0, None, ep_meta=plan.ep_meta)
             else:
                 _ = self._run_forward(self._dummy_batch, ep_meta=plan.ep_meta, is_dummy=True)
-            if self.speculator is not None and plan.ep_meta is not None and plan.ep_meta.is_decode:
-                self.speculator.on_dummy_decode_step()
-                if self._sync_after_step:
-                    self.speculator.sync_before_target_step()
-            if self._sync_after_step:
-                torch.cuda.current_stream(self.device).synchronize()
-            return self._build_step_output(plan, [], self._transfer_executor.poll_completed())
+                if self.speculator is not None and plan.ep_meta is not None and plan.ep_meta.is_decode:
+                    self.speculator.on_dummy_decode_step()
+            self.record_kv_ready(self._collect_side_events())
+            return self._emit_immediate(plan, [], self._transfer_executor.poll_completed(), async_sender)
 
         # 3. 登记入场请求、查找驻留槽位并向各 AttentionBackend 应用 KV/State 增量。
         items: list[tuple[Union[NewRequestExec, CachedRequestExec], int]] = []
@@ -780,7 +865,7 @@ class ModelRunner:
                 backend.apply_deltas_for_sub_group(sub_idx, deltas_by_group[gid])
 
         if not items:
-            return self._build_step_output(plan, [], self._transfer_executor.poll_completed())
+            return self._emit_immediate(plan, [], self._transfer_executor.poll_completed(), async_sender)
 
         if self._hisparse_executors:
             is_dec_plan = plan.kind == ExecutionKind.DECODE
@@ -789,7 +874,7 @@ class ModelRunner:
 
         layer_ready_events = xfer_handles.layer_ready_events if xfer_handles is not None else None
 
-        # 4a. 启用 MTP 的 Decode 步：GPU 自治统一 Q=1+K Target Verify -> 拒绝采样 -> 副流状态提交 ∥ Draft。
+        # 4a. 启用 MTP 的 Decode 步：Full Graph 下单次统一图回放覆盖全部 4 阶段（0 步内微算子间隙）；Eager 走常规分段路径。
         if self.speculator is not None and plan.kind == ExecutionKind.DECODE:
             req_slots_cpu: list[int] = []
             seq_lens_upper_cpu: list[int] = []
@@ -808,16 +893,15 @@ class ModelRunner:
                 req_slots_cpu.append(slot)
                 seq_lens_upper_cpu.append(req.end)
 
-            batch = self.speculator.prepare_verify_batch(req_slots_cpu, seq_lens_upper_cpu, self.request_slots)
             if use_graph:
                 assert plan.graph_meta is not None and self.cuda_graph_runner is not None
                 self._wait_h2d_done(xfer_handles)
-                hidden_states = self.cuda_graph_runner.replay(
-                    plan.graph_meta.padded_bs, len(items), batch, ep_meta=plan.ep_meta
+                packed_gpu = self.cuda_graph_runner.replay_mtp_decode(
+                    plan.graph_meta.padded_bs, req_slots_cpu, ep_meta=plan.ep_meta
                 )
-                aux_hidden = self.cuda_graph_runner.last_aux_hidden(len(items))
-                graph_bs: Optional[int] = plan.graph_meta.padded_bs
+                side_events: list[torch.cuda.Event] = []
             else:
+                batch = self.speculator.prepare_verify_batch(req_slots_cpu, seq_lens_upper_cpu, self.request_slots)
                 aux_hidden = (
                     torch.empty(
                         (batch.input_ids.shape[0], self.speculator.aux_hidden_size),
@@ -835,38 +919,50 @@ class ModelRunner:
                     layer_ready_events=layer_ready_events,
                 )
                 self._wait_h2d_done(xfer_handles)
-                graph_bs = None
+                verify_res = self.speculator.verify_and_draft(
+                    batch,
+                    hidden_states,
+                    aux_hidden,
+                    self.request_slots,
+                    output_rank=self.output_rank,
+                )
+                if self._hisparse_executors:
+                    for hs in self._hisparse_executors:
+                        hs.mirror_decode_rows_gpu(
+                            batch.req_slots,
+                            verify_res.seq_len_before,
+                            verify_res.commit_lens,
+                            q_per_req=self.decode_tokens_per_req,
+                            sync=(async_sender is None),
+                        )
+                side_events = self._collect_side_events()
+                packed_gpu = torch.cat(
+                    (
+                        verify_res.confirmed_ends.unsqueeze(1),
+                        verify_res.commit_lens.unsqueeze(1),
+                        verify_res.accepted_tokens,
+                    ),
+                    dim=1,
+                )
 
-            verify_res = self.speculator.verify_and_draft(
-                batch,
-                hidden_states,
-                aux_hidden,
-                self.request_slots,
-                graph_bs=graph_bs,
-                output_rank=self.output_rank,
-            )
-            if self._sync_after_step:
-                self.speculator.sync_before_target_step()
-                if self.rank != self.output_rank:
-                    torch.cuda.current_stream(self.device).synchronize()
+            self.record_kv_ready(side_events)
+            done_xfers = self._transfer_executor.poll_completed()
             if self.rank != self.output_rank:
-                return self._build_step_output(plan, [], self._transfer_executor.poll_completed())
+                return self._emit_immediate(plan, [], done_xfers, async_sender)
 
-            packed_out = torch.cat(
-                (
-                    verify_res.confirmed_ends.unsqueeze(1),
-                    verify_res.commit_lens.unsqueeze(1),
-                    verify_res.accepted_tokens,
-                ),
-                dim=1,
-            ).tolist()
-            if self._hisparse_executors:
-                accepted_ranges = [
-                    (slot, int(row[0]) - int(row[1]), int(row[0]))
-                    for (_req, slot), row in zip(items, packed_out)
-                ]
-                for hs in self._hisparse_executors:
-                    hs.mirror_decode_rows_to_host(accepted_ranges)
+            if async_sender is not None:
+                async_sender.enqueue_mtp_decode(
+                    plan.step_id,
+                    self.rank,
+                    [req.request_id for req, _ in items],
+                    packed_gpu,
+                    done_xfers,
+                    compute_stream=torch.cuda.current_stream(self.device),
+                    extra_wait_events=side_events,
+                )
+                return None
+
+            packed_out = packed_gpu.tolist()
             out_items = [
                 WorkerItemOutput(
                     request_id=req.request_id,
@@ -876,7 +972,7 @@ class ModelRunner:
                 )
                 for (req, _slot), row in zip(items, packed_out)
             ]
-            return self._build_step_output(plan, out_items, self._transfer_executor.poll_completed())
+            return self._build_step_output(plan, out_items, done_xfers)
 
         # 4b. 常规路径（非 MTP 全流程 & MTP 的 Prefill 步）：按控制面决策走 Full CUDA Graph 回放、PCP 或常规 Eager 前向。
         batch, sampled_req_slots, sampled_positions = self._build_step_batch(items)
@@ -993,26 +1089,49 @@ class ModelRunner:
                     selected_indices=spec_ctx_sel,
                 )
 
-        # 6. HiSparse 持久化镜像（Decode 仅 D2H 接收行，Prefill 确保已落盘）及跨实例 RDMA 可见性同步。
+        # 6. HiSparse 持久化镜像（Decode 走 GPU UVA 零同步镜像，Prefill 确保已落盘）及 PD Prefill 单边 RDMA 可见性。
         if self._hisparse_executors:
             if batch.is_decode:
-                accepted_ranges = [(slot, req.begin, req.end) for req, slot in items]
                 for hs in self._hisparse_executors:
-                    hs.mirror_decode_rows_to_host(accepted_ranges)
+                    hs.mirror_decode_rows_gpu(
+                        batch.req_slots,
+                        batch.positions,
+                        q_per_req=1,
+                        sync=(async_sender is None),
+                    )
             else:
                 for hs in self._hisparse_executors:
                     hs.sync_host_visible()
 
-        if self._sync_after_step:
+        if self._kv_transfer_enabled and not batch.is_decode:
+            # Prefill 步可能立刻经单边 RDMA READ 导出给远端 Decode/Prefill，确保所有参与 rank 的 KV 写入已落盘。
+            torch.cuda.current_stream(self.device).synchronize()
+            ps = get_parallel_state()
             if pcp_layout is not None:
-                torch.cuda.current_stream(self.device).synchronize()
-                dist.barrier(group=get_parallel_state().cp_group)
-            elif self.rank != self.output_rank or sampled_tokens_gpu is None:
-                torch.cuda.current_stream(self.device).synchronize()
+                dist.barrier(group=ps.cp_group)
+            elif ps.tp_size > 1:
+                dist.barrier(group=ps.tp_group)
 
-        # 7. output_rank 完成小张量 D2H 后顺路 poll 已完成搬运；非 output_rank 零同步仅回传已落盘搬运。
+        side_events = self._collect_side_events()
+        self.record_kv_ready(side_events)
+        done_xfers = self._transfer_executor.poll_completed()
+
+        # 7. output_rank 异步回传小张量输出；非 output_rank 零同步仅回传已落盘搬运。
         if self.rank != self.output_rank:
-            return self._build_step_output(plan, [], self._transfer_executor.poll_completed())
+            return self._emit_immediate(plan, [], done_xfers, async_sender)
+
+        if async_sender is not None:
+            items_meta = [(req.request_id, req.end, req.sample) for req, _ in items]
+            async_sender.enqueue_regular_step(
+                plan.step_id,
+                self.rank,
+                items_meta,
+                sampled_tokens_gpu,
+                done_xfers,
+                compute_stream=torch.cuda.current_stream(self.device),
+                extra_wait_events=side_events,
+            )
+            return None
 
         tokens_cpu = sampled_tokens_gpu.tolist() if sampled_tokens_gpu is not None else []
         out_items: list[WorkerItemOutput] = []
@@ -1031,4 +1150,4 @@ class ModelRunner:
                     failed=False,
                 )
             )
-        return self._build_step_output(plan, out_items, self._transfer_executor.poll_completed())
+        return self._build_step_output(plan, out_items, done_xfers)

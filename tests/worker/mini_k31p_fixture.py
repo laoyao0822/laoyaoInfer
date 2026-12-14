@@ -258,6 +258,100 @@ def save_mini_k31p_checkpoint(dirpath: Path, cfg: dict[str, Any], weights: dict[
     _write_safetensors(dirpath / "model.safetensors", weights)
 
 
+def build_mini_dspark_checkpoint(
+    target_cfg: dict[str, Any],
+    *,
+    block_size: int = 7,
+    seed: int = 2027,
+) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+    """Build a synthetic Mini-DSpark checkpoint matching Kimi-K3.1-Pro-DSpark schema verbatim."""
+    text_cfg = target_cfg.get("text_config", target_cfg)
+    h = int(text_cfg["hidden_size"])
+    vocab = int(text_cfg["vocab_size"])
+    num_layers = 2
+    inter = h
+    num_heads = 4
+    num_kv_heads = 2
+    head_dim = 64
+    markov_rank = 32
+    aux_ids = [2, 4]
+
+    cfg: dict[str, Any] = {
+        "architectures": ["DSparkDraftModel"],
+        "aux_hidden_state_layer_ids": aux_ids,
+        "block_size": block_size,
+        "draft_vocab_size": vocab,
+        "dtype": "bfloat16",
+        "enable_confidence_head": True,
+        "full_attention_causal": True,
+        "markov_head_type": "vanilla",
+        "markov_rank": markov_rank,
+        "mask_token_id": vocab - 1,
+        "sample_from_anchor": True,
+        "sliding_window_non_causal": False,
+        "speculators_model_type": "dspark",
+        "target_hidden_size": h,
+        "tie_word_embeddings": False,
+        "transformer_layer_config": {
+            "attention_bias": False,
+            "head_dim": head_dim,
+            "hidden_act": "silu",
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "layer_types": ["sliding_attention"] * num_layers,
+            "max_position_embeddings": 512,
+            "model_type": "qwen3",
+            "num_attention_heads": num_heads,
+            "num_hidden_layers": num_layers,
+            "num_key_value_heads": num_kv_heads,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+            "sliding_window": 128,
+            "tie_word_embeddings": False,
+            "use_sliding_window": True,
+            "vocab_size": vocab,
+        },
+    }
+
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    def rand_w(shape: tuple[int, ...], scale: float = 0.05) -> torch.Tensor:
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * scale).to(torch.bfloat16)
+
+    def ones_w(dim: int) -> torch.Tensor:
+        return (0.9 + 0.2 * torch.rand((dim,), generator=gen, dtype=torch.float32)).to(torch.bfloat16)
+
+    w: dict[str, torch.Tensor] = {
+        "fc.weight": rand_w((h, len(aux_ids) * h)),
+        "hidden_norm.weight": ones_w(h),
+        "norm.weight": ones_w(h),
+        "markov_head.markov_w1.weight": rand_w((vocab, markov_rank), 0.04),
+        "markov_head.markov_w2.weight": rand_w((vocab, markov_rank), 0.04),
+        "confidence_head.proj.weight": rand_w((1, h + markov_rank), 0.02),
+        "confidence_head.proj.bias": rand_w((1,), 0.02),
+    }
+    for l_idx in range(num_layers):
+        p = f"layers.{l_idx}"
+        w[f"{p}.input_layernorm.weight"] = ones_w(h)
+        w[f"{p}.post_attention_layernorm.weight"] = ones_w(h)
+        w[f"{p}.self_attn.q_proj.weight"] = rand_w((num_heads * head_dim, h))
+        w[f"{p}.self_attn.k_proj.weight"] = rand_w((num_kv_heads * head_dim, h))
+        w[f"{p}.self_attn.v_proj.weight"] = rand_w((num_kv_heads * head_dim, h))
+        w[f"{p}.self_attn.o_proj.weight"] = rand_w((h, num_heads * head_dim))
+        w[f"{p}.self_attn.q_norm.weight"] = ones_w(head_dim)
+        w[f"{p}.self_attn.k_norm.weight"] = ones_w(head_dim)
+        w[f"{p}.mlp.gate_proj.weight"] = rand_w((inter, h))
+        w[f"{p}.mlp.up_proj.weight"] = rand_w((inter, h))
+        w[f"{p}.mlp.down_proj.weight"] = rand_w((h, inter))
+    return cfg, w
+
+
+def save_mini_dspark_checkpoint(ckpt_dir: Path, cfg: dict[str, Any], weights: dict[str, torch.Tensor]) -> None:
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    _write_safetensors(ckpt_dir / "model.safetensors", weights)
+
+
 @torch.inference_mode()
 def reference_mini_k31p_logits(
     full_cfg: dict[str, Any],

@@ -591,59 +591,62 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             cg_bs=bs,
         )
 
-    def prepare_metadata_for_replay(self, bs: int, raw_bs: int, step_batch: Optional[StepBatch]) -> None:
+    def prepare_replay_host_state(self, bs: int, req_slots_cpu: Sequence[int]) -> None:
+        if self.cross_dp and self.max_decode_q > 1:
+            self._last_verify_bs_ep = bs
+        if not self._pending_restore_slots or not req_slots_cpu:
+            return
+        if self.max_decode_q > 1:
+            if not self.cross_dp:
+                self._ensure_decode_restored(req_slots_cpu)
+            else:
+                for s in req_slots_cpu:
+                    self._pending_restore_slots.discard(s)
+
+    def derive_graph_metadata(self, bs: int, static_batch: StepBatch) -> None:
+        """Derive KDA state indices purely on GPU inside CUDA Graph capture."""
+        req_slots_l = static_batch.req_slots.long()
         if not self.cross_dp:
-            if raw_bs > 0:
-                assert step_batch is not None
-                req_slots = step_batch.req_slots.long()
-                if self.max_decode_q > 1:
-                    self._ensure_decode_restored(step_batch.req_slots_cpu)
-                    torch.index_select(self.working_slot, 0, req_slots, out=self._cg_out_state[:raw_bs])
-                else:
-                    out_dst = self._cg_out_state[:raw_bs]
-                    torch.index_select(self.working_slot, 0, req_slots, out=out_dst)
-                    restore = self.restore_from.index_select(0, req_slots)
-                    in_idx = torch.where(restore > 0, restore, out_dst)
-                    has_init = ((restore > 0) | (step_batch.positions > 0)) & (in_idx > 0)
-                    self._cg_in_state[:raw_bs].copy_(in_idx)
-                    self._cg_has_init[:raw_bs].copy_(has_init)
-            if raw_bs < bs:
-                self._cg_in_state[raw_bs:bs].zero_()
-                self._cg_out_state[raw_bs:bs].zero_()
-                self._cg_has_init[raw_bs:bs].zero_()
+            if self.max_decode_q > 1:
+                torch.index_select(self.working_slot, 0, req_slots_l, out=self._cg_out_state[:bs])
+            else:
+                out_dst = self._cg_out_state[:bs]
+                torch.index_select(self.working_slot, 0, req_slots_l, out=out_dst)
+                restore = self.restore_from.index_select(0, req_slots_l)
+                in_idx = torch.where(restore > 0, restore, out_dst)
+                has_init = ((restore > 0) | (static_batch.positions > 0)) & (in_idx > 0)
+                self._cg_in_state[:bs].copy_(in_idx)
+                self._cg_has_init[:bs].copy_(has_init)
             return
 
         ps = get_parallel_state()
         if self.max_decode_q > 1:
-            self._last_verify_bs_ep = bs
-            if raw_bs > 0:
-                assert step_batch is not None
-                req_slots = step_batch.req_slots.long()
-                self._cg_local_meta[:raw_bs, 0].copy_(self.working_slot.index_select(0, req_slots))
-                if self._pending_restore_slots:
-                    self._cg_local_meta[:raw_bs, 1].copy_(self._pop_restore_slots(req_slots, step_batch.req_slots_cpu))
-                else:
-                    self._cg_local_meta[:raw_bs, 1].zero_()
-            if raw_bs < bs:
-                self._cg_local_meta[raw_bs:bs].zero_()
+            self._cg_local_meta[:bs, 0].copy_(self.working_slot.index_select(0, req_slots_l))
+            self._cg_local_meta[:bs, 1].copy_(self.restore_from.index_select(0, req_slots_l))
+            self._cg_local_meta[:bs, 2:].zero_()
             return
 
         t_ep = (bs + ps.tp_size - 1) // ps.tp_size
         lo = ps.tp_rank * t_ep
-        hi = min(lo + t_ep, raw_bs)
+        hi = min(lo + t_ep, bs)
         valid = max(0, hi - lo)
         if valid > 0:
-            assert step_batch is not None
-            req_slots = step_batch.req_slots[lo:hi].long()
-            out_idx = self.working_slot.index_select(0, req_slots)
-            restore = self.restore_from.index_select(0, req_slots)
+            sub_slots = req_slots_l[lo:hi]
+            out_idx = self.working_slot.index_select(0, sub_slots)
+            restore = self.restore_from.index_select(0, sub_slots)
             in_idx = torch.where(restore > 0, restore, out_idx)
-            has_init = (((restore > 0) | (step_batch.positions[lo:hi] > 0)) & (in_idx > 0)).to(torch.int32)
+            has_init = (((restore > 0) | (static_batch.positions[lo:hi] > 0)) & (in_idx > 0)).to(torch.int32)
             self._cg_local_meta[:valid, 0].copy_(in_idx)
             self._cg_local_meta[:valid, 1].copy_(out_idx)
             self._cg_local_meta[:valid, 2].copy_(has_init)
+            self._cg_local_meta[:valid, 3].zero_()
         if valid < t_ep:
             self._cg_local_meta[valid:t_ep].zero_()
+
+    def post_graph_target(self, static_batch: StepBatch) -> None:
+        if self.cross_dp and self.max_decode_q > 1:
+            # Layer 0 已完成跨 DP kda_state_copy，核内清零一次性 restore_from 避免下步重复拷贝。
+            self.restore_from.index_fill_(0, static_batch.req_slots.long(), 0)
 
     def sync_cross_dp_metadata(self, meta: KdaMetadata, ctx: ForwardContext, t_dp: int) -> None:
         """Synchronize cross-DP KDA metadata once at Layer 0 for all 69 layers (Eager & Full CUDA Graph)."""
@@ -827,6 +830,9 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         req_slots: torch.Tensor,
         seq_len_before: torch.Tensor,
         commit_lens: torch.Tensor,
+        *,
+        in_graph: bool = False,
+        graph_bs: Optional[int] = None,
     ) -> None:
         """Single-launch multi-layer RecoverSSM commit with GPU-computed boundary checkpoint export."""
         assert self._commit_table is not None and self._commit_record_rows is not None
@@ -834,7 +840,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         req_slots_l = req_slots.long()
         slots = self.working_slot.index_select(0, req_slots_l).contiguous()
 
-        if self._active_ckpt_slots:
+        if in_graph or self._active_ckpt_slots:
             ckpt_pos = self.checkpoint_pos.index_select(0, req_slots_l)
             ckpt_slot = self.checkpoint_slot.index_select(0, req_slots_l)
             new_len = seq_len_before + commit_lens
@@ -846,14 +852,18 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             bnd_slots = None
 
         if self.cross_dp:
-            bs_ep = self._last_verify_bs_ep
-            local_commit = torch.zeros((bs_ep, 4), dtype=torch.int32, device=self.device)
-            if bs > 0:
-                local_commit[:bs, 0].copy_(slots)
-                local_commit[:bs, 1].copy_(commit_lens)
-                if bnd_slots is not None and bnd_lens is not None:
-                    local_commit[:bs, 2].copy_(bnd_slots)
-                    local_commit[:bs, 3].copy_(bnd_lens)
+            bs_ep = graph_bs if graph_bs is not None else self._last_verify_bs_ep
+            if in_graph:
+                assert bs == bs_ep and bnd_slots is not None and bnd_lens is not None
+                local_commit = torch.stack((slots, commit_lens, bnd_slots, bnd_lens), dim=1).contiguous()
+            else:
+                local_commit = torch.zeros((bs_ep, 4), dtype=torch.int32, device=self.device)
+                if bs > 0:
+                    local_commit[:bs, 0].copy_(slots)
+                    local_commit[:bs, 1].copy_(commit_lens)
+                    if bnd_slots is not None and bnd_lens is not None:
+                        local_commit[:bs, 2].copy_(bnd_slots)
+                        local_commit[:bs, 3].copy_(bnd_lens)
             self._run_cross_dp_commit(local_commit, bs_ep)
             return
 

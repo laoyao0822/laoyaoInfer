@@ -133,15 +133,24 @@ class AttentionBackend(ABC):
         del max_decode_bs, max_model_len, page_size
         return 0
 
-    # CUDA Graph 3 个轻量钩子（启用 Full Decode Graph 时按后端覆写，Eager 模式下不调用）。
+    # CUDA Graph 钩子（启用 Full Decode Graph 时按后端覆写，Eager 模式下不调用）。
     def init_cuda_graph_state(self, max_bs: int, q_per_req: int = 1) -> None:
         raise NotImplementedError(f"{type(self).__name__} does not implement CUDA Graph state yet")
 
     def prepare_metadata_for_capture(self, bs: int, static_batch: StepBatch) -> Any:
         raise NotImplementedError(f"{type(self).__name__} does not implement CUDA Graph capture yet")
 
-    def prepare_metadata_for_replay(self, bs: int, raw_bs: int, step_batch: Optional[StepBatch]) -> Any:
-        raise NotImplementedError(f"{type(self).__name__} does not implement CUDA Graph replay yet")
+    def derive_graph_metadata(self, bs: int, static_batch: StepBatch) -> None:
+        """Derive per-step backend metadata purely on GPU inside CUDA Graph capture from `static_batch`."""
+        del bs, static_batch
+
+    def post_graph_target(self, static_batch: StepBatch) -> None:
+        """Optional in-graph cleanup immediately after Target forward (e.g. clearing one-shot COW restore flags)."""
+        del static_batch
+
+    def prepare_replay_host_state(self, bs: int, req_slots_cpu: Sequence[int]) -> None:
+        """Optional host-side pre-replay hook for rare one-shot transitions (no-op on steady-state steps)."""
+        del bs, req_slots_cpu
 
 
 class PagedBlockTable:

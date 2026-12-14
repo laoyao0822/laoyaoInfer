@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import threading
+from typing import Optional
 
 import torch
 
@@ -19,10 +21,18 @@ from laoyao_infer.kv_transfer.base import WorkerTransferBackend
 class TransferWorkerLoop:
     """Async transfer thread decoupled from model.forward(), reusing wire_codec framing over LAOYAO_TRANSFER_FD."""
 
-    def __init__(self, transfer_fd: int, backend: WorkerTransferBackend, device_id: int) -> None:
+    def __init__(
+        self,
+        transfer_fd: int,
+        backend: WorkerTransferBackend,
+        device_id: int,
+        *,
+        on_before_transfer: Optional[Callable[[], None]] = None,
+    ) -> None:
         self._sock = IpcSocket(transfer_fd)
         self._backend = backend
         self._device_id = device_id
+        self._on_before_transfer = on_before_transfer
         self._agent_errors: dict[str, str] = {}
         self._thread = threading.Thread(target=self._run, name="laoyao-kv-transfer", daemon=False)
         self._started = False
@@ -58,6 +68,8 @@ class TransferWorkerLoop:
                         self._sock.send_frame(encode_transfer_batch_ack(sub_id, False, self._agent_errors[remote_agent]))
                         continue
                     try:
+                        if self._on_before_transfer is not None:
+                            self._on_before_transfer()
                         self._backend.execute_batch(is_write, remote_agent, ops)
                         self._sock.send_frame(encode_transfer_batch_ack(sub_id, True, ""))
                     except Exception as exc:

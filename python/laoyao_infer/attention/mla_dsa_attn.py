@@ -712,46 +712,38 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
             hisparse_meta=hisparse_meta,
         )
 
-    def prepare_metadata_for_replay(self, bs: int, raw_bs: int, step_batch: Optional[StepBatch]) -> None:
+    def derive_graph_metadata(self, bs: int, static_batch: StepBatch) -> None:
+        """Derive MLA/Indexer slot_mapping & block tables purely on GPU inside CUDA Graph capture."""
         q = self._cg_q_per_req
         n_tok = bs * q
-        raw_tok = raw_bs * q
-        if raw_bs > 0:
-            assert step_batch is not None
-            req_slots = step_batch.req_slots.long()
-            tok_slots = req_slots if q == 1 else req_slots.repeat_interleave(q)
-            logical_block = (step_batch.positions // self.page_size).long()
-            block_offset = (step_batch.positions % self.page_size).long()
-            if self.hisparse_executor is not None:
-                mla_slot_map = self.hisparse_executor.compute_tail_slot_mapping(
-                    tok_slots, logical_block, block_offset, step_batch.slot_valid_mask
-                )
-            else:
-                phys_block = self.block_table[tok_slots, logical_block]
-                mla_slot_map = (phys_block * self.page_size + block_offset).to(torch.int32)
-                if step_batch.slot_valid_mask is not None:
-                    mla_slot_map = torch.where(step_batch.slot_valid_mask, mla_slot_map, -1)
-            self._cg_slot_mapping[:raw_tok].copy_(mla_slot_map)
-            torch.index_select(self.block_table, 0, req_slots, out=self._cg_block_table[:raw_bs])
-            if (
-                self._idx_table is not None
-                and self._cg_idx_slot_mapping is not None
-                and self._cg_idx_block_table is not None
-            ):
-                idx_pb = self._idx_table.table[tok_slots, logical_block]
-                idx_sm = (idx_pb * self.page_size + block_offset).to(torch.int32)
-                if step_batch.slot_valid_mask is not None:
-                    idx_sm = torch.where(step_batch.slot_valid_mask, idx_sm, -1)
-                self._cg_idx_slot_mapping[:raw_tok].copy_(idx_sm)
-                torch.index_select(self._idx_table.table, 0, req_slots, out=self._cg_idx_block_table[:raw_bs])
-        if raw_bs < bs:
-            self._cg_slot_mapping[raw_tok:n_tok].fill_(-1)
-            self._cg_block_table[raw_bs:bs].zero_()
-            if self._cg_idx_slot_mapping is not None and self._cg_idx_block_table is not None:
-                self._cg_idx_slot_mapping[raw_tok:n_tok].fill_(-1)
-                self._cg_idx_block_table[raw_bs:bs].zero_()
+        req_slots_l = static_batch.req_slots.long()
+        tok_slots = req_slots_l if q == 1 else req_slots_l.repeat_interleave(q)
+        logical_block = torch.div(static_batch.positions, self.page_size, rounding_mode="floor").long()
+        block_offset = torch.remainder(static_batch.positions, self.page_size).long()
+        valid_mask = tok_slots > 0
+        if static_batch.slot_valid_mask is not None:
+            valid_mask = valid_mask & static_batch.slot_valid_mask
+
         if self.hisparse_executor is not None:
-            self.hisparse_executor.prepare_metadata_for_replay(bs, raw_bs, step_batch)
+            mla_slot_map = self.hisparse_executor.compute_tail_slot_mapping(
+                tok_slots, logical_block, block_offset, static_batch.slot_valid_mask
+            )
+            self.hisparse_executor.derive_graph_metadata(bs, req_slots_l, static_batch.positions)
+        else:
+            phys_block = self.block_table[tok_slots, logical_block]
+            mla_slot_map = torch.where(valid_mask, (phys_block * self.page_size + block_offset).to(torch.int32), -1)
+        self._cg_slot_mapping[:n_tok].copy_(mla_slot_map)
+        torch.index_select(self.block_table, 0, req_slots_l, out=self._cg_block_table[:bs])
+
+        if (
+            self._idx_table is not None
+            and self._cg_idx_slot_mapping is not None
+            and self._cg_idx_block_table is not None
+        ):
+            idx_pb = self._idx_table.table[tok_slots, logical_block]
+            idx_sm = torch.where(valid_mask, (idx_pb * self.page_size + block_offset).to(torch.int32), -1)
+            self._cg_idx_slot_mapping[:n_tok].copy_(idx_sm)
+            torch.index_select(self._idx_table.table, 0, req_slots_l, out=self._cg_idx_block_table[:bs])
 
     def _quant_indexer_q(
         self, idx_q: torch.Tensor, idx_weights: torch.Tensor, weight_scale: float

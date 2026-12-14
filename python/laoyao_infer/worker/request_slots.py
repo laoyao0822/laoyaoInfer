@@ -183,6 +183,17 @@ class RequestSlots:
             self._seeds.index_select(0, req_slots_l).contiguous(),
         )
 
+    def all_sampling_params(
+        self, req_slots_l: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gather `(temperatures, top_k, top_p, seeds)` purely on GPU with zero CPU inspection (CUDA Graph safe)."""
+        return (
+            self._temperatures.index_select(0, req_slots_l).contiguous(),
+            self._top_k.index_select(0, req_slots_l).contiguous(),
+            self._top_p.index_select(0, req_slots_l).contiguous(),
+            self._seeds.index_select(0, req_slots_l).contiguous(),
+        )
+
     def spec_sampling_params(
         self,
         req_slots_cpu: Sequence[int],

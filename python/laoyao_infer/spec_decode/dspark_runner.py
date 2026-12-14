@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import laoyao_ops
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 
 from laoyao_infer.attention.base import AttentionBackend
@@ -17,7 +16,6 @@ from laoyao_infer.spec_decode.config import DSparkConfig
 from laoyao_infer.spec_decode.dspark_backend import DraftSwaAttnBackend
 from laoyao_infer.spec_decode.dspark_model import Qwen3DSparkModel
 from laoyao_infer.weights.weight_loader import iter_safetensors_weights
-from laoyao_infer.worker.cuda_graph_runner import freeze_gc
 from laoyao_infer.worker.forward_context import StepBatch
 
 if TYPE_CHECKING:
@@ -101,24 +99,13 @@ class DSparkSpeculator(Speculator):
             torch.cuda.Event() if self._kda_stream is not None else None
         )
         self._ev_kda_done: Optional[torch.cuda.Event] = (
+            torch.cuda.Event(blocking=True) if self._kda_stream is not None else None
+        )
+        self._ev_kda_done_cg: Optional[torch.cuda.Event] = (
             torch.cuda.Event() if self._kda_stream is not None else None
         )
         self._kda_pending = False
-
-        # Draft Full CUDA Graph 状态（覆盖 Stage 1 Context-KV + Stage 2 5 层 SWA + Stage 3 lm_head + 7 步 Markov）。
-        self._draft_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self._cg_stream: Optional[torch.cuda.Stream] = None
-        self._cg_aux_hidden: Optional[torch.Tensor] = None
-        self._cg_seq_len_before: Optional[torch.Tensor] = None
-        self._cg_commit_lens: Optional[torch.Tensor] = None
-        self._cg_new_seq_len: Optional[torch.Tensor] = None
-        self._cg_bonus_tokens: Optional[torch.Tensor] = None
-        self._cg_is_active: Optional[torch.Tensor] = None
-        self._cg_temps: Optional[torch.Tensor] = None
-        self._cg_seeds: Optional[torch.Tensor] = None
-        self._cg_block_table: Optional[torch.Tensor] = None
-        self._cg_draft_tokens: Optional[torch.Tensor] = None
-        self._cg_base_logits: Optional[torch.Tensor] = None
+        self._row_ids_buf: Optional[torch.Tensor] = None
 
     @property
     def num_speculative_tokens(self) -> int:
@@ -149,8 +136,6 @@ class DSparkSpeculator(Speculator):
         ws += peak_bs * self._q * self._aux_hidden_size * 2  # Target aux_hidden 静态缓冲
         if self._is_output_rank:
             ws += (max_reqs + 1) * self._k * vocab * 2  # persistent self.draft_logits
-            if max_cg_bs > 0:
-                ws += max_cg_bs * self._k * vocab * 2  # _cg_base_logits
         return ws
 
     def init_post_kv(self, max_reqs: int, max_model_len: int, page_size: int) -> None:
@@ -161,6 +146,7 @@ class DSparkSpeculator(Speculator):
         self._max_swa_block_tokens = self.swa_backend.max_blocks_per_req * page_size
         if not self.context_kv_only:
             self._step_tok_buf = torch.empty((self._k, max_reqs), dtype=torch.int32, device=self.device)
+            self._row_ids_buf = torch.arange(max_reqs, dtype=torch.long, device=self.device)
             if self._is_output_rank:
                 self.draft_logits = torch.empty(
                     (max_reqs + 1, self._k, self.cfg.draft_vocab_size),
@@ -284,91 +270,164 @@ class DSparkSpeculator(Speculator):
         )
         return logits_buf
 
-    def _run_cg_draft_body(self, bs: int) -> None:
-        """Full 3-stage DSpark Draft body bound to static CUDA Graph buffers for bucket `bs`."""
-        row_ids = torch.arange(bs, dtype=torch.long, device=self.device)
-        out_logits = self._cg_base_logits[:bs] if self._cg_base_logits is not None else None
-        self._write_verify_context_kv(
-            self._cg_aux_hidden[: bs * self._q],  # type: ignore[index]
-            row_ids,
-            self._cg_block_table[:bs],  # type: ignore[index]
-            self._cg_seq_len_before[:bs],  # type: ignore[index]
-            self._cg_commit_lens[:bs],  # type: ignore[index]
+    def supports_unified_cuda_graph(self) -> bool:
+        return not self.context_kv_only
+
+    def prepare_graph_verify_batch(
+        self,
+        bs: int,
+        cg_req_slots: torch.Tensor,
+        cg_input_ids: torch.Tensor,
+        cg_positions: torch.Tensor,
+        cg_seq_lens: torch.Tensor,
+        cg_slot_valid_mask: torch.Tensor,
+        cg_is_padding: torch.Tensor,
+        slots: RequestSlots,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Stage 0 inside Unified Decode CUDA Graph: derive Target Verify inputs purely on GPU."""
+        req_slots_l = cg_req_slots.long()
+        active = cg_req_slots > 0
+        base_len = slots.gpu_seq_len.index_select(0, req_slots_l)
+        max_sl = slots.max_seq_len.index_select(0, req_slots_l)
+        last_tok = slots.last_sampled_token.index_select(0, req_slots_l)
+        drafts = slots.draft_tokens.index_select(0, req_slots_l)
+
+        cg_input_ids.copy_(torch.cat((last_tok.unsqueeze(1), drafts), dim=1).reshape(-1).long())
+        raw_positions = base_len.unsqueeze(1) + self._q_offsets.unsqueeze(0)
+        cg_slot_valid_mask.copy_((active.unsqueeze(1) & (raw_positions < max_sl.unsqueeze(1))).reshape(-1))
+        cg_positions.copy_(
+            torch.where(active.unsqueeze(1), raw_positions.clamp(min=0, max=self.max_model_len - 1), 0).reshape(-1)
         )
-        self._draft_from_anchor(
+        cg_seq_lens.copy_(
+            torch.where(active, (base_len + self._q).clamp(max=self.max_model_len), 0).to(torch.int32)
+        )
+        cg_is_padding.copy_((~active).repeat_interleave(self._q))
+        return active, base_len, max_sl
+
+    def run_graph_verify_and_draft(
+        self,
+        bs: int,
+        cg_req_slots: torch.Tensor,
+        active: torch.Tensor,
+        base_len: torch.Tensor,
+        max_sl: torch.Tensor,
+        hidden_states: torch.Tensor,
+        aux_hidden: Optional[torch.Tensor],
+        slots: RequestSlots,
+        packed_out: torch.Tensor,
+        *,
+        output_rank: int,
+        hisparse_executors: Sequence[Any] = (),
+    ) -> None:
+        """Stage 2 + 3 inside Unified Decode CUDA Graph: Verify, Reject, forked KDA/HiSparse, and Draft."""
+        assert not self.context_kv_only and aux_hidden is not None and self._row_ids_buf is not None
+        ps = get_parallel_state()
+        req_slots_l = cg_req_slots.long()
+        rem = (max_sl - base_len).clamp(min=1, max=self._q)
+
+        # 1. Target Logits -> 统一 AOT 拒绝采样（核内按温度逐行自动走 Greedy argmax 或随机采样，单图全覆盖）。
+        target_logits = self.target_model.compute_logits(hidden_states).view(bs, self._q, self.cfg.vocab_size)
+        if ps.rank == output_rank:
+            assert self.draft_logits is not None
+            drafts = slots.draft_tokens.index_select(0, req_slots_l)
+            num_draft = slots.num_draft_tokens.index_select(0, req_slots_l)
+            temps, top_k, top_p, seeds = slots.all_sampling_params(req_slots_l)
+            draft_logits_b = self.draft_logits.index_select(0, req_slots_l)
+            accepted_tokens, accepted_counts = laoyao_ops.dspark_rejection_sample(
+                drafts,
+                num_draft_tokens=num_draft,
+                target_logits=target_logits,
+                draft_logits=draft_logits_b,
+                temperatures=temps,
+                top_k=top_k,
+                top_p=top_p,
+                seeds=seeds,
+                pos=base_len,
+                apply_temperature=True,
+            )
+            commit_lens = torch.where(active, torch.minimum(accepted_counts + 1, rem), 0).to(torch.int32)
+            accepted_tokens = torch.where(
+                self._q_offsets.unsqueeze(0) < commit_lens.unsqueeze(1), accepted_tokens, -1
+            ).to(torch.int32)
+            bonus_idx = (commit_lens - 1).clamp(min=0).long().unsqueeze(1)
+            bonus_tokens = torch.where(active, accepted_tokens.gather(1, bonus_idx).squeeze(1), 0).contiguous()
+            if ps.tp_size > 1:
+                packed_tp = torch.cat(
+                    (commit_lens.unsqueeze(1), bonus_tokens.unsqueeze(1), accepted_tokens), dim=1
+                ).contiguous()
+                ps.tp_broadcast(packed_tp, src_global_rank=output_rank)
+        else:
+            temps, seeds = slots.draft_temps_seeds(req_slots_l)
+            packed_tp = torch.empty((bs, self._q + 2), dtype=torch.int32, device=self.device)
+            ps.tp_broadcast(packed_tp, src_global_rank=output_rank)
+            commit_lens = packed_tp[:, 0].contiguous()
+            bonus_tokens = packed_tp[:, 1].contiguous()
+            accepted_tokens = packed_tp[:, 2:].contiguous()
+
+        # 2. 原地推进 GPU 权威序列长度与锚点 token，并直接填充静态输出打包缓冲 [bs, 2 + Q]。
+        new_seq_len = torch.where(active, base_len + commit_lens, 0).to(torch.int32)
+        slots.gpu_seq_len.index_copy_(0, req_slots_l, new_seq_len)
+        slots.last_sampled_token.index_copy_(0, req_slots_l, bonus_tokens)
+        packed_out[:, 0].copy_(new_seq_len)
+        packed_out[:, 1].copy_(commit_lens)
+        packed_out[:, 2:].copy_(accepted_tokens)
+
+        # 3. 图内并行分叉：_kda_stream（RecoverSSM Commit）∥ _d2h_stream（HiSparse UVA 镜像）∥ 主线 Draft 3 阶段。
+        kda_forked = False
+        if self.kda_backend is not None and self._kda_stream is not None:
+            assert self._ev_verify_done is not None and self._ev_kda_done_cg is not None
+            capture_stream = torch.cuda.current_stream(self.device)
+            self._ev_verify_done.record(capture_stream)
+            with torch.cuda.stream(self._kda_stream):
+                self._kda_stream.wait_event(self._ev_verify_done)
+                self.kda_backend.commit_verify(cg_req_slots, base_len, commit_lens, in_graph=True, graph_bs=bs)
+                self._ev_kda_done_cg.record(self._kda_stream)
+            kda_forked = True
+
+        forked_hs: list[Any] = []
+        for hs in hisparse_executors:
+            if hs.fork_mirror_decode_in_graph(cg_req_slots, base_len, commit_lens, q_per_req=self._q):
+                forked_hs.append(hs)
+
+        swa_bt = self.swa_backend.block_table.index_select(0, req_slots_l)
+        row_ids = self._row_ids_buf[:bs]
+        self._write_verify_context_kv(aux_hidden, row_ids, swa_bt, base_len, commit_lens)
+        draft_out = torch.empty((bs, self._k), dtype=torch.int32, device=self.device)
+        write_logits = self._is_output_rank and self.draft_logits is not None
+        logits_buf = self._draft_from_anchor(
             bs,
             row_ids,
-            self._cg_block_table[:bs],  # type: ignore[index]
-            self._cg_new_seq_len[:bs],  # type: ignore[index]
-            self._cg_bonus_tokens[:bs],  # type: ignore[index]
-            self._cg_is_active[:bs],  # type: ignore[index]
-            self._cg_temps[:bs],  # type: ignore[index]
-            self._cg_seeds[:bs],  # type: ignore[index]
-            self._cg_draft_tokens[:bs],  # type: ignore[index]
-            out_logits,
-            write_draft_logits=out_logits is not None,
+            swa_bt,
+            new_seq_len,
+            bonus_tokens,
+            active,
+            temps,
+            seeds,
+            draft_out,
+            None,
+            write_draft_logits=write_logits,
         )
+        slots.draft_tokens.index_copy_(0, req_slots_l, torch.where(active.unsqueeze(1), draft_out, 0))
+        slots.num_draft_tokens.index_copy_(0, req_slots_l, torch.where(active, self._k, 0).to(torch.int32))
+        if write_logits and self.draft_logits is not None:
+            self.draft_logits.index_copy_(0, req_slots_l, logits_buf)
 
-    @torch.inference_mode()
-    def capture_cuda_graphs(self, capture_sizes: Sequence[int], graph_pool: Any) -> None:
-        if self.context_kv_only or not capture_sizes:
-            return
-        if self._draft_graphs:
-            raise RuntimeError("DSparkSpeculator.capture_cuda_graphs() already called")
-
-        ps = get_parallel_state()
-        max_bs = int(capture_sizes[-1])
-        dev = self.device
-        self._cg_stream = torch.cuda.Stream(device=dev)
-        self._cg_aux_hidden = torch.zeros((max_bs * self._q, self._aux_hidden_size), dtype=self.dtype, device=dev)
-        self._cg_seq_len_before = torch.zeros((max_bs,), dtype=torch.int32, device=dev)
-        self._cg_commit_lens = torch.zeros((max_bs,), dtype=torch.int32, device=dev)
-        self._cg_new_seq_len = torch.zeros((max_bs,), dtype=torch.int32, device=dev)
-        self._cg_bonus_tokens = torch.zeros((max_bs,), dtype=torch.int32, device=dev)
-        self._cg_is_active = torch.zeros((max_bs,), dtype=torch.bool, device=dev)
-        self._cg_temps = torch.zeros((max_bs,), dtype=torch.float32, device=dev)
-        self._cg_seeds = torch.zeros((max_bs,), dtype=torch.int64, device=dev)
-        self._cg_block_table = torch.zeros((max_bs, self.swa_backend.max_blocks_per_req), dtype=torch.int32, device=dev)
-        self._cg_draft_tokens = torch.zeros((max_bs, self._k), dtype=torch.int32, device=dev)
-        self._cg_base_logits = (
-            torch.empty((max_bs, self._k, self.cfg.draft_vocab_size), dtype=torch.bfloat16, device=dev)
-            if self._is_output_rank
-            else None
-        )
-
-        torch.cuda.synchronize(dev)
-        with freeze_gc():
-            for bs in reversed(capture_sizes):
-                self._cg_aux_hidden[: bs * self._q].zero_()
-                self._cg_seq_len_before[:bs].zero_()
-                self._cg_commit_lens[:bs].zero_()
-                self._cg_new_seq_len[:bs].zero_()
-                self._cg_bonus_tokens[:bs].zero_()
-                self._cg_is_active[:bs].fill_(False)
-                self._cg_temps[:bs].zero_()
-                self._cg_seeds[:bs].zero_()
-                self._cg_block_table[:bs].zero_()
-
-                self._cg_stream.wait_stream(torch.cuda.current_stream(dev))
-                with torch.cuda.stream(self._cg_stream):
-                    for _ in range(2):
-                        self._run_cg_draft_body(bs)
-                self._cg_stream.synchronize()
-                if ps.is_distributed:
-                    dist.barrier()
-                    torch.cuda.synchronize(dev)
-
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, pool=graph_pool, stream=self._cg_stream):
-                    self._run_cg_draft_body(bs)
-                self._cg_stream.synchronize()
-                self._draft_graphs[bs] = graph
+        # 4. 副流在结束捕图前汇回主流（KDA/HiSparse 远短于 Draft，关键路径零新增延迟，且保证图完即全量落盘）。
+        if kda_forked:
+            assert self._ev_kda_done_cg is not None
+            torch.cuda.current_stream(self.device).wait_event(self._ev_kda_done_cg)
+        for hs in forked_hs:
+            hs.join_mirror_decode_in_graph()
 
     def sync_before_target_step(self) -> None:
         if self._kda_pending:
             assert self._ev_kda_done is not None
             torch.cuda.current_stream(self.device).wait_event(self._ev_kda_done)
             self._kda_pending = False
+
+    @property
+    def side_stream_done_event(self) -> Optional[torch.cuda.Event]:
+        return self._ev_kda_done if self._kda_pending else None
 
     def _run_query_and_markov_eager(
         self,
@@ -536,7 +595,6 @@ class DSparkSpeculator(Speculator):
         aux_hidden: Optional[torch.Tensor],
         slots: RequestSlots,
         *,
-        graph_bs: Optional[int],
         output_rank: int,
     ) -> VerifyResult:
         assert not self.context_kv_only and aux_hidden is not None
@@ -615,43 +673,18 @@ class DSparkSpeculator(Speculator):
         slots.gpu_seq_len.index_copy_(0, req_slots_l, new_seq_len)
         slots.last_sampled_token.index_copy_(0, req_slots_l, bonus_tokens)
 
-        # 4. 主线执行 Draft 3 阶段（命中静态图直接回放 DraftGraph，否则走 Eager）。
-        if graph_bs is not None and graph_bs in self._draft_graphs:
-            temps, seeds = slots.draft_temps_seeds(req_slots_l)
-            raw_tok = bs * self._q
-            self._cg_aux_hidden[:raw_tok].copy_(aux_hidden)  # type: ignore[index]
-            self._cg_seq_len_before[:bs].copy_(seq_len_before)  # type: ignore[index]
-            self._cg_commit_lens[:bs].copy_(commit_lens)  # type: ignore[index]
-            self._cg_new_seq_len[:bs].copy_(new_seq_len)  # type: ignore[index]
-            self._cg_bonus_tokens[:bs].copy_(bonus_tokens)  # type: ignore[index]
-            self._cg_is_active[:bs].fill_(True)  # type: ignore[index]
-            self._cg_temps[:bs].copy_(temps)  # type: ignore[index]
-            self._cg_seeds[:bs].copy_(seeds)  # type: ignore[index]
-            torch.index_select(self.swa_backend.block_table, 0, req_slots_l, out=self._cg_block_table[:bs])  # type: ignore[index]
-            if bs < graph_bs:
-                self._cg_commit_lens[bs:graph_bs].zero_()  # type: ignore[index]
-                self._cg_is_active[bs:graph_bs].fill_(False)  # type: ignore[index]
-                self._cg_bonus_tokens[bs:graph_bs].zero_()  # type: ignore[index]
-                self._cg_temps[bs:graph_bs].zero_()  # type: ignore[index]
-                self._cg_seeds[bs:graph_bs].zero_()  # type: ignore[index]
-                self._cg_block_table[bs:graph_bs].zero_()  # type: ignore[index]
-
-            self._draft_graphs[graph_bs].replay()
-            slots.draft_tokens.index_copy_(0, req_slots_l, self._cg_draft_tokens[:bs])  # type: ignore[index]
-            slots.num_draft_tokens.index_fill_(0, req_slots_l, self._k)
-            if not all_greedy and self._is_output_rank:
-                self.draft_logits.index_copy_(0, req_slots_l, self._cg_base_logits[:bs])  # type: ignore[union-attr,index]
-        else:
-            self._write_verify_context_kv(aux_hidden, req_slots_l, self.swa_backend.block_table, seq_len_before, commit_lens)
-            self._run_query_and_markov_eager(
-                req_slots_l, new_seq_len, bonus_tokens, slots, save_draft_logits=not all_greedy
-            )
+        # 4. Eager 路径执行 Draft 3 阶段（Full CUDA Graph 路径已并入统一单图，不走此分支）。
+        self._write_verify_context_kv(aux_hidden, req_slots_l, self.swa_backend.block_table, seq_len_before, commit_lens)
+        self._run_query_and_markov_eager(
+            req_slots_l, new_seq_len, bonus_tokens, slots, save_draft_logits=not all_greedy
+        )
 
         return VerifyResult(
             accepted_tokens=accepted_tokens,
             commit_lens=commit_lens,
             bonus_tokens=bonus_tokens,
             confirmed_ends=new_seq_len,
+            seq_len_before=seq_len_before,
         )
 
     def on_dummy_decode_step(self) -> None:
@@ -666,9 +699,4 @@ class DSparkSpeculator(Speculator):
 
     def close(self) -> None:
         self.sync_before_target_step()
-        if self._draft_graphs:
-            torch.cuda.synchronize(self.device)
-            self._draft_graphs.clear()
         self.draft_logits = None
-        self._cg_base_logits = None
-        self._cg_aux_hidden = None
