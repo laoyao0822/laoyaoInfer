@@ -53,9 +53,10 @@ std::size_t KVManager::prefill_match_limit(std::size_t prompt_size) const {
     return all_inplace ? prompt_size : prompt_size - 1;
 }
 
-std::vector<BlockHash> KVManager::block_hashes(std::span<const std::int32_t> token_ids) const {
+std::vector<BlockHash> KVManager::block_hashes(std::span<const std::int32_t> token_ids,
+                                               std::span<const MultimodalSpan> mm_spans) const {
     auto chain = empty_chain_;
-    chain.extend(token_ids);
+    chain.extend(token_ids, mm_spans);
     const auto pages = chain.pages();
     return {pages.begin(), pages.end()};
 }
@@ -142,7 +143,7 @@ std::vector<kv::SearchResult> KVManager::search(std::span<const Request> request
     }
     for (const auto& request : requests) {
         auto chain = empty_chain_;
-        chain.extend(request.token_ids);
+        chain.extend(request.token_ids, request.mm_spans);
         auto result = prefixes_.search(chain, pending);
         if (include_potential && !pending) result.potential_tokens = static_cast<std::int64_t>(result.ready_tokens);
         results.push_back(result);
@@ -152,7 +153,8 @@ std::vector<kv::SearchResult> KVManager::search(std::span<const Request> request
 
 std::vector<std::size_t> KVManager::prefix_hits_by_pools(std::span<const std::int32_t> token_ids,
                                                          std::span<const std::span<const PoolId>> pool_sets,
-                                                         bool for_prefill) const {
+                                                         bool for_prefill,
+                                                         std::span<const MultimodalSpan> mm_spans) const {
     for (const auto pools : pool_sets) {
         for (const PoolId p : pools) {
             if (p >= allocator_.pool_count()) throw std::out_of_range("pool_id out of range in prefix_hits_by_pools");
@@ -162,7 +164,7 @@ std::vector<std::size_t> KVManager::prefix_hits_by_pools(std::span<const std::in
     if (for_prefill) token_ids = token_ids.first(prefill_match_limit(token_ids.size()));
     if (token_ids.size() < empty_chain_.page_size()) return std::vector<std::size_t>(pool_sets.size(), 0);
     auto chain = empty_chain_;
-    chain.extend(token_ids);
+    chain.extend(token_ids, mm_spans);
     return prefixes_.match_tokens_by_pools(chain, pool_sets);
 }
 
@@ -174,7 +176,7 @@ void KVManager::validate_requests(std::span<const Request> requests, std::span<c
         }
         if (!request.page_hashes.empty()) {
             if (!request.request_id.empty() || !request.token_ids.empty() || !request.targets.empty() ||
-                request.allocate_targets || !request.target_pools.empty()) {
+                request.allocate_targets || !request.target_pools.empty() || !request.mm_spans.empty()) {
                 throw std::invalid_argument("stateless page_hashes pin request must not set request_id/tokens/targets");
             }
             continue;
@@ -234,10 +236,11 @@ KVManager::BatchResult KVManager::exchange(std::span<const Request> requests,
 
 // 命中长度由 PrefixManager 计算，命中页自动写入 RequestKV 并独立增加请求侧物理引用。
 RequestKV& KVManager::acquire_local(const std::string& request_id, std::span<const std::int32_t> token_ids,
-                                    std::span<const PoolId> allowed_pools, std::size_t max_match_tokens) {
+                                    std::span<const PoolId> allowed_pools, std::size_t max_match_tokens,
+                                    std::span<const MultimodalSpan> mm_spans) {
     auto& local = requests_.try_emplace(request_id, empty_chain_, prefixes_.groups()).first->second;
     sync_pending_ready(local);
-    local.chain.extend(token_ids);
+    local.chain.extend(token_ids, mm_spans);
     auto& grant = local.grant;
     const auto max_pages = std::min(local.chain.pages().size(), max_match_tokens / local.chain.page_size());
     if (grant.matched_tokens < max_pages * local.chain.page_size()) {
@@ -267,7 +270,8 @@ KVManager::Grant KVManager::acquire(const Request& request) {
 
     const auto prev_it = requests_.find(request.request_id);
     const auto prev_matched = prev_it == requests_.end() ? std::size_t{0} : prev_it->second.grant.matched_tokens;
-    auto& local = acquire_local(request.request_id, request.token_ids, request.allowed_pools, request.token_ids.size());
+    auto& local = acquire_local(request.request_id, request.token_ids, request.allowed_pools, request.token_ids.size(),
+                                request.mm_spans);
     if (observer_ && local.grant.matched_tokens > prev_matched) {
         observer_->on_prefix_hit(local.grant.matched_tokens - prev_matched);
     }
@@ -545,7 +549,7 @@ KVManager::PrepareResult KVManager::prepare(
             if (!is_new_waiting) prev_matched = requests_.at(item.request_id).grant.matched_tokens;
             const auto max_match =
                 item.is_prefill ? prefill_match_limit(item.prompt_tokens.size()) : item.prompt_tokens.size();
-            req = &acquire_local(item.request_id, item.prompt_tokens, item.allowed_pools, max_match);
+            req = &acquire_local(item.request_id, item.prompt_tokens, item.allowed_pools, max_match, item.mm_spans);
         } else {
             req = &requests_.at(item.request_id);
         }

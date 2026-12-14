@@ -225,8 +225,10 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
     if (transfer_ && kv_manager_ && !waiting_pull.empty()) {
         for (const auto& entry : router_.route_waiting(std::move(waiting_pull), domain_loads, *kv_manager_)) {
             const auto& in = entry.request->input();
+            const auto mm_spans = extract_multimodal_spans(in.multimodal_items);
             transfer_->submit_pull(in.request_id, *in.remote_kv, in.prompt_token_ids,
-                                   router_.allowed_pools(entry.domain_id), router_.target_pools(entry.domain_id));
+                                   router_.allowed_pools(entry.domain_id), router_.target_pools(entry.domain_id),
+                                   mm_spans);
             pulling_requests_.insert(in.request_id);
         }
     }
@@ -239,12 +241,17 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
     }
 
     std::vector<KVManager::Request> kv_requests;
+    std::vector<std::vector<MultimodalSpan>> kv_mm_spans;
     if (kv_manager_ && !waiting_kv.empty()) {
         const auto routed = router_.route_waiting(std::move(waiting_kv), domain_loads, *kv_manager_);
         kv_requests.reserve(routed.size());
+        kv_mm_spans.reserve(routed.size());
         for (const auto& entry : routed) {
             const auto& in = entry.request->input();
-            kv_requests.push_back({in.request_id, in.prompt_token_ids, {}, router_.allowed_pools(entry.domain_id)});
+            kv_mm_spans.push_back(extract_multimodal_spans(in.multimodal_items));
+            KVManager::Request req{in.request_id, in.prompt_token_ids, {}, router_.allowed_pools(entry.domain_id)};
+            req.mm_spans = kv_mm_spans.back();
+            kv_requests.push_back(std::move(req));
         }
     }
 
@@ -284,7 +291,9 @@ void Scheduler::admit_domain_batches(StepKind kind, std::span<const std::vector<
         const auto selected =
             policy_.select_batch(by_domain[dp], {args_.max_batch_size, args_.max_batch_tokens}, is_prefill);
         std::vector<KVManager::StepRequest> step_reqs;
+        std::vector<std::vector<MultimodalSpan>> step_mm_spans;
         step_reqs.reserve(selected.size());
+        step_mm_spans.reserve(selected.size());
         const auto allowed = router_.allowed_pools(dp);
         for (const auto& item : selected) {
             const auto& req = item.request.get();
@@ -293,6 +302,8 @@ void Scheduler::admit_domain_batches(StepKind kind, std::span<const std::vector<
             if (is_prefill && req.state() == RequestState::Waiting) {
                 sr.prompt_tokens = req.input().prompt_token_ids;
                 sr.allowed_pools = allowed;
+                step_mm_spans.push_back(extract_multimodal_spans(req.input().multimodal_items));
+                sr.mm_spans = step_mm_spans.back();
             }
             step_reqs.push_back(std::move(sr));
         }
@@ -336,7 +347,9 @@ void Scheduler::commit_plan_requests(StepPlan& plan,
             }
         }
         plan.new_requests.push_back({input.request_id, input.prompt_token_ids, input.max_new_tokens,
-                                     input.eos_token_ids, initial_decode_token, input.sampling});
+                                     input.eos_token_ids, initial_decode_token, input.sampling,
+                                     plan.kind == StepKind::Prefill ? input.multimodal_items
+                                                                    : std::vector<MultimodalItem>{}});
         dispatched_requests_.insert(input.request_id);
         if (plan.kind == StepKind::Prefill) (void)request->begin_prefill();
         else (void)request->begin_decode(handoff);

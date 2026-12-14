@@ -45,11 +45,14 @@ def load_model_config(model_path: str | Path) -> dict[str, Any]:
     if not cfg_path.exists():
         raise FileNotFoundError(f"config.json not found in {model_path}")
     raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-    # 多模态包装（如 KimiK31ForConditionalGeneration）直接提取 text_config 供语言骨干与 ModelRunner 使用。
+    # 多模态包装（如 KimiK31ForConditionalGeneration）提取 text_config 并保留顶层视觉元数据。
     if isinstance(raw.get("text_config"), dict):
         text_cfg = dict(raw["text_config"])
         if not text_cfg.get("architectures") and raw.get("architectures"):
             text_cfg["architectures"] = raw["architectures"]
+        for key in ("vision_config", "media_placeholder_token_id", "image_placeholder"):
+            if key in raw:
+                text_cfg[key] = raw[key]
         return text_cfg
     return raw
 
@@ -59,10 +62,15 @@ def build_model(
     device: torch.device,
     dtype_override: str | None = None,
     cache_dtypes: Optional[CacheDtypeConfig] = None,
+    *,
+    load_vision: bool = True,
 ) -> nn.Module:
     archs = config.get("architectures") or []
     for arch in archs:
         if arch in _REGISTRY:
             dtype = resolve_dtype(config, dtype_override)
-            return _REGISTRY[arch](config, dtype, device, cache_dtypes)
+            cls = _REGISTRY[arch]
+            if cls is KimiLinearForCausalLM:
+                return cls(config, dtype, device, cache_dtypes, load_vision=load_vision)
+            return cls(config, dtype, device, cache_dtypes)
     raise ValueError(f"unsupported model architectures: {archs}")

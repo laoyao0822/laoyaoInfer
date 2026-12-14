@@ -65,7 +65,8 @@ public:
     void cancel_export(const std::string& request_id) override;
     void submit_pull(const std::string& request_id, const RemoteKVHint& hint,
                      std::span<const TokenId> prompt_token_ids, std::span<const PoolId> allowed_pools,
-                     std::span<const PoolId> target_pools) override;
+                     std::span<const PoolId> target_pools,
+                     std::span<const MultimodalSpan> mm_spans = {}) override;
     void cancel_pull(const std::string& request_id) override;
     [[nodiscard]] std::vector<PullOutcome> take_pull_outcomes() override;
     [[nodiscard]] std::vector<ExportRelease> take_released_exports() override;
@@ -111,6 +112,7 @@ private:
         std::string request_id;
         RemoteKVHint hint;
         std::vector<TokenId> prompt_tokens;
+        std::vector<MultimodalSpan> mm_spans;
         std::vector<PoolId> allowed_pools;
         std::vector<PoolId> target_pools;
         Phase phase = Phase::Acquiring;

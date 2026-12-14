@@ -1,7 +1,8 @@
 // Minimal bidirectional-streaming gRPC client for RequestService::Run E2E verification & benchmarking.
 //
-// Reads one request per line from stdin (TSV, 6..8 fields):
-//   <req_id>\t<stage:prefill|decode>\t<max_new>\t<eos_csv>\t<cancel_after>\t<prompt_csv>[\t<temp>,<top_p>,<top_k>,<seed>[\t<prefix_pull_addr>]]
+// Reads one request per line from stdin (TSV, 6..9 fields):
+//   <req_id>\t<stage:prefill|decode>\t<max_new>\t<eos_csv>\t<cancel_after>\t<prompt_csv>[\t<temp>,<top_p>,<top_k>,<seed>[\t<prefix_pull_addr>[\t<mm_items_semi>]]]
+//   where <mm_items_semi> is ';' separated <mm_hash_hex>,<offset>,<length>,<payload_path> (payload_path may be empty).
 // Launches all requests concurrently on one shared gRPC channel (optional 2nd CLI arg <decode_addr> enables P->D handoff)
 // and writes one TSV result line per request:
 //   <req_id>\t<finish_reason>\t<handoff:0|1>\t<ttft_ms>\t<total_ms>\t<tokens_csv>[\t<d_first_tok_ms>]
@@ -13,6 +14,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -34,6 +36,13 @@ struct SamplingSpec {
     std::optional<std::int64_t> seed;
 };
 
+struct MultimodalSpec {
+    std::string mm_hash;
+    std::uint64_t offset = 0;
+    std::uint64_t length = 0;
+    std::string payload;
+};
+
 struct RequestSpec {
     std::string id;
     wire::Stage stage = wire::STAGE_PREFILL;
@@ -43,6 +52,7 @@ struct RequestSpec {
     std::vector<std::int32_t> prompt_ids;
     std::optional<SamplingSpec> sampling;
     std::string prefix_pull_source;
+    std::vector<MultimodalSpec> mm_items;
 };
 
 struct RequestResult {
@@ -82,6 +92,36 @@ std::vector<std::string> split_char(const std::string& line, char delim) {
         pos = next + 1;
     }
     return fields;
+}
+
+bool decode_hex(const std::string& hex, std::string& out) {
+    if ((hex.size() % 2) != 0) return false;
+    out.clear();
+    out.reserve(hex.size() / 2);
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = nibble(hex[i]);
+        const int lo = nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return true;
+}
+
+bool read_file_bytes(const std::string& path, std::string& out) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const auto sz = in.tellg();
+    if (sz < 0) return false;
+    out.resize(static_cast<std::size_t>(sz));
+    in.seekg(0);
+    if (sz > 0 && !in.read(out.data(), sz)) return false;
+    return true;
 }
 
 std::string reason_name(wire::FinishReason r) {
@@ -126,6 +166,13 @@ RequestResult run_one(const std::shared_ptr<grpc::Channel>& channel, const Reque
         if (spec.sampling->top_p) sp->set_top_p(*spec.sampling->top_p);
         if (spec.sampling->top_k) sp->set_top_k(*spec.sampling->top_k);
         if (spec.sampling->seed) sp->set_seed(*spec.sampling->seed);
+    }
+    for (const auto& mm : spec.mm_items) {
+        auto* item = submit->add_multimodal_items();
+        item->set_mm_hash(mm.mm_hash);
+        item->set_offset(mm.offset);
+        item->set_length(mm.length);
+        if (!mm.payload.empty()) item->set_payload(mm.payload);
     }
 
     const auto t0 = Clock::now();
@@ -182,8 +229,8 @@ int main(int argc, char** argv) {
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
         const auto f = split_char(line, '\t');
-        if (f.size() < 6 || f.size() > 8) {
-            std::cerr << "invalid TSV line (expected 6..8 fields, got " << f.size() << ")\n";
+        if (f.size() < 6 || f.size() > 9) {
+            std::cerr << "invalid TSV line (expected 6..9 fields, got " << f.size() << ")\n";
             return 2;
         }
         RequestSpec s;
@@ -213,14 +260,40 @@ int main(int argc, char** argv) {
             if (!sp[3].empty()) spec.seed = std::stoll(sp[3]);
             s.sampling = spec;
         }
-        if (f.size() == 8 && !f[7].empty()) {
+        if (f.size() >= 8 && !f[7].empty()) {
             s.prefix_pull_source = f[7];
+        }
+        if (f.size() == 9 && !f[8].empty()) {
+            for (const auto& entry : split_char(f[8], ';')) {
+                if (entry.empty()) continue;
+                const auto parts = split_char(entry, ',');
+                if (parts.size() != 4) {
+                    std::cerr << "invalid mm_item entry (expected hash_hex,offset,length,payload_path)\n";
+                    return 2;
+                }
+                MultimodalSpec mm;
+                if (!decode_hex(parts[0], mm.mm_hash)) {
+                    std::cerr << "invalid hex mm_hash: " << parts[0] << '\n';
+                    return 2;
+                }
+                mm.offset = std::stoull(parts[1]);
+                mm.length = std::stoull(parts[2]);
+                if (!parts[3].empty() && !read_file_bytes(parts[3], mm.payload)) {
+                    std::cerr << "failed to read mm payload file: " << parts[3] << '\n';
+                    return 2;
+                }
+                s.mm_items.push_back(std::move(mm));
+            }
         }
         specs.push_back(std::move(s));
     }
 
-    auto channel = grpc::CreateChannel(argv[1], grpc::InsecureChannelCredentials());
-    auto decode_channel = pd_mode ? grpc::CreateChannel(argv[2], grpc::InsecureChannelCredentials()) : nullptr;
+    grpc::ChannelArguments ch_args;
+    ch_args.SetMaxSendMessageSize(-1);
+    ch_args.SetMaxReceiveMessageSize(-1);
+    auto channel = grpc::CreateCustomChannel(argv[1], grpc::InsecureChannelCredentials(), ch_args);
+    auto decode_channel =
+        pd_mode ? grpc::CreateCustomChannel(argv[2], grpc::InsecureChannelCredentials(), ch_args) : nullptr;
     std::vector<RequestResult> results(specs.size());
     std::vector<std::thread> threads;
     threads.reserve(specs.size());
@@ -240,6 +313,7 @@ int main(int argc, char** argv) {
             }
             RequestSpec d_spec = specs[i];
             d_spec.stage = wire::STAGE_DECODE;
+            for (auto& mm : d_spec.mm_items) mm.payload.clear();
             if (d_spec.cancel_after > p_res.tokens.size()) d_spec.cancel_after -= p_res.tokens.size();
             auto d_res = run_one(decode_channel, d_spec, p_res.handoff_source, p_res.handoff_export_id);
             p_res.d_first_tok_ms = d_res.ttft_ms;

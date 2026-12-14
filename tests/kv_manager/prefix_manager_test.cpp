@@ -232,6 +232,68 @@ void full_lru_evicts_leaves_before_ancestors() {
     CHECK(cache.evict(0, 2) == std::vector<PrefixResource>({page(0, 8, 8), page(0, 4, 4)}));
 }
 
+void multimodal_block_hash_isolates_images_and_tracks_decode_tail() {
+    auto make_hash = [](std::uint8_t v) {
+        BlockHash h{};
+        h.fill(v);
+        return h;
+    };
+    const std::vector<std::int32_t> tokens = {10, 11, 99, 99, 99, 99, 20, 21, 30, 31, 32, 33};
+
+    // 1. 纯文本空 spans 与默认调用字节全等；图片页使用 tag=2 隔离同 token 碰撞。
+    BlockHashChain plain(4, "mm-ns");
+    plain.extend(tokens);
+    BlockHashChain plain_empty(4, "mm-ns");
+    plain_empty.extend(tokens, {});
+    CHECK(std::ranges::equal(plain.pages(), plain_empty.pages()));
+
+    const std::vector<MultimodalSpan> img_a = {{make_hash(0xAA), 2, 4}};
+    const std::vector<MultimodalSpan> img_b = {{make_hash(0xBB), 2, 4}};
+    BlockHashChain chain_a(4, "mm-ns");
+    chain_a.extend(tokens, img_a);
+    BlockHashChain chain_b(4, "mm-ns");
+    chain_b.extend(tokens, img_b);
+    CHECK(chain_a.pages().size() == 3);
+    CHECK(chain_a.pages()[0] != plain.pages()[0]);
+    CHECK(chain_a.pages()[0] != chain_b.pages()[0]);
+    CHECK(chain_a.pages()[1] != chain_b.pages()[1]);
+    // 图片之后的纯文本页通过链式 parent_hash 继承前置图片指纹。
+    CHECK(chain_a.pages()[2] != chain_b.pages()[2]);
+
+    // 2. 同图不同偏移/长度均产生不同哈希。
+    const std::vector<MultimodalSpan> img_a_shifted = {{make_hash(0xAA), 3, 4}};
+    const std::vector<MultimodalSpan> img_a_shorter = {{make_hash(0xAA), 2, 3}};
+    BlockHashChain chain_shifted(4, "mm-ns");
+    chain_shifted.extend(tokens, img_a_shifted);
+    BlockHashChain chain_shorter(4, "mm-ns");
+    chain_shorter.extend(tokens, img_a_shorter);
+    CHECK(chain_a.pages()[0] != chain_shifted.pages()[0]);
+    CHECK(chain_a.pages()[0] != chain_shorter.pages()[0]);
+
+    // 3. 尾页含图片截断，在后续 Decode extend(longer_tokens) 无参数续算时保持与全量建链字节全等。
+    BlockHashChain incremental(4, "mm-ns");
+    incremental.extend(std::span(tokens).first(6), img_a);  // 仅满 1 页 [0, 4)，[4, 6) 尾页含图尚未满页
+    CHECK(incremental.pages().size() == 1);
+    incremental.extend(tokens);  // Decode 补满第 2、3 页，沿用已绑定 img_a
+    CHECK(std::ranges::equal(incremental.pages(), chain_a.pages()));
+
+    // 4. 非法 span 与篡改已哈希历史页均 fail-fast。
+    auto expect_throw = [](auto fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+    };
+    const std::vector<MultimodalSpan> zero_len = {{make_hash(1), 0, 0}};
+    const std::vector<MultimodalSpan> overlapping = {{make_hash(1), 1, 3}, {make_hash(2), 3, 2}};
+    expect_throw([&] { BlockHashChain(4, "mm-ns").extend(tokens, zero_len); });
+    expect_throw([&] { BlockHashChain(4, "mm-ns").extend(tokens, overlapping); });
+    expect_throw([&] { incremental.extend(tokens, img_b); });
+}
+
 }  // namespace
 
 // 运行页哈希、混合前缀恢复和 pin 生命周期的测试。
@@ -242,4 +304,5 @@ int main() {
     exact_pins_protect_the_canonical_slot();
     pins_and_eviction_follow_resource_lifetimes();
     full_lru_evicts_leaves_before_ancestors();
+    multimodal_block_hash_isolates_images_and_tracks_decode_tail();
 }

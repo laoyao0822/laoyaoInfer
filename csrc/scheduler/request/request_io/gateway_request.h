@@ -1,10 +1,13 @@
 #pragma once
 
+#include "kv_manager/prefix_manager/block_hash.h"
+
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -47,6 +50,34 @@ struct SamplingParams {
            p.top_k >= 0;
 }
 
+// 完整多模态输入项：控制面仅感知区间指纹与不透明二进制 payload。
+struct MultimodalItem {
+    MultimodalSpan span{};
+    std::string payload;  // STAGE_PREFILL 须非空；STAGE_DECODE 允许为空。
+
+    bool operator==(const MultimodalItem&) const = default;
+};
+
+[[nodiscard]] inline bool is_valid_multimodal_items(std::span<const MultimodalItem> items, std::size_t prompt_size,
+                                                    bool require_payload) noexcept {
+    std::size_t prev_end = 0;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& s = items[i].span;
+        if (s.length == 0 || s.offset > prompt_size || s.length > prompt_size - s.offset) return false;
+        if (i > 0 && s.offset < prev_end) return false;
+        if (require_payload && items[i].payload.empty()) return false;
+        prev_end = s.offset + s.length;
+    }
+    return true;
+}
+
+[[nodiscard]] inline std::vector<MultimodalSpan> extract_multimodal_spans(std::span<const MultimodalItem> items) {
+    std::vector<MultimodalSpan> spans;
+    spans.reserve(items.size());
+    for (const auto& item : items) spans.push_back(item.span);
+    return spans;
+}
+
 struct GatewayRequest {
     enum class Stage { Prefill, Decode };
 
@@ -60,6 +91,8 @@ struct GatewayRequest {
     // 可选跨实例 KV 源提示（未开启跨实例传输时为空）。
     std::optional<RemoteKVHint> remote_kv;
     SamplingParams sampling = {};
+    // 可选有序不重叠多模态输入项（纯文本留空）。
+    std::vector<MultimodalItem> multimodal_items = {};
 };
 
 struct CancelRequest {

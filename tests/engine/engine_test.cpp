@@ -3,6 +3,7 @@
 #include "engine/planner/kv_delta_planner.h"
 #include "engine/result/step_result_collector.h"
 #include "engine/worker_channel/in_process_worker_channel.h"
+#include "engine/worker_channel/wire_codec.h"
 #include "kv_manager/kv_manager.h"
 #include "../kv_manager/kv_test_helper.h"
 
@@ -367,6 +368,53 @@ void step_result_collector_protocol_validation_and_draining() {
     }
 }
 
+void multimodal_prefix_hit_clipping_and_wire_codec_roundtrip() {
+    std::vector<std::vector<ExecutionPlan>> dispatched;
+    const std::vector<WorkerSpec> specs{{0, 4, {{.kind = CacheGroupKind::Full}}, {{0, 16, {0}}}}};
+    auto channel = std::make_unique<InProcessWorkerChannel>(
+        specs, [&](std::span<const ExecutionPlan> plans) { dispatched.emplace_back(plans.begin(), plans.end()); });
+    Engine engine(ParallelTopology({.tp_size = 1, .dp_size = 1}), std::move(channel), "mm-eng");
+    const auto layout = engine.start();
+    KVManager kv(layout);
+    const std::vector<TokenId> prompt(16, 100);
+
+    BlockHash h1{};
+    h1.fill(0x11);
+    BlockHash h2{};
+    h2.fill(0x22);
+    const MultimodalItem img1{.span = {h1, 0, 4}, .payload = "img1-bytes"};
+    const MultimodalItem img2{.span = {h2, 6, 4}, .payload = "img2-bytes"};
+    const std::vector<MultimodalSpan> spans = {img1.span, img2.span};
+
+    // Prefill 从 begin=4 开始（img1 [0, 4) 已被前缀命中，img2 [6, 10) 未命中）：仅保留 img2。
+    const KVManager::StepRequest sr{"mm-req", 4, 16, prompt, {}, true, spans};
+    CHECK(kv.prepare({&sr, 1}).admitted == 1);
+    engine.submit({.step_id = 1,
+                   .kind = StepKind::Prefill,
+                   .items = {{"mm-req", 4, 16, true, {0}}},
+                   .new_requests = {{"mm-req", prompt, 4, {}, std::nullopt, {}, {img1, img2}}}},
+                  kv);
+    CHECK(dispatched.size() == 1 && dispatched[0].size() == 1 && dispatched[0][0].new_requests.size() == 1);
+    CHECK(dispatched[0][0].new_requests[0].multimodal_items.size() == 1);
+    CHECK(dispatched[0][0].new_requests[0].multimodal_items[0] == img2);
+
+    // wire_codec 往返编码保持 MultimodalItem 字节全等。
+    const auto frame = wire::encode_execution_plan(dispatched[0][0]);
+    const auto decoded = wire::decode_execution_plan(std::span(frame).subspan(wire::kFrameHeaderBytes));
+    CHECK(decoded == dispatched[0][0]);
+
+    // Decode 首步永不下发 multimodal_items。
+    const KVManager::StepRequest sr_dec{"mm-dec", 16, 17, prompt, {}, false, spans};
+    CHECK(kv.prepare({&sr_dec, 1}).admitted == 1);
+    engine.submit({.step_id = 2,
+                   .kind = StepKind::Decode,
+                   .items = {{"mm-dec", 16, 17, true, {0}}},
+                   .new_requests = {{"mm-dec", prompt, 4, {}, 7, {}, {img1, img2}}}},
+                  kv);
+    CHECK(dispatched.size() == 2 && dispatched[1][0].new_requests.size() == 1);
+    CHECK(dispatched[1][0].new_requests[0].multimodal_items.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -376,5 +424,6 @@ int main() {
     custom_planner_factory_mounts_extra_planner();
     multi_dp_parallel_output_aggregation_ep_dummy_and_transfers();
     step_result_collector_protocol_validation_and_draining();
+    multimodal_prefix_hit_clipping_and_wire_codec_roundtrip();
     return 0;
 }

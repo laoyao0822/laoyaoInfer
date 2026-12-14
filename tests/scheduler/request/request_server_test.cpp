@@ -228,6 +228,98 @@ void sampling_params_decode_defaults_and_reject_invalid() {
     check_invalid("bad-k-neg", [](wire::SubmitRequest& r) { r.mutable_sampling()->set_top_k(-1); });
 }
 
+void multimodal_items_decode_and_reject_invalid() {
+    Instance instance;
+    const std::string h32(32, '\x5A');
+
+    auto send = [&](const std::string& id, wire::Stage stage, auto configure) {
+        auto ctx = std::make_unique<grpc::ClientContext>();
+        ctx->set_deadline(std::chrono::system_clock::now() + 10s);
+        auto stream = instance.gateway->Run(ctx.get());
+        wire::RequestCommand cmd;
+        auto* req = cmd.mutable_submit();
+        req->set_request_id(id);
+        for (int t = 0; t < 8; ++t) req->add_prompt_token_ids(100 + t);
+        req->set_max_new_tokens(4);
+        req->set_entry_stage(stage);
+        configure(*req);
+        CHECK(stream->Write(cmd));
+        return std::pair{std::move(ctx), std::move(stream)};
+    };
+    auto check_invalid = [&](const std::string& id, wire::Stage stage, auto configure) {
+        auto [ctx, s] = send(id, stage, configure);
+        wire::RequestEvent ev;
+        CHECK(!s->Read(&ev) && s->Finish().error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    };
+
+    // Prefill 带有效 payload 通过。
+    {
+        auto [ctx, s] = send("mm-prefill-ok", wire::STAGE_PREFILL, [&](wire::SubmitRequest& r) {
+            auto* m = r.add_multimodal_items();
+            m->set_mm_hash(h32);
+            m->set_offset(2);
+            m->set_length(3);
+            m->set_payload("patch-bytes");
+        });
+        const auto got = instance.next<GatewayRequest>();
+        CHECK(got.multimodal_items.size() == 1);
+        CHECK(got.multimodal_items[0].span.offset == 2 && got.multimodal_items[0].span.length == 3);
+        CHECK(got.multimodal_items[0].payload == "patch-bytes");
+        instance.io.enqueue_output({"mm-prefill-ok", {7}, FinishReason::Length});
+        wire::RequestEvent ev;
+        CHECK(s->Read(&ev) && !s->Read(&ev) && s->Finish().ok());
+    }
+
+    // Decode 仅带 MultimodalSpan（payload 允许为空）通过。
+    {
+        auto [ctx, s] = send("mm-decode-ok", wire::STAGE_DECODE, [&](wire::SubmitRequest& r) {
+            auto* m = r.add_multimodal_items();
+            m->set_mm_hash(h32);
+            m->set_offset(1);
+            m->set_length(4);
+        });
+        const auto got = instance.next<GatewayRequest>();
+        CHECK(got.multimodal_items.size() == 1 && got.multimodal_items[0].payload.empty());
+        instance.io.enqueue_output({"mm-decode-ok", {7}, FinishReason::Length});
+        wire::RequestEvent ev;
+        CHECK(s->Read(&ev) && !s->Read(&ev) && s->Finish().ok());
+    }
+
+    // Prefill 空 payload、非法 hash 长度、越界、零长、重叠均拒绝。
+    check_invalid("mm-empty-payload", wire::STAGE_PREFILL, [&](wire::SubmitRequest& r) {
+        auto* m = r.add_multimodal_items();
+        m->set_mm_hash(h32);
+        m->set_offset(1);
+        m->set_length(2);
+    });
+    check_invalid("mm-bad-hash", wire::STAGE_PREFILL, [&](wire::SubmitRequest& r) {
+        auto* m = r.add_multimodal_items();
+        m->set_mm_hash("short");
+        m->set_offset(1);
+        m->set_length(2);
+        m->set_payload("x");
+    });
+    check_invalid("mm-oob", wire::STAGE_PREFILL, [&](wire::SubmitRequest& r) {
+        auto* m = r.add_multimodal_items();
+        m->set_mm_hash(h32);
+        m->set_offset(6);
+        m->set_length(3);
+        m->set_payload("x");
+    });
+    check_invalid("mm-overlap", wire::STAGE_PREFILL, [&](wire::SubmitRequest& r) {
+        auto* m0 = r.add_multimodal_items();
+        m0->set_mm_hash(h32);
+        m0->set_offset(1);
+        m0->set_length(3);
+        m0->set_payload("a");
+        auto* m1 = r.add_multimodal_items();
+        m1->set_mm_hash(h32);
+        m1->set_offset(3);
+        m1->set_length(2);
+        m1->set_payload("b");
+    });
+}
+
 }  // namespace
 
 int main() {
@@ -235,4 +327,5 @@ int main() {
     disconnect_keeps_id_until_terminal_output();
     instance_shutdown_delivers_final_cancels();
     sampling_params_decode_defaults_and_reject_invalid();
+    multimodal_items_decode_and_reject_invalid();
 }

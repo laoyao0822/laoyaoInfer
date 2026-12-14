@@ -19,9 +19,10 @@ from laoyao_infer.attention.mla_dsa_attn import MlaDsaAttention
 from laoyao_infer.layers.latent_moe import DenseMLP, LatentMoE
 from laoyao_infer.layers.linear import ColumnParallelLinear, VocabParallelEmbedding
 from laoyao_infer.layers.norm import AttnResidual, RMSNorm
+from laoyao_infer.models.kimi_k3_vision import KimiK3VisionTower
 from laoyao_infer.worker.forward_context import get_forward_context
 
-_IGNORED_MM_PREFIXES = ("vision_tower.", "mm_projector.")
+_VISION_PREFIXES = ("vision_tower.", "mm_projector.")
 
 _MLA_KV_FORMATS: dict[str, KVCacheFormat] = {
     "auto": KVCacheFormat.BF16,
@@ -247,6 +248,8 @@ class KimiLinearForCausalLM(nn.Module):
         dtype: torch.dtype,
         device: torch.device,
         cache_dtypes: Optional[CacheDtypeConfig] = None,
+        *,
+        load_vision: bool = True,
     ) -> None:
         super().__init__()
         self.config = config
@@ -292,13 +295,22 @@ class KimiLinearForCausalLM(nn.Module):
         # 1-indexed 目标层号 -> aux_hidden_out 拼接槽位（供 DSpark / EAGLE 零拷贝采集）。
         self._aux_layer_slot: dict[int, int] = {}
 
+        vision_cfg = config.get("vision_config")
+        self.vision_tower: Optional[KimiK3VisionTower] = (
+            KimiK3VisionTower(vision_cfg, dtype, device)
+            if (load_vision and isinstance(vision_cfg, dict))
+            else None
+        )
+        raw_media_pad = config.get("media_placeholder_token_id")
+        self.media_placeholder_token_id: Optional[int] = int(raw_media_pad) if raw_media_pad is not None else None
+
     def set_aux_hidden_layer_ids(self, layer_ids: Sequence[int]) -> None:
         self._aux_layer_slot = {int(lid): slot for slot, lid in enumerate(layer_ids)}
 
     def should_load_weight(self, name: str) -> bool:
-        """Skip vision weights and non-local EP experts before reading them from safetensors shards."""
-        if name.startswith(_IGNORED_MM_PREFIXES):
-            return False
+        """Skip vision weights on decode/text-only instances and non-local EP experts before reading shards."""
+        if name.startswith(_VISION_PREFIXES):
+            return self.vision_tower is not None
         stripped = name.removeprefix("language_model.")
         marker = ".block_sparse_moe.experts."
         pos = stripped.find(marker)
@@ -308,8 +320,14 @@ class KimiLinearForCausalLM(nn.Module):
             return self._expert_lo <= expert_id < self._expert_hi
         return True
 
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        hidden = self.embed_tokens(input_ids)
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        inputs_embeds: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        hidden = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         aux_out = get_forward_context().aux_hidden_out if self._aux_layer_slot else None
         h_dim = self.hidden_size
 
@@ -461,7 +479,9 @@ class KimiLinearForCausalLM(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         loaded_top: set[str] = set()
         for raw_name, tensor in weights:
-            if raw_name.startswith(_IGNORED_MM_PREFIXES):
+            if raw_name.startswith(_VISION_PREFIXES):
+                if self.vision_tower is not None:
+                    self.vision_tower.load_weight(raw_name, tensor)
                 continue
             name = raw_name.removeprefix("language_model.")
             if name == "model.embed_tokens.weight":
@@ -539,3 +559,5 @@ class KimiLinearForCausalLM(nn.Module):
             or "model.output_attn_res_proj.weight" not in loaded_top
         ):
             raise ValueError("checkpoint missing output_attn_res weights")
+        if self.vision_tower is not None:
+            self.vision_tower.verify_loaded()

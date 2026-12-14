@@ -30,10 +30,11 @@ std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveReque
     });
     if (waiting.size() > max_candidates) waiting.resize(max_candidates);
 
-    auto probe_domain = [&](std::span<const TokenId> prompt, std::size_t dp) -> std::size_t {
+    auto probe_domain = [&](const GatewayRequest& input, std::size_t dp) -> std::size_t {
         if (!probe_matched) return 0;
         const std::array<std::span<const PoolId>, 1> sets{allowed_pools(dp)};
-        return kv_manager.prefix_hits_by_pools(prompt, sets, /*for_prefill=*/true)[0];
+        const auto mm_spans = extract_multimodal_spans(input.multimodal_items);
+        return kv_manager.prefix_hits_by_pools(input.prompt_token_ids, sets, /*for_prefill=*/true, mm_spans)[0];
     };
 
     std::vector<std::size_t> unbound_indices;
@@ -50,7 +51,7 @@ std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveReque
             for (const auto idx : unbound_indices) {
                 const auto* req = waiting[idx];
                 placement_.bind(req->input().request_id, 0);
-                out[idx] = {req, 0, probe_domain(req->input().prompt_token_ids, 0), true};
+                out[idx] = {req, 0, probe_domain(req->input(), 0), true};
             }
         } else {
             const auto page_size = kv_manager.page_size();
@@ -62,11 +63,13 @@ std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveReque
             std::vector<RouteRequest> route_reqs;
             route_reqs.reserve(unbound_indices.size());
             for (const auto idx : unbound_indices) {
-                const auto& prompt = waiting[idx]->input().prompt_token_ids;
-                auto hits = kv_manager.prefix_hits_by_pools(prompt, pool_views, probe_matched);
+                const auto& in = waiting[idx]->input();
+                const auto& prompt = in.prompt_token_ids;
+                const auto mm_spans = extract_multimodal_spans(in.multimodal_items);
+                auto hits = kv_manager.prefix_hits_by_pools(prompt, pool_views, probe_matched, mm_spans);
                 // 优先偏好热主池命中；若全部域主池命中为 0 且配置了 L2（如 HiSparse 下 KDA/SWA 降级到 L2），再按 allowed_pools 感知本域主池+L2 亲和。
                 if (has_l2 && std::ranges::all_of(hits, [](std::size_t h) { return h == 0; })) {
-                    hits = kv_manager.prefix_hits_by_pools(prompt, allowed_views, probe_matched);
+                    hits = kv_manager.prefix_hits_by_pools(prompt, allowed_views, probe_matched, mm_spans);
                 }
                 hit_storage.push_back(std::move(hits));
                 route_reqs.push_back({
@@ -84,7 +87,7 @@ std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveReque
                 const auto matched =
                     !probe_matched ? std::size_t{0}
                                    : (placement_.allowed_pools(dp).size() > placement_.hbm_pools(dp).size()
-                                          ? probe_domain(req->input().prompt_token_ids, dp)
+                                          ? probe_domain(req->input(), dp)
                                           : hit_storage[k][dp]);
                 out[idx] = {req, dp, matched, true};
             }
@@ -95,7 +98,7 @@ std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveReque
         if (out[i].newly_bound) continue;
         const auto* req = waiting[i];
         const auto dp = *placement_.domain_of(req->input().request_id);
-        out[i] = {req, dp, probe_domain(req->input().prompt_token_ids, dp), false};
+        out[i] = {req, dp, probe_domain(req->input(), dp), false};
     }
     return out;
 }

@@ -50,7 +50,8 @@ public:
     virtual void submit_pull(const std::string& request_id, const RemoteKVHint& hint,
                              std::span<const TokenId> prompt_token_ids,
                              std::span<const PoolId> allowed_pools,
-                             std::span<const PoolId> target_pools) = 0;
+                             std::span<const PoolId> target_pools,
+                             std::span<const MultimodalSpan> mm_spans = {}) = 0;
 
     // 取消在途拉取（如客户端在 Waiting 阶段取消请求）。
     virtual void cancel_pull(const std::string& request_id) = 0;

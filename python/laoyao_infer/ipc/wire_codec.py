@@ -11,7 +11,7 @@ import struct
 from typing import Optional, Sequence, Union
 
 FRAME_HEADER_BYTES = 5
-MAX_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024
+MAX_FRAME_PAYLOAD_BYTES = 256 * 1024 * 1024
 
 
 class MsgType(IntEnum):
@@ -159,6 +159,14 @@ class SamplingParams:
 
 
 @dataclass
+class MultimodalItem:
+    mm_hash: bytes = b""
+    offset: int = 0
+    length: int = 0
+    payload: bytes = b""
+
+
+@dataclass
 class NewRequestExec:
     request_id: str = ""
     prompt_token_ids: list[int] = field(default_factory=list)
@@ -170,6 +178,7 @@ class NewRequestExec:
     slots: list[GroupSlotDelta] = field(default_factory=list)
     initial_decode_token: Optional[int] = None
     sampling: SamplingParams = field(default_factory=SamplingParams)
+    multimodal_items: list[MultimodalItem] = field(default_factory=list)
 
 
 @dataclass
@@ -370,6 +379,12 @@ class _Reader:
         self._pos += n
         return raw
 
+    def fixed_bytes(self, n: int) -> bytes:
+        self._require(n)
+        raw = bytes(self._buf[self._pos : self._pos + n])
+        self._pos += n
+        return raw
+
     def s(self) -> str:
         return self.b().decode("utf-8")
 
@@ -512,6 +527,15 @@ def decode_execution_plan(payload: bytes | memoryview) -> ExecutionPlan:
                     top_k=r.i32(),
                     seed=r.opt_i64(),
                 ),
+                multimodal_items=[
+                    MultimodalItem(
+                        mm_hash=r.fixed_bytes(32),
+                        offset=r.u64(),
+                        length=r.u64(),
+                        payload=r.b(),
+                    )
+                    for _ in range(r.u32())
+                ],
             )
         )
 

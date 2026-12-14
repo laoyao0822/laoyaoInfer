@@ -52,6 +52,12 @@ public:
         if (!s.empty()) std::memcpy(buf_.data() + pos, s.data(), s.size());
     }
 
+    void raw(std::span<const std::uint8_t> bytes) {
+        const auto pos = buf_.size();
+        buf_.resize(pos + bytes.size());
+        if (!bytes.empty()) std::memcpy(buf_.data() + pos, bytes.data(), bytes.size());
+    }
+
     void opt_u64(const std::optional<std::uint64_t>& v) {
         flag(v.has_value());
         if (v) u64(*v);
@@ -133,6 +139,12 @@ public:
         std::string s(reinterpret_cast<const char*>(data_.data() + pos_), len);
         pos_ += len;
         return s;
+    }
+
+    void raw(std::span<std::uint8_t> dst) {
+        require(dst.size());
+        if (!dst.empty()) std::memcpy(dst.data(), data_.data() + pos_, dst.size());
+        pos_ += dst.size();
     }
 
     [[nodiscard]] std::optional<std::uint64_t> opt_u64() {
@@ -325,6 +337,13 @@ std::vector<std::uint8_t> encode_execution_plan(const ExecutionPlan& plan) {
         w.f32(req.sampling.top_p);
         w.i32(req.sampling.top_k);
         w.opt_i64(req.sampling.seed);
+        w.count(req.multimodal_items.size());
+        for (const auto& mm : req.multimodal_items) {
+            w.raw(mm.span.mm_hash);
+            w.u64(mm.span.offset);
+            w.u64(mm.span.length);
+            w.str(mm.payload);
+        }
     }
     w.count(plan.cached_requests.size());
     for (const auto& req : plan.cached_requests) {
@@ -543,6 +562,16 @@ ExecutionPlan decode_execution_plan(std::span<const std::uint8_t> payload) {
         req.sampling.top_p = r.f32();
         req.sampling.top_k = r.i32();
         req.sampling.seed = r.opt_i64();
+        const auto num_mm = static_cast<std::size_t>(r.u32());
+        req.multimodal_items.reserve(num_mm);
+        for (std::size_t j = 0; j < num_mm; ++j) {
+            MultimodalItem mm;
+            r.raw(mm.span.mm_hash);
+            mm.span.offset = static_cast<std::size_t>(r.u64());
+            mm.span.length = static_cast<std::size_t>(r.u64());
+            mm.payload = r.str();
+            req.multimodal_items.push_back(std::move(mm));
+        }
         plan.new_requests.push_back(std::move(req));
     }
 

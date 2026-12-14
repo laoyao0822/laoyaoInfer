@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <thread>
@@ -51,6 +52,24 @@ bool decode_submit(const wire::SubmitRequest& src, GatewayRequest& dst) {
         if (sp.has_seed()) dst.sampling.seed = sp.seed();
     }
     if (!is_valid_sampling_params(dst.sampling)) return false;
+    dst.multimodal_items.reserve(static_cast<std::size_t>(src.multimodal_items_size()));
+    for (const auto& mm : src.multimodal_items()) {
+        if (mm.mm_hash().size() != sizeof(BlockHash) ||
+            mm.offset() > std::numeric_limits<std::size_t>::max() ||
+            mm.length() > std::numeric_limits<std::size_t>::max()) {
+            return false;
+        }
+        MultimodalItem item;
+        std::memcpy(item.span.mm_hash.data(), mm.mm_hash().data(), sizeof(BlockHash));
+        item.span.offset = static_cast<std::size_t>(mm.offset());
+        item.span.length = static_cast<std::size_t>(mm.length());
+        item.payload = mm.payload();
+        dst.multimodal_items.push_back(std::move(item));
+    }
+    const bool require_payload = dst.entry_stage == GatewayRequest::Stage::Prefill;
+    if (!is_valid_multimodal_items(dst.multimodal_items, dst.prompt_token_ids.size(), require_payload)) {
+        return false;
+    }
     return true;
 }
 
@@ -122,6 +141,7 @@ public:
 
     bool start(const std::string& address, const std::vector<grpc::Service*>& extra_services, int* bound_port) {
         grpc::ServerBuilder builder;
+        builder.SetMaxReceiveMessageSize(-1);
         int port = 0;
         builder.AddListeningPort(address, grpc::InsecureServerCredentials(), &port);
         builder.RegisterService(&service_);

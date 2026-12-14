@@ -66,4 +66,4 @@ python/laoyao_infer/
   - **混合 `tp_size > 1`（如 `DP=4, TP=2, EP=8`）顺带减算**：在 `router / routed_down / routed_norm / routed_up` 前即按 TP 切分本卡 `chunk_len` 行，三阶段合并后再执行唯一 1 次 `tp_all_gather`，同步省去 `tp_size` 倍稠密投影算力；EP 通信原语统一收口在 `ParallelState.{ep_all_gather, ep_reduce_scatter}`，直调 `laoyaoOps` SM103 AOT **MNNVL 3-stage Lamport AG/RS**（小中包低 CTA 无锁直传 + 大包单发射 Hypercube AG / 1-Hop Peer-Burst 精确 FP32 RS，全路径零 NCCL 与零静默回退）。
 - **权重兼容**：同时支持加载真实 checkpoint 的 `language_model.` 前缀、`A_log` 末尾 0 填充裁剪（`[128] -> [96]`）、`kv_b_proj` 加载期直接切片为权重吸收态 `W_UK [H_local, 128, 512]` 与 `W_UV^T [H_local, 128, 512]`（零额外 HBM）、预量化 `w{1,2,3}.weight_packed` + `weight_scale`（EP 原地打包 8 行交错 + UTCCP `int32` SF，非 EP 重排 `SWIZZLE_32_4_4`），以及合成测试的小规模 BF16/MXFP4 权重。
 
-返回 [Python GPU Worker 总览](gpu-worker.md) · [KDA-over-EP 跨 DP/EP 头分片](kda-over-ep.md) · [Attention 与显存自治](attention-cache.md) · [GPU / 共享 DRAM 物理池](kv-pool.md) · [DSpark 专有设计](dspark.md)
+返回 [Python GPU Worker 总览](gpu-worker.md) · [多模态推理架构](multimodal.md) · [KDA-over-EP 跨 DP/EP 头分片](kda-over-ep.md) · [Attention 与显存自治](attention-cache.md) · [GPU / 共享 DRAM 物理池](kv-pool.md) · [DSpark 专有设计](dspark.md)

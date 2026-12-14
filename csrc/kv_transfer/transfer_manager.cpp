@@ -285,7 +285,7 @@ void TransferManager::cancel_export(const std::string& request_id) {
 
 void TransferManager::submit_pull(const std::string& request_id, const RemoteKVHint& hint,
                                   std::span<const TokenId> prompt_token_ids, std::span<const PoolId> allowed_pools,
-                                  std::span<const PoolId> target_pools) {
+                                  std::span<const PoolId> target_pools, std::span<const MultimodalSpan> mm_spans) {
     if (request_to_pull_.contains(request_id)) return;
     if (hint.source_address.empty()) {
         throw std::invalid_argument("RemoteKVHint requires non-empty source_address");
@@ -300,13 +300,14 @@ void TransferManager::submit_pull(const std::string& request_id, const RemoteKVH
     job.request_id = request_id;
     job.hint = hint;
     job.prompt_tokens.assign(prompt_token_ids.begin(), prompt_token_ids.end());
+    job.mm_spans.assign(mm_spans.begin(), mm_spans.end());
     job.allowed_pools.assign(allowed_pools.begin(), allowed_pools.end());
     job.target_pools.assign(target_pools.begin(), target_pools.end());
     job.phase = PullJob::Phase::Acquiring;
 
     std::vector<BlockHash> hashes;
     if (hint.mode == RemoteKVHint::Mode::PrefixPull) {
-        hashes = kv_manager_.block_hashes(prompt_token_ids);
+        hashes = kv_manager_.block_hashes(prompt_token_ids, mm_spans);
         if (hashes.empty()) {
             // 不足 1 个完整页时无需跨实例拉前缀，直接返回空命中交由本地 Prefill。
             pull_outcomes_.push_back({request_id, true, false, 0, {}});
@@ -680,6 +681,7 @@ void TransferManager::on_acquire_done(PullJob& job, KVTransferClient::AcquireRes
         .allowed_pools = job.allowed_pools,
         .allocate_targets = true,
         .target_pools = job.target_pools,
+        .mm_spans = job.mm_spans,
     };
     auto batch = kv_manager_.exchange({&kv_req, 1});
     job.pending = batch.grants.front().pending;

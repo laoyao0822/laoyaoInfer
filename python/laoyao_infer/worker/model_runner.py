@@ -42,6 +42,7 @@ from laoyao_infer.worker.cuda_graph_runner import (
 )
 from laoyao_infer.worker.forward_context import ForwardContext, StepBatch, set_forward_context
 from laoyao_infer.worker.local_transfer_executor import LocalTransferExecutor, StepTransferHandles
+from laoyao_infer.worker.multimodal import MultimodalRuntime
 from laoyao_infer.worker.request_slots import RequestSlots
 
 
@@ -125,11 +126,24 @@ class ModelRunner:
             indexer_kv_dtype=config.indexer_kv_dtype,
             linear_state_dtype=config.linear_state_dtype,
         )
-        self.model = build_model(self.model_config, self.device, config.dtype, cache_dtypes)
+        self.model = build_model(
+            self.model_config,
+            self.device,
+            config.dtype,
+            cache_dtypes,
+            load_vision=(config.role != "decode"),
+        )
         self.model.eval()
         key_filter = getattr(self.model, "should_load_weight", None)
         self.model.load_weights(
             iter_safetensors_weights(config.model_path, key_filter=key_filter, rank=ps.rank, world_size=ps.world_size)
+        )
+        self.multimodal = MultimodalRuntime(
+            vision_tower=getattr(self.model, "vision_tower", None),
+            media_placeholder_token_id=getattr(self.model, "media_placeholder_token_id", None),
+            hidden_size=int(self.model_config["hidden_size"]),
+            dtype=self.dtype,
+            device=self.device,
         )
 
         self.target_attn_backends: list[AttentionBackend] = []
@@ -511,6 +525,7 @@ class ModelRunner:
         if self._transfer_executor is not None:
             self._transfer_executor.drain_all()
             self._transfer_executor = None
+        self.multimodal.clear()
         if self.speculator is not None:
             self.speculator.close()
         if self.cuda_graph_runner is not None:
@@ -550,6 +565,7 @@ class ModelRunner:
         is_dummy: bool = False,
         aux_hidden_out: Optional[torch.Tensor] = None,
         layer_ready_events: Optional[dict[tuple[int, int], torch.cuda.Event]] = None,
+        inputs_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         ps = get_parallel_state()
         exec_batch = local_batch if local_batch is not None else batch
@@ -581,6 +597,8 @@ class ModelRunner:
             aux_events=self._aux_events,
         )
         with set_forward_context(ctx):
+            if inputs_embeds is not None:
+                return self.model(exec_batch.input_ids, exec_batch.positions, inputs_embeds=inputs_embeds)
             return self.model(exec_batch.input_ids, exec_batch.positions)
 
     def _build_step_batch(
@@ -701,6 +719,7 @@ class ModelRunner:
         if plan.finished_request_ids:
             freed = self.request_slots.free_requests(plan.finished_request_ids)
             if freed:
+                self.multimodal.free_slots(freed)
                 for backend in self.attn_backends:
                     backend.free_slots(freed)
                 if self.speculator is not None:
@@ -745,6 +764,7 @@ class ModelRunner:
                 max_new_tokens=req.max_new_tokens,
                 is_decode_without_handoff=(plan.kind == ExecutionKind.DECODE and req.initial_decode_token is None),
             )
+            self.multimodal.register_request(slot, req)
             items.append((req, slot))
             for delta in req.slots:
                 deltas_by_group[delta.local_group_id].append((slot, True, delta))
@@ -890,6 +910,15 @@ class ModelRunner:
                         dtype=self.dtype,
                         device=self.device,
                     )
+            exec_batch = local_batch if local_batch is not None else batch
+            inputs_embeds: Optional[torch.Tensor] = None
+            if not batch.is_decode and self.multimodal.has_active_requests:
+                inputs_embeds = self.multimodal.build_inputs_embeds(
+                    items,
+                    exec_batch,
+                    self.model.embed_tokens,
+                    pcp_layout=pcp_layout,
+                )
             hidden_states = self._run_forward(
                 batch,
                 local_batch=local_batch,
@@ -898,6 +927,7 @@ class ModelRunner:
                 is_dummy=False,
                 aux_hidden_out=aux_hidden_prefill,
                 layer_ready_events=layer_ready_events,
+                inputs_embeds=inputs_embeds,
             )
 
         # 5. 仅对 sample=True 请求计算 logits、跨 TP 广播采样结果并原地写回 last_sampled_token。

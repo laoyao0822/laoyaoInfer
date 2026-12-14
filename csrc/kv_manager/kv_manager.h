@@ -38,7 +38,8 @@ public:
     [[nodiscard]] const std::string& cache_namespace() const { return cache_namespace_; }
     [[nodiscard]] std::span<const CacheGroup> groups() const { return prefixes_.groups(); }
     // 计算给定 token 序列的链式逻辑页哈希（纯只读，不修改请求表）。
-    [[nodiscard]] std::vector<BlockHash> block_hashes(std::span<const std::int32_t> token_ids) const;
+    [[nodiscard]] std::vector<BlockHash> block_hashes(std::span<const std::int32_t> token_ids,
+                                                      std::span<const MultimodalSpan> mm_spans = {}) const;
     // 控制线程读取容量快照（数组下标即 PoolId）；include_reclaimable=true 时额外计入 pins == 0 可回收缓存供监控与负载均衡使用。
     [[nodiscard]] std::vector<PoolCapacity> capacities(bool include_reclaimable = false) const;
     // 读取各物理池静态元信息（PoolTier、所属域、配对降级池与 TP 共享标记）。
@@ -53,7 +54,7 @@ public:
     // for_prefill=true 时按组件规则为非可原地重算组保留末 token。
     [[nodiscard]] std::vector<std::size_t> prefix_hits_by_pools(
         std::span<const std::int32_t> token_ids, std::span<const std::span<const PoolId>> pool_sets,
-        bool for_prefill = false) const;
+        bool for_prefill = false, std::span<const MultimodalSpan> mm_spans = {}) const;
     // 按序结算 PendingKV 与 MigrationLease 回报、释放退出请求、成批匹配前缀入表，并按需执行水位 Drop 与颁发新迁址租约。
     [[nodiscard]] BatchResult exchange(std::span<const Request> requests = {},
                                        std::span<const Completion> completions = {},
@@ -81,7 +82,8 @@ private:
                                          std::vector<std::shared_ptr<const MigrationLease>>* promotions);
     Grant acquire(const Request& request);
     RequestKV& acquire_local(const std::string& request_id, std::span<const std::int32_t> token_ids,
-                             std::span<const PoolId> allowed_pools, std::size_t max_match_tokens);
+                             std::span<const PoolId> allowed_pools, std::size_t max_match_tokens,
+                             std::span<const MultimodalSpan> mm_spans = {});
     std::shared_ptr<const PendingKV> claim(const Request& request, const RequestKV& local);
     bool settle(const Completion& completion);
     void apply_prefix_resource(RequestKV& req, const PrefixResource& resource);

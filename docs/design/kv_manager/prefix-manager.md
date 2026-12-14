@@ -7,7 +7,7 @@
 
 每个共享域推理实例的 `KVManager` 全局仅持 1 份 `PrefixManager`，统一索引本域内全部 GPU 的 HBM 池与整机共享 DRAM 池，维护 `BlockHash → PrefixEntry` 映射（避免多 DP 拆分多份前缀索引）。[索引接口](../../../csrc/kv_manager/prefix_manager/prefix_manager.h) · [哈希链接口](../../../csrc/kv_manager/prefix_manager/block_hash.h)
 
-- **链式块哈希**：一个哈希块对应一个完整逻辑页，从命名空间根哈希 `H[0]` 开始逐页计算 `H[i] = SHA256(H[i-1], page_tokens)`。P 和 D 在权重与 KV 布局兼容时共用同一命名空间即可跨实例复用。`BlockHashChain` 只追加计算新增整页。
+- **链式块哈希**：一个哈希块对应一个完整逻辑页，从命名空间根哈希 `H[0]` 开始逐页计算 `H[i] = SHA256(H[i-1], page_tokens)`（含多模态区间重叠时自动混入 `mm-hash` 与页内相对偏移，见 [多模态推理架构](../worker/multimodal.md)）。P 和 D 在权重与 KV 布局兼容时共用同一命名空间即可跨实例复用。`BlockHashChain` 只追加计算新增整页。
 - **按组存放资源**：每个 `PrefixEntry` 对应一个页边界，按 `group_id` 存放该组的 `PrefixResource`（含页末位置 `end` 与跨池物理页列表 `pages`）。`PrefixKey{hash, group_id}` 唯一定位一个槽位。[键与资源定义](../../../csrc/kv_manager/prefix_manager/prefix_resource.h)
 
 设页末位置为 `n`，SWA 窗口长度为 `W`：

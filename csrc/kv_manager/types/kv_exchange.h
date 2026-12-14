@@ -25,6 +25,8 @@ struct Request {
     // 可选：为所有 produces == true 的目标段一次性原子预留目标物理页并挂在 PendingKV::dst_pages() 上托管（OOM 时 grant.pending 为空）。
     bool allocate_targets = false;
     std::span<const PoolId> target_pools{};
+    // 可选：与 token_ids 对应的有序不重叠多模态区间，用于 BlockHashChain 混入 mm-hash。
+    std::span<const MultimodalSpan> mm_spans{};
 };
 
 // 一条查询可恢复的前缀长度，单位为 token。
@@ -71,6 +73,7 @@ struct StepRequest {
     std::span<const std::int32_t> prompt_tokens{};
     std::span<const PoolId> allowed_pools{};
     bool is_prefill = false;  // prompt_tokens 非空时生效：非可重算组保留末 token 供 Prefill 采样。
+    std::span<const MultimodalSpan> mm_spans{};
 };
 
 // 批量 prepare() 返回的放行前缀条数及每条放行请求的实际命中前缀长度。

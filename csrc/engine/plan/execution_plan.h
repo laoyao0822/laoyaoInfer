@@ -56,6 +56,8 @@ struct NewRequestExec {
     std::vector<GroupSlotDelta> slots = {};
     std::optional<TokenId> initial_decode_token = std::nullopt;
     SamplingParams sampling = {};
+    // 仅 Prefill 首步且未被前缀命中覆盖的多模态输入项（非首 PP stage / Decode 步为空）。
+    std::vector<MultimodalItem> multimodal_items = {};
 
     bool operator==(const NewRequestExec&) const = default;
 };

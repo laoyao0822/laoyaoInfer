@@ -35,6 +35,8 @@ struct NewRequestMeta {
     // P->D 交接进入 Decode 首步时，P 侧末块已采样的首 token（写入 Worker 侧 last_sampled_token）。
     std::optional<TokenId> initial_decode_token = std::nullopt;
     SamplingParams sampling = {};
+    // Prefill 首步携带的多模态输入项（Decode 步为空；Engine 下发前按 initial_begin 裁剪已命中项）。
+    std::vector<MultimodalItem> multimodal_items = {};
 
     bool operator==(const NewRequestMeta&) const = default;
 };

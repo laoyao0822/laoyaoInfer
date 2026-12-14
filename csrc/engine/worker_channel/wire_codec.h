@@ -13,7 +13,7 @@ namespace laoyao::infer::wire {
 
 // 跨进程二进制帧头长度：[4B uint32 payload_size][1B uint8 msg_type]（均为小端）。
 inline constexpr std::size_t kFrameHeaderBytes = 5;
-inline constexpr std::uint32_t kMaxFramePayloadBytes = 64u * 1024u * 1024u;
+inline constexpr std::uint32_t kMaxFramePayloadBytes = 256u * 1024u * 1024u;
 
 enum class MsgType : std::uint8_t {
     HandshakeProbe = 1,       // Worker -> Engine: WorkerSpec
