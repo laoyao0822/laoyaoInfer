@@ -88,11 +88,13 @@ KVTransferClient::AcquireResult KVTransferClient::acquire_export(const std::stri
 KVTransferClient::AcquireResult KVTransferClient::acquire_prefix(const std::string& peer_address,
                                                                  const std::string& cache_namespace,
                                                                  std::size_t page_size,
-                                                                 std::span<const BlockHash> hashes) {
+                                                                 std::span<const BlockHash> hashes,
+                                                                 std::size_t min_tokens) {
     transfer::v1::AcquireSourceRequest req;
     auto* pq = req.mutable_prefix();
     pq->set_cache_namespace(cache_namespace);
     pq->set_page_size(page_size);
+    pq->set_min_tokens(min_tokens);
     for (const auto& h : hashes) {
         pq->add_block_hashes(reinterpret_cast<const char*>(h.data()), h.size());
     }

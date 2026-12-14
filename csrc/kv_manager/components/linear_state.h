@@ -57,6 +57,7 @@ public:
     bool can_publish(std::size_t end) const {
         return checkpoint_interval_ > 0 && end > 0 && end % checkpoint_interval_ == 0;
     }
+    std::size_t publish_interval(std::size_t) const { return checkpoint_interval_; }
     // 从快照续算只需该位置的一份状态。
     std::size_t required_pages(std::size_t, std::size_t) const { return 1; }
     // 状态快照相互独立，未被 pin 即可淘汰。

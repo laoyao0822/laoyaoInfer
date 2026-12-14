@@ -29,6 +29,7 @@ public:
 
     // SWA KV 可在每个完整页末发布。
     bool can_publish(std::size_t) const { return true; }
+    std::size_t publish_interval(std::size_t page_size) const { return page_size; }
     // 窗口向上取整到页，短前缀只需覆盖已有的页。
     std::size_t required_pages(std::size_t prefix_pages, std::size_t page_size) const {
         const auto window_pages = 1 + (window_tokens_ - 1) / page_size;

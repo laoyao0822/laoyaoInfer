@@ -3,6 +3,7 @@
 #include "kv_transfer/wire_convert.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -95,7 +96,7 @@ public:
                 std::memcpy(h.data(), raw.data(), sizeof(BlockHash));
                 hashes.push_back(h);
             }
-            if (auto desc = owner_.acquire_prefix_blocking(std::move(hashes))) {
+            if (auto desc = owner_.acquire_prefix_blocking(std::move(hashes), static_cast<std::size_t>(pq.min_tokens()))) {
                 response->set_found(true);
                 *response->mutable_source() = detail::to_proto(*desc);
             } else {
@@ -306,13 +307,23 @@ void TransferManager::submit_pull(const std::string& request_id, const RemoteKVH
     job.phase = PullJob::Phase::Acquiring;
 
     std::vector<BlockHash> hashes;
+    std::size_t min_match_tokens = 0;
     if (hint.mode == RemoteKVHint::Mode::PrefixPull) {
-        hashes = kv_manager_.block_hashes(prompt_token_ids, mm_spans);
-        if (hashes.empty()) {
-            // 不足 1 个完整页时无需跨实例拉前缀，直接返回空命中交由本地 Prefill。
-            pull_outcomes_.push_back({request_id, true, false, 0, {}});
+        // 按 prefill_match_limit 截断到全部缓存组可复用的最大对齐边界（含 KDA checkpoint_interval 与保留末 token 约束）；
+        // 无可复用边界或本地已覆盖到该上限时直接零 RPC 短路并唤醒控制线程进入本地 Prefill。
+        const auto max_pull_tokens = kv_manager_.prefill_match_limit(prompt_token_ids.size());
+        const std::array<std::span<const PoolId>, 1> pool_sets{allowed_pools};
+        const auto local_matched =
+            max_pull_tokens == 0
+                ? std::size_t{0}
+                : kv_manager_.prefix_hits_by_pools(prompt_token_ids, pool_sets, /*for_prefill=*/true, mm_spans)[0];
+        if (local_matched >= max_pull_tokens) {
+            pull_outcomes_.push_back({request_id, true, false, local_matched, {}});
+            if (wakeup_) wakeup_();
             return;
         }
+        min_match_tokens = local_matched;
+        hashes = kv_manager_.block_hashes(prompt_token_ids.first(max_pull_tokens), mm_spans);
     }
 
     request_to_pull_.emplace(request_id, job_id);
@@ -324,10 +335,11 @@ void TransferManager::submit_pull(const std::string& request_id, const RemoteKVH
     const std::string ns = local_info_.cache_namespace;
     const std::size_t page_size = local_info_.page_size;
 
-    post_rpc_task([this, job_id, peer, export_id, mode, ns, page_size, hashes = std::move(hashes)]() mutable {
+    post_rpc_task([this, job_id, peer, export_id, mode, ns, page_size, min_match_tokens,
+                   hashes = std::move(hashes)]() mutable {
         auto result = mode == RemoteKVHint::Mode::RequestHandoff
                           ? client_.acquire_export(peer, export_id)
-                          : client_.acquire_prefix(peer, ns, page_size, hashes);
+                          : client_.acquire_prefix(peer, ns, page_size, hashes, min_match_tokens);
         push_pull_event(AcquireDoneEvent{job_id, std::move(result)});
     });
 }
@@ -373,13 +385,14 @@ std::optional<SourceDescriptor> TransferManager::lookup_export_fast(const std::s
     return it->second.descriptor;
 }
 
-std::optional<SourceDescriptor> TransferManager::acquire_prefix_blocking(std::vector<BlockHash> hashes) {
+std::optional<SourceDescriptor> TransferManager::acquire_prefix_blocking(std::vector<BlockHash> hashes,
+                                                                         std::size_t min_tokens) {
     auto promise = std::make_shared<std::promise<std::optional<SourceDescriptor>>>();
     auto future = promise->get_future();
     {
         std::lock_guard lock(inbound_mutex_);
         if (stopping_) return std::nullopt;
-        inbound_prefix_.push_back({std::move(hashes), std::move(promise)});
+        inbound_prefix_.push_back({std::move(hashes), min_tokens, std::move(promise)});
     }
     if (wakeup_) wakeup_();
     return future.get();
@@ -443,7 +456,7 @@ bool TransferManager::process_inbound_prefix() {
 
     const auto page_size = kv_manager_.page_size();
     for (auto& req : batch) {
-        const kv::Request pin_req{.page_hashes = req.hashes};
+        const kv::Request pin_req{.page_hashes = req.hashes, .min_match_tokens = req.min_tokens};
         auto grant = kv_manager_.exchange({&pin_req, 1}).grants.front();
         if (grant.matched_tokens == 0 || !grant.pin) {
             req.promise->set_value(std::nullopt);
@@ -664,6 +677,10 @@ void TransferManager::on_acquire_done(PullJob& job, KVTransferClient::AcquireRes
         }
         targets.push_back({slot.group_id, slot.end_tokens, after_storage[i], /*publish=*/true});
     }
+    if (!is_handoff && !job.descriptor.tail_slots.empty()) {
+        fail_job(job);
+        return;
+    }
     for (std::size_t t = 0; t < job.descriptor.tail_slots.size(); ++t) {
         const auto& tail = job.descriptor.tail_slots[t];
         if (tail.group_id >= groups.size() || tail.end_tokens == 0 || tail.end_tokens > job.prompt_tokens.size()) {
@@ -673,9 +690,10 @@ void TransferManager::on_acquire_done(PullJob& job, KVTransferClient::AcquireRes
         targets.push_back({tail.group_id, tail.end_tokens, {}, /*publish=*/false});
     }
 
-    // 经 KVManager::exchange 一步完成：本地前缀匹配 + PendingKV 并发去重 + 为 produces==true 段原子预留托管目标页。
+    // 经 KVManager::exchange 一步完成：PendingKV 并发去重 + 为 produces==true 段原子预留托管目标页；
+    // PrefixPull 走无状态回填（request_id 留空），不创建临时 RequestKV、不重复计前缀命中、绝不绕过 prefill_match_limit。
     const kv::Request kv_req{
-        .request_id = job.request_id,
+        .request_id = is_handoff ? job.request_id : std::string{},
         .token_ids = job.prompt_tokens,
         .targets = targets,
         .allowed_pools = job.allowed_pools,
@@ -833,7 +851,10 @@ void TransferManager::finalize_ready_job(PullJob& job) {
 
     if (is_handoff) {
         // 触发 sync_pending_ready + match_and_pin 绑定满页并归还 RequestKV 侧旧 PendingKV 租约。
-        const kv::Request finish_req{job.request_id, job.prompt_tokens, {}, job.allowed_pools};
+        const kv::Request finish_req{.request_id = job.request_id,
+                                     .token_ids = job.prompt_tokens,
+                                     .allowed_pools = job.allowed_pools,
+                                     .mm_spans = job.mm_spans};
         (void)kv_manager_.exchange({&finish_req, 1});
     }
 
@@ -856,8 +877,9 @@ void TransferManager::fail_job(PullJob& job) {
         schedule_remote_release(job.hint.source_address, job.descriptor.lease_id);
         job.source_released = true;
     }
-    // 显式提交失败 Completion 级联关闭下游搭便车段；随后擦除 job 释放 PendingKV 托管目标页。
+    // 显式提交失败 Completion 级联关闭下游搭便车段；随后清理可能创建的 RequestKV 并擦除 job 释放托管页。
     abort_pending(job);
+    if (is_handoff) (void)kv_manager_.exchange({}, {}, {&job.request_id, 1});
 
     request_to_pull_.erase(job.request_id);
     pull_outcomes_.push_back(PullOutcome{

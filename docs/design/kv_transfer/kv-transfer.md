@@ -35,7 +35,7 @@ flowchart LR
 
 不新增 `RequestState`，拉取中的请求停留在 `Waiting`（不阻塞其他请求调度）：
 
-1. **先确认源端真实可用区间再统一走 `exchange()` 登记去重与预留**：目标端先确认源端实际存活并已加 `PrefixPin` 的区间（P→P / D→P 凭链式 `BlockHash[]` 调 `AcquireSource(prefix)`，P→D 凭 `export_id`），再一次性经 `KVManager::exchange(allocate_targets=true)` 登记 `PendingKV::Target`——并发同前缀请求仅 `produces == true` 分配目标页并发一次 RDMA copy，其余 `produces == false` 自动搭便车等待（并释放多余源端 `PrefixPin`）。[PendingKV](../kv_manager/pending-kv.md)
+1. **先确认源端真实可用区间再统一走 `exchange()` 登记去重与预留**：目标端先确认源端实际存活并已加 `PrefixPin` 的区间（P→P / D→P 先按 `prefill_match_limit()` 截断并查本地命中——本地满命中直接零 RPC 短路，否则携 `min_tokens` 凭链式 `BlockHash[]` 调 `AcquireSource(prefix)`，源端不超过本地长度直接零 pin 返回；P→D 凭 `export_id`），再一次性经 `KVManager::exchange(allocate_targets=true)` 登记 `PendingKV::Target`（PrefixPull 走无状态回填不创建 `RequestKV`，避免绕过 `prefill_match_limit()` 或 OOM 滞留）——并发同前缀请求仅 `produces == true` 分配目标页并发一次 RDMA copy，其余 `produces == false` 自动搭便车等待（并释放多余源端 `PrefixPin`）。[PendingKV](../kv_manager/pending-kv.md)
 2. **统一 `PendingKV` 托管零拷贝目标页**：`produces == true` 的满页段（`publish=true`）与 P→D 独占尾页/KDA 活槽（`publish=false`）在同一次原子预留中领真实物理页并挂在 `PendingKV::dst_pages()` 上由租约 RAII 托管（与 `MigrationLease` 共用回滚桥接，失败/析构自动退页，无二次拷贝）。
 3. **结算与容错**：
    - 成功：唤醒控制线程凭原 `PendingKV` 经 `exchange(completions)` 一次结算（满页发布进 `PrefixManager` 使全部等待方即刻 `Ready`，独占尾槽原地挂入 `RequestKV` 并推进进度），并异步发 `ReleaseSource` 释放源端；D 侧以 `handoff_tokens` 调 `begin_decode()` 进 `Decode`，P 侧从断点进 `Prompt`。

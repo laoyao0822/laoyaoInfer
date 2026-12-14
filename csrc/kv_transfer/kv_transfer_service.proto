@@ -104,6 +104,7 @@ message PrefixQueryProto {
   string cache_namespace = 1;
   uint64 page_size = 2;
   repeated bytes block_hashes = 3;
+  uint64 min_tokens = 4;
 }
 
 message RemoteCopyOpProto {

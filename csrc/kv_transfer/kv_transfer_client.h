@@ -34,9 +34,10 @@ public:
     // 首次访问对端时通过 GetPeerInfo 缓存静态拓扑，随后按 export_id 拉取源端只读描述。
     [[nodiscard]] AcquireResult acquire_export(const std::string& peer_address, const std::string& export_id);
 
-    // 首次访问对端时缓存拓扑，随后按链式 BlockHash[] 查询并在源端加 PrefixPin。
+    // 首次访问对端时缓存拓扑，随后按链式 BlockHash[] 查询并在源端命中严格大于 min_tokens 时加 PrefixPin。
     [[nodiscard]] AcquireResult acquire_prefix(const std::string& peer_address, const std::string& cache_namespace,
-                                               std::size_t page_size, std::span<const BlockHash> hashes);
+                                               std::size_t page_size, std::span<const BlockHash> hashes,
+                                               std::size_t min_tokens = 0);
 
     // 物理 RDMA WRITE 模式：触发源端执行批量写入（附带目标端 agent 元数据供源端懒建连）并就地释放租约。
     [[nodiscard]] WriteResult trigger_write(const std::string& peer_address, const std::string& lease_id,

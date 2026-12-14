@@ -37,6 +37,8 @@ public:
     [[nodiscard]] std::size_t page_size() const { return empty_chain_.page_size(); }
     [[nodiscard]] const std::string& cache_namespace() const { return cache_namespace_; }
     [[nodiscard]] std::span<const CacheGroup> groups() const { return prefixes_.groups(); }
+    // Prefill 阶段全部缓存组可复用的最大对齐前缀边界（按各组发布步长取整；含 KDA 等非原地可重算组时保留末 token）。
+    [[nodiscard]] std::size_t prefill_match_limit(std::size_t prompt_size) const;
     // 计算给定 token 序列的链式逻辑页哈希（纯只读，不修改请求表）。
     [[nodiscard]] std::vector<BlockHash> block_hashes(std::span<const std::int32_t> token_ids,
                                                       std::span<const MultimodalSpan> mm_spans = {}) const;
@@ -76,7 +78,6 @@ public:
 
 private:
     void validate_requests(std::span<const Request> requests, std::span<const std::string> released) const;
-    [[nodiscard]] std::size_t prefill_match_limit(std::size_t prompt_size) const;
     [[nodiscard]] bool prepare_mandatory(RequestKV& req, std::size_t target_tokens,
                                          std::span<const PoolId> target_pools,
                                          std::vector<std::shared_ptr<const MigrationLease>>* promotions);
@@ -84,7 +85,8 @@ private:
     RequestKV& acquire_local(const std::string& request_id, std::span<const std::int32_t> token_ids,
                              std::span<const PoolId> allowed_pools, std::size_t max_match_tokens,
                              std::span<const MultimodalSpan> mm_spans = {});
-    std::shared_ptr<const PendingKV> claim(const Request& request, const RequestKV& local);
+    std::shared_ptr<const PendingKV> claim(const Request& request, const BlockHashChain& chain,
+                                           std::shared_ptr<const PrefixPin> prefix_pin);
     bool settle(const Completion& completion);
     void apply_prefix_resource(RequestKV& req, const PrefixResource& resource);
     void sync_pending_ready(RequestKV& req);

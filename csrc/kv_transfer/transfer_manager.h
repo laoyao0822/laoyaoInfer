@@ -90,6 +90,7 @@ private:
 
     struct InboundPrefixRequest {
         std::vector<BlockHash> hashes;
+        std::size_t min_tokens = 0;
         std::shared_ptr<std::promise<std::optional<SourceDescriptor>>> promise;
     };
 
@@ -137,7 +138,7 @@ private:
 
     // 供 GrpcServiceImpl 在 gRPC 线程调用的内部入口。
     std::optional<SourceDescriptor> lookup_export_fast(const std::string& export_id);
-    std::optional<SourceDescriptor> acquire_prefix_blocking(std::vector<BlockHash> hashes);
+    std::optional<SourceDescriptor> acquire_prefix_blocking(std::vector<BlockHash> hashes, std::size_t min_tokens = 0);
     TransferBatchCompletion trigger_write_blocking(const std::string& lease_id, std::vector<RemoteCopyOp> ops,
                                                    std::vector<AgentMetadata> peer_agents);
     void enqueue_release(std::string lease_id);

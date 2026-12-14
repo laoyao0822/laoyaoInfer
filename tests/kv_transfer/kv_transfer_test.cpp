@@ -71,6 +71,7 @@ struct MockNode {
     std::mutex worker_mutex;
     std::unordered_map<std::string, std::vector<PageId>> full_pages;
     std::unordered_map<std::string, PageId> kda_slot;
+    std::unordered_map<std::string, PageId> kda_restore;
     std::unordered_map<std::string, std::vector<std::size_t>> compute_begins;
     std::atomic<bool> data_mismatch{false};
 
@@ -88,7 +89,8 @@ struct MockNode {
 
 std::unique_ptr<MockNode> start_node(std::string id, InstanceRole role,
                                      std::shared_ptr<MockTransportFabric> fabric, TransferDirection direction,
-                                     bool with_kda, std::chrono::milliseconds ttl = 30000ms) {
+                                     bool with_kda, std::chrono::milliseconds ttl = 30000ms,
+                                     std::size_t kda_interval = 256, std::size_t chunk_size = 64) {
     auto node = std::make_unique<MockNode>();
     node->page_size = 4;
     node->block_bytes = 64;
@@ -96,7 +98,7 @@ std::unique_ptr<MockNode> start_node(std::string id, InstanceRole role,
     std::vector<CacheGroupSpec> groups{{.kind = CacheGroupKind::Full}};
     std::vector<LocalPoolSpec> pools{{0, 32, {0}, PoolTier::DeviceHBM, false, node->block_bytes}};
     if (with_kda) {
-        groups.push_back({.kind = CacheGroupKind::LinearState, .checkpoint_interval = 8});
+        groups.push_back({.kind = CacheGroupKind::LinearState, .checkpoint_interval = kda_interval});
         pools.push_back({1, 16, {1}, PoolTier::DeviceHBM, false, node->block_bytes});
     }
     std::vector<WorkerSpec> specs{{0, node->page_size, groups, pools}};
@@ -112,6 +114,7 @@ std::unique_ptr<MockNode> start_node(std::string id, InstanceRole role,
                 for (const auto& rid : plan.finished_request_ids) {
                     raw_node->full_pages.erase(rid);
                     raw_node->kda_slot.erase(rid);
+                    raw_node->kda_restore.erase(rid);
                 }
                 continue;
             }
@@ -121,6 +124,7 @@ std::unique_ptr<MockNode> start_node(std::string id, InstanceRole role,
                                    bool is_new, std::span<const GroupSlotDelta> slots, WorkerOutput& out) {
                 std::lock_guard lock(raw_node->worker_mutex);
                 raw_node->compute_begins[req_id].push_back(begin);
+                std::optional<std::pair<std::size_t, PageId>> kda_export;
                 // 应用增量块表。
                 for (const auto& delta : slots) {
                     if (const auto* full = std::get_if<FullSlotDelta>(&delta.payload)) {
@@ -128,10 +132,15 @@ std::unique_ptr<MockNode> start_node(std::string id, InstanceRole role,
                         pages.insert(pages.end(), full->appended_pages.begin(), full->appended_pages.end());
                     } else if (const auto* lin = std::get_if<LinearStateDelta>(&delta.payload)) {
                         if (lin->working_slot) raw_node->kda_slot[req_id] = *lin->working_slot;
+                        if (lin->restore_from) raw_node->kda_restore[req_id] = *lin->restore_from;
+                        if (lin->clear_restore_from) raw_node->kda_restore.erase(req_id);
+                        if (lin->checkpoint_pos > 0 && lin->checkpoint_slot) {
+                            kda_export = {lin->checkpoint_pos, *lin->checkpoint_slot};
+                        }
                     }
                 }
 
-                // Prefill：若有前缀命中（begin > 0），先逐字节校验前序已拉取/复用页的数据完整性；再写入本步新算页图案。
+                // Prefill：若有前缀命中（begin > 0），先逐字节校验前序已拉取/复用页（Full 与 KDA restore_from）；再写新页与 KDA 快照。
                 if (role == InstanceRole::Prefill) {
                     const auto& pages = raw_node->full_pages[req_id];
                     const auto first_page = begin / raw_node->page_size;
@@ -142,6 +151,17 @@ std::unique_ptr<MockNode> start_node(std::string id, InstanceRole role,
                             raw_node->data_mismatch.store(true);
                         }
                     }
+                    if (is_new && begin > 0) {
+                        if (auto rit = raw_node->kda_restore.find(req_id); rit != raw_node->kda_restore.end()) {
+                            const auto expected =
+                                make_pattern(static_cast<std::uint8_t>(150 + begin / raw_node->page_size),
+                                             raw_node->block_bytes);
+                            if (std::memcmp(raw_node->block_ptr(1, rit->second), expected.data(),
+                                            raw_node->block_bytes) != 0) {
+                                raw_node->data_mismatch.store(true);
+                            }
+                        }
+                    }
                     const auto last_page = (end - 1) / raw_node->page_size;
                     for (std::size_t p = first_page; p <= last_page && p < pages.size(); ++p) {
                         const auto pat = make_pattern(static_cast<std::uint8_t>(10 + p), raw_node->block_bytes);
@@ -150,6 +170,12 @@ std::unique_ptr<MockNode> start_node(std::string id, InstanceRole role,
                     if (auto kit = raw_node->kda_slot.find(req_id); kit != raw_node->kda_slot.end()) {
                         const auto pat = make_pattern(99, raw_node->block_bytes);
                         std::memcpy(raw_node->block_ptr(1, kit->second), pat.data(), raw_node->block_bytes);
+                    }
+                    if (kda_export) {
+                        const auto pat = make_pattern(
+                            static_cast<std::uint8_t>(150 + kda_export->first / raw_node->page_size),
+                            raw_node->block_bytes);
+                        std::memcpy(raw_node->block_ptr(1, kda_export->second), pat.data(), raw_node->block_bytes);
                     }
                 } else {
                     // Decode：首步校验从 P 拉来的全部 prompt 页（覆盖 [0, begin)，含未满尾页）与 KDA 活槽字节完全一致；
@@ -201,8 +227,9 @@ std::unique_ptr<MockNode> start_node(std::string id, InstanceRole role,
     args.listen_address = "127.0.0.1:0";
     args.role = role;
     args.scheduler.max_batch_size = 8;
-    args.scheduler.max_batch_tokens = 64;
-    args.scheduler.chunked_prefill_size = 64;
+    args.scheduler.max_batch_tokens = std::max<std::size_t>(64, chunk_size);
+    args.scheduler.chunked_prefill_size = chunk_size;
+    args.kv_manager.kda_checkpoint_interval = kda_interval;
 
     node->transport = std::make_shared<InProcessMockTransport>(std::move(fabric), id);
     node->runtime = std::make_unique<InstanceRuntime>(args, std::move(channel), "test-ns");
@@ -1161,6 +1188,78 @@ void test_fake_transfer_coordinator_prefill_decode_backpressure_and_no_prefix_po
     CHECK(p_kv.find_request("P1") == nullptr && p_kv.capacities(/*include_reclaimable=*/true)[0].free == 4);
 }
 
+// 12. 验证 Hybrid（Full + KDA）P->P：prefill_match_limit 精确边界、无状态回填零泄漏、零 RPC 短路、min_tokens 跳过与增量补拉。
+void test_e2e_p2p_hybrid_kda_exact_align_min_tokens_and_zero_leak() {
+    auto fabric = std::make_shared<MockTransportFabric>();
+    auto p1 = start_node("hp1", InstanceRole::Prefill, fabric, TransferDirection::RdmaRead, true, 30000ms, 16, 16);
+    auto p2 = start_node("hp2", InstanceRole::Prefill, fabric, TransferDirection::RdmaRead, true, 30000ms, 16, 16);
+    auto p3 = start_node("hp3", InstanceRole::Prefill, fabric, TransferDirection::RdmaRead, true, 30000ms, 16, 16);
+
+    auto make_seq = [](std::size_t n, TokenId base = 1) {
+        std::vector<TokenId> v(n);
+        for (std::size_t i = 0; i < n; ++i) v[i] = base + static_cast<TokenId>(i);
+        return v;
+    };
+    auto run_and_check = [](MockNode& n, const std::string& id, std::span<const TokenId> tok,
+                            std::optional<RemoteKVHint> hint, std::vector<std::size_t> expected_begins) {
+        const auto r = run_grpc_request(n.address, id, tok, 1, wire::STAGE_PREFILL, std::move(hint));
+        CHECK(r.grpc_ok && r.finish_reason == wire::FINISH_LENGTH && !n.data_mismatch.load());
+        std::lock_guard lock(n.worker_mutex);
+        CHECK(n.compute_begins[id] == expected_begins);
+    };
+
+    const RemoteKVHint p1_hint{p1->address, "", RemoteKVHint::Mode::PrefixPull};
+    const RemoteKVHint dead_hint{"127.0.0.1:1", "", RemoteKVHint::Mode::PrefixPull};
+
+    // (a) 预热 P1（40 tok，导出 KDA@16 / KDA@32）-> P2 拉取 42-tok（命中 32，无 RequestKV 泄漏）。
+    run_and_check(*p1, "w1", make_seq(40, 10), std::nullopt, {0, 16, 32});
+    CHECK(wait_until([&] { return p1->runtime->scheduler().active_request_count() == 0; }));
+    auto q42 = make_seq(40, 10);
+    q42.insert(q42.end(), {501, 502});
+    run_and_check(*p2, "p2-42", q42, p1_hint, {32});
+    CHECK(p2->transport->read_batches_executed() == 1);
+    CHECK(wait_until([&] {
+        return p1->runtime->transfer_manager()->active_export_count() == 0 &&
+               p2->runtime->scheduler().active_request_count() == 0;
+    }));
+    CHECK(p2->runtime->kv_manager()->find_request("p2-42") == nullptr);
+
+    // (b) Bug 1：精确 KDA 对齐的 32-tok prompt -> prefill_match_limit(32)=16，只拉 KDA@16，不拉 KDA@32。
+    run_and_check(*p3, "p3-32", make_seq(32, 10), p1_hint, {16});
+    CHECK(p3->transport->read_batches_executed() == 1);
+    CHECK(wait_until([&] { return p3->runtime->scheduler().active_request_count() == 0; }));
+    CHECK(p3->runtime->kv_manager()->find_request("p3-32") == nullptr);
+
+    // (c) Bug 2：本地满命中（dead_hint 证零 RPC）、远端 min_tokens 跳过（q52: 本地 32 == P1 32）、短 prompt 同步唤醒（q16）。
+    const auto reads = p2->transport->read_batches_executed();
+    run_and_check(*p2, "p2-full", q42, dead_hint, {32});
+    auto q52 = q42;
+    for (TokenId t = 700; t < 710; ++t) q52.push_back(t);
+    run_and_check(*p2, "p2-min", q52, p1_hint, {32, 48});
+    run_and_check(*p2, "p2-short", make_seq(16, 10), dead_hint, {0});
+    CHECK(p2->transport->read_batches_executed() == reads);
+
+    // (d) 增量补拉（P3 本地 16 -> 拉 P1 32）+ 失败回退本地重算零泄漏。
+    const auto delta_seq = make_seq(40, 200);
+    run_and_check(*p1, "w-delta", delta_seq, std::nullopt, {0, 16, 32});
+    run_and_check(*p3, "p3-half", make_seq(20, 200), std::nullopt, {0, 16});
+    const auto p3_reads = p3->transport->read_batches_executed();
+    run_and_check(*p3, "p3-delta", delta_seq, p1_hint, {32});
+    CHECK(p3->transport->read_batches_executed() == p3_reads + 1);
+
+    const auto err_seq = make_seq(36, 400);
+    run_and_check(*p1, "w-err", err_seq, std::nullopt, {0, 16, 32});
+    p3->transport->inject_failures(1);
+    run_and_check(*p3, "p3-err", err_seq, p1_hint, {0, 16, 32});
+    CHECK(wait_until([&] {
+        return p1->runtime->transfer_manager()->active_export_count() == 0 &&
+               p3->runtime->scheduler().active_request_count() == 0;
+    }));
+    CHECK(p3->runtime->kv_manager()->find_request("p3-err") == nullptr);
+    const auto caps = p3->runtime->kv_manager()->capacities(/*include_reclaimable=*/true);
+    CHECK(caps[0].free == 32 && caps[1].free == 16);
+}
+
 }  // namespace
 
 int main() {
@@ -1174,6 +1273,7 @@ int main() {
     test_e2e_pd_handoff(TransferDirection::RdmaWrite);
     test_e2e_pd_ttl_reclaim_and_fail_fast();
     test_e2e_p2p_dedup_fallback_and_d2p_return();
+    test_e2e_p2p_hybrid_kda_exact_align_min_tokens_and_zero_leak();
     test_fake_transfer_coordinator_prefill_decode_backpressure_and_no_prefix_pollution();
     return 0;
 }

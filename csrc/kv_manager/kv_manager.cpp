@@ -1,6 +1,7 @@
 #include "kv_manager/kv_manager.h"
 
 #include <algorithm>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -48,9 +49,17 @@ std::vector<std::vector<PoolId>> KVManager::striped_pool_groups() const {
 
 std::size_t KVManager::prefill_match_limit(std::size_t prompt_size) const {
     if (prompt_size == 0) return 0;
-    const bool all_inplace = std::ranges::all_of(
-        prefixes_.groups(), [](const CacheGroup& g) { return g.publishes_working_slot(); });
-    return all_inplace ? prompt_size : prompt_size - 1;
+    const auto page_size = empty_chain_.page_size();
+    bool all_inplace = true;
+    std::size_t step = page_size;
+    for (const auto& g : prefixes_.groups()) {
+        if (!g.publishes_working_slot()) all_inplace = false;
+        const auto interval = g.publish_interval(page_size);
+        if (interval == 0) return 0;
+        step = std::lcm(step, interval);
+    }
+    const auto limit = all_inplace ? prompt_size : prompt_size - 1;
+    return (limit / step) * step;
 }
 
 std::vector<BlockHash> KVManager::block_hashes(std::span<const std::int32_t> token_ids,
@@ -190,12 +199,20 @@ void KVManager::validate_requests(std::span<const Request> requests, std::span<c
             continue;
         }
         if (request.request_id.empty()) {
-            throw std::invalid_argument("KVManager::Request requires non-empty request_id or page_hashes");
+            if (request.token_ids.empty() || request.targets.empty()) {
+                throw std::invalid_argument(
+                    "stateless KVManager::Request requires page_hashes or non-empty token_ids with publish targets");
+            }
+            for (const auto& target : request.targets) {
+                if (!target.publish) {
+                    throw std::invalid_argument("stateless target claim only supports publish=true targets");
+                }
+            }
         }
         for (const PoolId p : request.target_pools) {
             if (p >= allocator_.pool_count()) throw std::out_of_range("target_pool out of range");
         }
-        if (std::ranges::find(released, request.request_id) == released.end()) {
+        if (!request.request_id.empty() && std::ranges::find(released, request.request_id) == released.end()) {
             if (auto local = requests_.find(request.request_id); local != requests_.end()) {
                 if (request.token_ids.size() / empty_chain_.page_size() < local->second.chain.pages().size()) {
                     throw std::invalid_argument("a prefix hash chain cannot shrink");
@@ -270,10 +287,16 @@ RequestKV& KVManager::acquire_local(const std::string& request_id, std::span<con
 
 KVManager::Grant KVManager::acquire(const Request& request) {
     if (!request.page_hashes.empty()) {
-        auto match = prefixes_.match_and_pin(request.page_hashes, 0, request.allowed_pools);
+        auto match = prefixes_.match_and_pin(request.page_hashes, request.min_match_tokens, request.allowed_pools);
         if (match.matched_tokens == 0) return {};
         return Grant{.matched_tokens = match.matched_tokens,
                      .pin = std::make_shared<PrefixPin>(std::move(match.pin))};
+    }
+    if (request.request_id.empty()) {
+        // 无状态前缀回填（P->P / D->P PrefixPull）：不创建 RequestKV、不重复计前缀命中，仅做 PendingKV 去重与预留。
+        auto chain = empty_chain_;
+        chain.extend(request.token_ids, request.mm_spans);
+        return Grant{.pending = claim(request, chain, {})};
     }
 
     const auto prev_it = requests_.find(request.request_id);
@@ -285,13 +308,14 @@ KVManager::Grant KVManager::acquire(const Request& request) {
     }
     local.grant.pending.reset();  // 在途任务仍持有原租约，本轮不续期时归还管理器侧的旧租约。
     if (request.targets.empty()) return local.grant;
-    local.grant.pending = claim(request, local);
+    local.grant.pending = claim(request, local.chain, local.grant.pin);
     sync_pending_ready(local);
     return local.grant;
 }
 
 // 同一槽位的申请者共享同一个段，前置关系只在首次登记生产时确定；开启 allocate_targets 时先完成原子预留再登记，OOM 零副作用。
-std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const RequestKV& local) {
+std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const BlockHashChain& chain,
+                                                  std::shared_ptr<const PrefixPin> prefix_pin) {
     struct PlannedTarget {
         PrefixKey key{};
         std::size_t page_index = 0;
@@ -313,7 +337,7 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
         item.publish = target.publish;
         if (!target.publish) {
             item.page_index =
-                prefixes_.groups()[target.group_id].publishes_working_slot() ? (target.end - 1) / local.chain.page_size()
+                prefixes_.groups()[target.group_id].publishes_working_slot() ? (target.end - 1) / chain.page_size()
                                                                              : std::size_t{0};
             item.key = {BlockHash{}, target.group_id};
             item.produces = true;
@@ -321,8 +345,8 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
             planned.push_back(std::move(item));
             continue;
         }
-        item.page_index = target.end / local.chain.page_size() - 1;
-        item.key = PrefixKey{local.chain.pages()[item.page_index], target.group_id};
+        item.page_index = target.end / chain.page_size() - 1;
+        item.key = PrefixKey{chain.pages()[item.page_index], target.group_id};
         item.ready = prefixes_.pin_ready(item.key, request.allowed_pools);
         if (item.ready.size() == 0) {
             if (auto it = producers_->by_key.find(item.key); it != producers_->by_key.end()) {
@@ -366,7 +390,7 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
     lease->request_id_ = request.request_id;
     lease->producers_ = producers_;
     lease->rollback_ = page_rollback_;
-    lease->prefix_ = local.grant.pin;
+    lease->prefix_ = std::move(prefix_pin);
     lease->parts_.reserve(request.targets.size());
 
     for (std::size_t i = 0; i < request.targets.size(); ++i) {
@@ -385,7 +409,7 @@ std::shared_ptr<const PendingKV> KVManager::claim(const Request& request, const 
         }
 
         auto segment = std::make_shared<PendingKV::Segment>(item.key, target.end, 0);
-        if (item.publish && item.page_index > 0) segment->parent = local.chain.pages()[item.page_index - 1];
+        if (item.publish && item.page_index > 0) segment->parent = chain.pages()[item.page_index - 1];
         std::vector<PhysicalPage> allocated;
         if (item.produces) {
             if (reservation) {

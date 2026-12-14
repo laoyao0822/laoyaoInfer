@@ -22,6 +22,8 @@ struct Request {
     std::span<const PoolId> allowed_pools{};
     // 可选：跨实例源端按外部链式 BlockHash[] 做无状态只读 PrefixPin（要求 request_id/token_ids/targets 均为空）。
     std::span<const BlockHash> page_hashes{};
+    // 可选：配合 page_hashes 使用，仅当源端命中严格大于该 token 数时加 PrefixPin（用于 P->P 跳过不如本地长的远端前缀）。
+    std::size_t min_match_tokens = 0;
     // 可选：为所有 produces == true 的目标段一次性原子预留目标物理页并挂在 PendingKV::dst_pages() 上托管（OOM 时 grant.pending 为空）。
     bool allocate_targets = false;
     std::span<const PoolId> target_pools{};

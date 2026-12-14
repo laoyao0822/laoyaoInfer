@@ -88,6 +88,10 @@ public:
     }
     // 检查候选页末是否符合本组的发布规则。
     bool can_publish(std::size_t end) const;
+    // 返回本组发布对齐步长（单位 token；0 表示关闭前缀发布）。
+    std::size_t publish_interval(std::size_t page_size) const {
+        return std::visit([page_size](const auto& rule) { return rule.publish_interval(page_size); }, rule_);
+    }
     // 返回恢复此页末所需的连续槽位数，KDA 只需末端快照。
     std::size_t required_pages(std::size_t prefix_pages, std::size_t page_size) const;
     // 由本组规则判断槽位当前是否具备淘汰资格。
