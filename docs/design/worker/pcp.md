@@ -82,12 +82,12 @@ flowchart TD
 
 ---
 
-## 异构 `PCP8 → DP8` NIXL PD 分离（零 sub-page、零 Gloo 同步）
+## 双向异构 `PCP8 ↔ DP8` NIXL PD 分离（零 sub-page、零 Gloo 同步）
 
-在 [TransferPlanner](../../../csrc/kv_transfer/transfer_planner.cpp) 中仅做两处收敛即可原生打通 `P(DP=1, CP=8, TP=1, EP=8, kda_tp=8)` → `D(DP=8, TP=1, EP=8, kda_tp=8)`：
+在 [TransferPlanner](../../../csrc/kv_transfer/transfer_planner.cpp) 中仅做两处收敛即可原生打通双向 `P(DP=1, CP=8, TP=1, EP=8, kda_tp=8)` ↔ `D(DP=8, TP=1, EP=8, kda_tp=8)`（含 `P→D` `RequestHandoff` 与 `D→P` 多轮 `PrefixPull`）：
 
-1. **`validate_compatible`**：放行 `src.cp_size >= 1 && dst.cp_size == 1`（要求双方 `page_size`、`pp_size`、`groups` 相同）；
-2. **`CoordKey` 收敛为 `(pp_rank, shard_rank)`**，`shard_rank` 统一按 `stage_idx % shard_size` 计算（与 `KVPoolBuilder` 一致）。
+1. **`validate_compatible`**：对称放行 `src.cp_size == dst.cp_size || src.cp_size == 1 || dst.cp_size == 1`（要求双方 `page_size`、`pp_size`、`groups` 相同；拦截不匹配的 `CP=2 → CP=4`）；
+2. **`CoordKey` 收敛为 `(pp_rank, shard_rank)`**，`shard_rank` 统一按 `stage_idx % shard_size` 计算（与 `KVPoolBuilder` 一致）；反向 `D→P` 时，`KVManager::claim` 自动对 `P` 侧条带组按 `idx % CP` 分配目标池并跳过 `P` 本地已有前缀页，实现 MLA/Idx `1→8` 条带扇出（含 `D` HiSparse `HostDRAM` → `P` `VRAM`）、KDA `8→8` 1:1（含 `D` L2 `HostDRAM` 零回迁直拉）与 Draft SWA `1→1` 直达 `P rank 0`。
 
 由此三类缓存组自动走同一套匹配逻辑，`TransferManager` 与 `kv_transfer_service.proto` **0 改动**：
 

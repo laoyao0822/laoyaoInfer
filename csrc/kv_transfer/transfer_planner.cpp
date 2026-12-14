@@ -29,8 +29,8 @@ std::map<CoordKey, const PoolRegionInfo*> collect_pool_regions(const PeerTranspo
         auto [it, inserted] = by_coord.emplace(key, &region);
         if (!inserted) {
             if (region.tier == PoolTier::HostDRAM || (info.cp_size > 1 && region.cp_rank != it->second->cp_rank)) {
-                if (std::tie(region.cp_rank, region.tp_rank) <
-                    std::tie(it->second->cp_rank, it->second->tp_rank)) {
+                if (std::tie(region.cp_rank, region.tp_rank, region.dp_rank) <
+                    std::tie(it->second->cp_rank, it->second->tp_rank, it->second->dp_rank)) {
                     it->second = &region;
                 }
             } else {
@@ -149,7 +149,7 @@ void TransferPlanner::validate_compatible(const PeerTransportInfo& src, const Pe
     if (src.cache_namespace != dst.cache_namespace) {
         throw std::invalid_argument("incompatible cache_namespace between transfer peers");
     }
-    const bool cp_ok = src.cp_size == dst.cp_size || (src.cp_size > 1 && dst.cp_size == 1);
+    const bool cp_ok = src.cp_size == dst.cp_size || src.cp_size == 1 || dst.cp_size == 1;
     if (src.pp_size != dst.pp_size || !cp_ok) {
         throw std::invalid_argument("incompatible PP/CP topology between transfer peers");
     }

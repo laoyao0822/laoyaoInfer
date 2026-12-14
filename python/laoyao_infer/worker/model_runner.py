@@ -728,6 +728,8 @@ class ModelRunner:
                 self.speculator.on_dummy_decode_step()
                 if self._sync_after_step:
                     self.speculator.sync_before_target_step()
+            if self._sync_after_step:
+                torch.cuda.current_stream(self.device).synchronize()
             return self._build_step_output(plan, [], self._transfer_executor.poll_completed())
 
         # 3. 登记入场请求、查找驻留槽位并向各 AttentionBackend 应用 KV/State 增量。

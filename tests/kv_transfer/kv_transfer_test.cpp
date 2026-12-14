@@ -898,10 +898,32 @@ void test_transfer_planner_hetero_cp_to_dp() {
     // 2 个连续页会被 coalescing 合并成 1 条 4096B op，且 src_rank 必为 0。
     CHECK(swa_ops.size() == 1 && swa_ops[0].src_rank == 0 && swa_ops[0].dst_rank == 2 && swa_ops[0].num_bytes == 4096);
 
-    // 4) 反向 CP=1 -> CP=4 必须 fail-fast。
+    // 4) 反向 CP=1 -> CP=4 对称放行（MLA 1->4 条带扇出、KDA 4->4 1:1、SWA 1->1 直达 P rank 0）；非法 CP=2 -> CP=4 仍 fail-fast。
+    std::vector<PageCopyPair> rev_mla_pairs;
+    for (std::size_t idx = 0; idx < 8; ++idx) {
+        rev_mla_pairs.push_back({d_mla_pool_dp2, idx, p_built.kv_layout.group_pools[0][idx % kN], idx / kN});
+    }
+    const auto rev_mla_ops = TransferPlanner::plan(d_info, p_info, rev_mla_pairs, TransferDirection::RdmaRead);
+    CHECK(rev_mla_ops.size() == 8);
+    for (std::size_t idx = 0; idx < 8; ++idx) {
+        CHECK(rev_mla_ops[idx].src_rank == 2 && rev_mla_ops[idx].dst_rank == idx / 2 &&
+              rev_mla_ops[idx].num_bytes == 4096);
+    }
+    const PageCopyPair rev_kda[1] = {{d_built.kv_layout.group_pools[1][0], 9, p_built.kv_layout.group_pools[1][0], 5}};
+    const auto rev_kda_ops = TransferPlanner::plan(d_info, p_info, rev_kda, TransferDirection::RdmaRead);
+    CHECK(rev_kda_ops.size() == kN);
+    for (std::size_t r = 0; r < kN; ++r) CHECK(rev_kda_ops[r].src_rank == r && rev_kda_ops[r].dst_rank == r);
+
+    const PageCopyPair rev_swa[2] = {{d_swa_pool_dp2, 10, p_swa_pool, 0}, {d_swa_pool_dp2, 11, p_swa_pool, 1}};
+    const auto rev_swa_ops = TransferPlanner::plan(d_info, p_info, rev_swa, TransferDirection::RdmaRead);
+    CHECK(rev_swa_ops.size() == 1 && rev_swa_ops[0].src_rank == 2 && rev_swa_ops[0].dst_rank == 0 &&
+          rev_swa_ops[0].num_bytes == 4096);
+
+    PeerTransportInfo cp2_info = p_info;
+    cp2_info.cp_size = 2;
     bool threw = false;
     try {
-        (void)TransferPlanner::plan(d_info, p_info, kda_pair, TransferDirection::RdmaRead);
+        TransferPlanner::validate_compatible(cp2_info, p_info);
     } catch (const std::invalid_argument&) {
         threw = true;
     }
@@ -909,14 +931,14 @@ void test_transfer_planner_hetero_cp_to_dp() {
 }
 
 void test_transfer_planner_hetero_pcp_to_hisparse_dp() {
-    // P(CP=4, HBM MLA+Idx) -> D(DP=4, HiSparse HostDRAM-primary MLA + HBM Idx):
-    // 验证 dp=3 直接由 rank 3 本地 NIC 并发从 P rank 0..3 拉取 VRAM->DRAM（MLA）与 VRAM->VRAM（Idx），零 rank-0 汇聚。
+    // P(CP=4, HBM MLA+Idx+KDA+SWA) <-> D(DP=4, HiSparse HostDRAM-primary MLA + HBM Idx + KDA HBM/L2 + SWA HBM/L2):
+    // 验证正向 P->D 与反向 D(含 L2 HostDRAM KDA/SWA)->P(条带 HBM) 均精准直传、零 rank-0 汇聚。
     constexpr std::size_t kN = 4;
     const std::vector<CacheGroupSpec> groups{
-        {.kind = CacheGroupKind::Full},                             // G0: MLA_KV
-        {.kind = CacheGroupKind::Full},                             // G1: INDEXER_K
+        {.kind = CacheGroupKind::Full},                                    // G0: MLA_KV
+        {.kind = CacheGroupKind::Full},                                    // G1: INDEXER_K
         {.kind = CacheGroupKind::LinearState, .checkpoint_interval = 16},  // G2: KDA
-        {.kind = CacheGroupKind::Swa, .window_tokens = 32},         // G3: SWA
+        {.kind = CacheGroupKind::Swa, .window_tokens = 32},                // G3: SWA
     };
     std::vector<WorkerSpec> p_specs, d_specs;
     for (std::size_t r = 0; r < kN; ++r) {
@@ -940,6 +962,8 @@ void test_transfer_planner_hetero_pcp_to_hisparse_dp() {
                 {1, 256, {1}, PoolTier::DeviceHBM, true, 1088, 1},
                 {2, 32, {2}, PoolTier::DeviceHBM, false, 8192, kN},
                 {3, 32, {3}, PoolTier::DeviceHBM, false, 2048, 1},
+                {6, 64, {2}, PoolTier::HostDRAM, false, 8192, kN},   // KDA L2 HostDRAM (sharded 4x)
+                {7, 128, {3}, PoolTier::HostDRAM, false, 2048, 1},   // SWA L2 HostDRAM (shared)
             },
             .numa_node = static_cast<std::int32_t>(r / 2),
         });
@@ -957,6 +981,7 @@ void test_transfer_planner_hetero_pcp_to_hisparse_dp() {
     const auto d_info = build_peer_transport_info("d-hs4", d_topo, d_kv, d_built.bindings, d_built.worker_plans,
                                                   d_built.group_specs, "d-hs4", TransferDirection::RdmaRead);
 
+    // 1) 正向 P(CP=4) -> D(DP=4 HiSparse dp=3)
     const PoolId d_mla_dp3 = d_built.kv_layout.group_pools[0][3];
     const PoolId d_idx_dp3 = d_built.kv_layout.group_pools[1][3];
     std::vector<PageCopyPair> pairs;
@@ -981,6 +1006,39 @@ void test_transfer_planner_hetero_pcp_to_hisparse_dp() {
         }
     }
     CHECK(dram_ops == 8 && vram_ops == 8);
+
+    // 2) 反向 D(DP=4 HiSparse dp=3 + KDA/SWA L2 HostDRAM) -> P(CP=4 striped HBM)
+    const PoolId d_kda_l2 = *d_built.kv_layout.pool_metas[d_built.kv_layout.group_pools[2][0]].demote_pool;
+    const PoolId d_swa_l2 = *d_built.kv_layout.pool_metas[d_built.kv_layout.group_pools[3][3]].demote_pool;
+    std::vector<PageCopyPair> rev_pairs;
+    for (std::size_t idx = 0; idx < 8; ++idx) {
+        rev_pairs.push_back({d_mla_dp3, idx, p_built.kv_layout.group_pools[0][idx % kN], idx / kN});
+        rev_pairs.push_back({d_idx_dp3, idx, p_built.kv_layout.group_pools[1][idx % kN], idx / kN});
+    }
+    rev_pairs.push_back({d_kda_l2, 7, p_built.kv_layout.group_pools[2][0], 3});
+    rev_pairs.push_back({d_swa_l2, 10, p_built.kv_layout.group_pools[3][0], 0});
+    rev_pairs.push_back({d_swa_l2, 11, p_built.kv_layout.group_pools[3][0], 1});
+
+    const auto rev_ops = TransferPlanner::plan(d_info, p_info, rev_pairs, TransferDirection::RdmaRead);
+    CHECK(rev_ops.size() == 21);  // MLA 8 + Idx 8 + KDA L2 4 + SWA L2 1(coalesced)
+    std::size_t mla_cnt = 0, idx_cnt = 0, kda_cnt = 0, swa_cnt = 0;
+    for (const auto& op : rev_ops) {
+        CHECK(op.dst_tier == PoolTier::DeviceHBM);
+        if (op.num_bytes == 9216) {
+            CHECK(op.src_rank == 3 && op.src_tier == PoolTier::HostDRAM);
+            ++mla_cnt;
+        } else if (op.num_bytes == 1088) {
+            CHECK(op.src_rank == 3 && op.src_tier == PoolTier::DeviceHBM);
+            ++idx_cnt;
+        } else if (op.num_bytes == 8192) {
+            CHECK(op.src_tier == PoolTier::HostDRAM && op.src_rank == op.dst_rank);
+            ++kda_cnt;
+        } else {
+            CHECK(op.num_bytes == 4096 && op.src_tier == PoolTier::HostDRAM && op.src_rank == 0 && op.dst_rank == 0);
+            ++swa_cnt;
+        }
+    }
+    CHECK(mla_cnt == 8 && idx_cnt == 8 && kda_cnt == kN && swa_cnt == 1);
 }
 
 }  // namespace

@@ -1,7 +1,7 @@
 // Minimal bidirectional-streaming gRPC client for RequestService::Run E2E verification & benchmarking.
 //
-// Reads one request per line from stdin (TSV, 6 or 7 fields):
-//   <req_id>\t<stage:prefill|decode>\t<max_new>\t<eos_csv>\t<cancel_after>\t<prompt_csv>[\t<temp>,<top_p>,<top_k>,<seed>]
+// Reads one request per line from stdin (TSV, 6..8 fields):
+//   <req_id>\t<stage:prefill|decode>\t<max_new>\t<eos_csv>\t<cancel_after>\t<prompt_csv>[\t<temp>,<top_p>,<top_k>,<seed>[\t<prefix_pull_addr>]]
 // Launches all requests concurrently on one shared gRPC channel (optional 2nd CLI arg <decode_addr> enables P->D handoff)
 // and writes one TSV result line per request:
 //   <req_id>\t<finish_reason>\t<handoff:0|1>\t<ttft_ms>\t<total_ms>\t<tokens_csv>[\t<d_first_tok_ms>]
@@ -42,6 +42,7 @@ struct RequestSpec {
     std::size_t cancel_after = 0;
     std::vector<std::int32_t> prompt_ids;
     std::optional<SamplingSpec> sampling;
+    std::string prefix_pull_source;
 };
 
 struct RequestResult {
@@ -114,6 +115,10 @@ RequestResult run_one(const std::shared_ptr<grpc::Channel>& channel, const Reque
         rk->set_source_address(remote_src);
         rk->set_export_id(remote_export);
         rk->set_mode(wire::RemoteKVHint::MODE_REQUEST_HANDOFF);
+    } else if (!spec.prefix_pull_source.empty()) {
+        auto* rk = submit->mutable_remote_kv();
+        rk->set_source_address(spec.prefix_pull_source);
+        rk->set_mode(wire::RemoteKVHint::MODE_PREFIX_PULL);
     }
     if (spec.sampling) {
         auto* sp = submit->mutable_sampling();
@@ -177,8 +182,8 @@ int main(int argc, char** argv) {
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
         const auto f = split_char(line, '\t');
-        if (f.size() != 6 && f.size() != 7) {
-            std::cerr << "invalid TSV line (expected 6 or 7 fields, got " << f.size() << ")\n";
+        if (f.size() < 6 || f.size() > 8) {
+            std::cerr << "invalid TSV line (expected 6..8 fields, got " << f.size() << ")\n";
             return 2;
         }
         RequestSpec s;
@@ -195,7 +200,7 @@ int main(int argc, char** argv) {
         s.eos_ids = parse_csv_i32(f[3]);
         s.cancel_after = std::stoull(f[4]);
         s.prompt_ids = parse_csv_i32(f[5]);
-        if (f.size() == 7 && !f[6].empty()) {
+        if (f.size() >= 7 && !f[6].empty()) {
             const auto sp = split_char(f[6], ',');
             if (sp.size() != 4) {
                 std::cerr << "invalid sampling field (expected temp,top_p,top_k,seed)\n";
@@ -207,6 +212,9 @@ int main(int argc, char** argv) {
             if (!sp[2].empty()) spec.top_k = std::stoi(sp[2]);
             if (!sp[3].empty()) spec.seed = std::stoll(sp[3]);
             s.sampling = spec;
+        }
+        if (f.size() == 8 && !f[7].empty()) {
+            s.prefix_pull_source = f[7];
         }
         specs.push_back(std::move(s));
     }
