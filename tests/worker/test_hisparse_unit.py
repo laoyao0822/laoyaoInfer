@@ -324,7 +324,7 @@ def test_hisparse_pool_sizing_and_fail_fast() -> None:
     assert exp_by_id[2].available_blocks == exp_by_id[1].available_blocks
     assert exp_by_id[3].available_blocks > pools_by_id[3].available_blocks
 
-    # 3. 紧 HBM 场景（Indexer K HBM < MLA_Host）时，Indexer K 必须被纳入 L2 降级池。
+    # 3. 紧 HBM 场景（Indexer K HBM < MLA_Host）时，Indexer K 仍须常驻 HBM 不建 L2 池，dram_kv_gb 仍专供 KDA+SWA。
     with patch.object(torch.cuda, "mem_get_info", return_value=(30 * 1024**3, 80 * 1024**3)):
         spec_tight = KVPoolStore.build_worker_spec(
             rank=0,
@@ -342,7 +342,8 @@ def test_hisparse_pool_sizing_and_fail_fast() -> None:
         )
     tight_ids = {p.local_pool_id: p for p in spec_tight.pools}
     assert tight_ids[2].available_blocks < tight_ids[1].available_blocks
-    assert 6 in tight_ids  # Indexer K(gid=2) HBM 未满配 -> 创建 L2 池(4+2=6)
+    assert set(tight_ids) == {0, 1, 2, 3, 4, 7}  # 紧 HBM 下仍跳过 Indexer K(6) L2，避免 1:1:1 均分崩塌！
+    assert tight_ids[7].available_blocks == tight_ids[4].available_blocks * 16
 
     print(
         f"[PASS] test_hisparse_pool_sizing: MLA_Host={pools_by_id[1].available_blocks}, "

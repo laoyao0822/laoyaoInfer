@@ -128,7 +128,7 @@ flowchart TD
   1. `MlaDsaBackend.profile_workspace_bytes()` 预先计入 `HiSparse GPU Slab`（`max_reqs * (3 + hot_blocks_per_req) + 1` 页）与片上 LRU 元数据张量（`dgi`、`lru_slots`、`host_block_table`），在 HBM 摸底阶段精确扣除；
   2. `MLA_KV`（`primary_tier = HOST_DRAM`）不占用 HBM 页预算，直接按 `--hisparse_host_pool_gb` 折算 `N_host` 块上报纯 `HostDRAM` `LocalPoolSpec`；
   3. 剩余 HBM 先预留 `KDA` / `DSpark SWA` 活跃保底下界，再优先满足 `INDEXER_K` 至 `min(avail_hbm_blocks, N_host)`（与 HostDRAM `MLA_KV` 精确 1:1 匹配），最后将**全部剩余 HBM 回流给 `KDA` 与 `DSpark SWA`**（自动模式按单卡每全局会话配比 `kda_bpb : (2 * win_pages / dp_span) * swa_bpb` 切分，消除截断浪费）；
-  4. 开启 `--dram_kv_gb` + `--enable_watermark` 时，对 HBM 已覆盖 `N_host` 的 `INDEXER_K` 跳过创建冗余 L2 池，将整机共享 L2 HostDRAM 按每冷会话权重（`KDA = 1` 槽，`SWA = ceil(window_tokens / page_size)` 页）精确配平给 `KDA` + `SWA`，使多轮留存会话数与 `MLA_KV` HostDRAM 齐平。
+  4. 开启 `--dram_kv_gb` + `--enable_watermark` 时，`INDEXER_K` 始终常驻 HBM 供 TopK 直读、绝不建 L2 降级池，将整机共享 L2 HostDRAM 按每冷会话权重（`KDA = 1` 槽，`SWA = ceil(window_tokens / page_size)` 页）精确配平给 `KDA` + `SWA`，避免紧 HBM 场景下退化为 1:1:1 均分并拖垮多轮留存。
 
 #### 8× B300 容量核算示例（`DP=8, TP=1, EP=8, kda_tp=8, K=7, page_size=64, fp8_e4m3 + mxfp4`）
 

@@ -438,15 +438,11 @@ class KVPoolStore:
                 )
 
         if (dram_kv_gb > 0.0 or dram_kv_blocks > 0) and hbm_gids:
-            # HiSparse 下若 Full 组（Indexer K）HBM 已覆盖全部 MLA 主池页数，跳过为其建冗余 L2 池，专供 KDA/SWA 降级。
+            # HiSparse 下 Full 组（Indexer K）须常驻 HBM 供 TopK 直读，绝不建 L2 降级池，dram_kv_gb 专供 KDA/SWA 降级。
             l2_gids = [
                 gid
                 for gid in hbm_gids
-                if not (
-                    host_primary_gids
-                    and group_specs[gid].cache_group.kind == CacheGroupKind.FULL
-                    and hbm_blocks_by_gid[gid] >= host_primary_blocks
-                )
+                if not (host_primary_gids and group_specs[gid].cache_group.kind == CacheGroupKind.FULL)
             ]
             if l2_gids:
                 has_l2_full = any(group_specs[gid].cache_group.kind == CacheGroupKind.FULL for gid in l2_gids)
