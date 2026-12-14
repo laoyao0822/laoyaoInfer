@@ -185,6 +185,25 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role", "other"}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--listen="}); }));
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--unknown", "value"}); }));
+
+    // HiSparse 参数与拓扑 Fail-Fast 校验
+    const auto hs = parse({"infer", "--role=decode", "--enable_hisparse=true", "--hisparse_host_pool_gb=250",
+                           "--hisparse_hot_tokens_per_req=18432", "--page_size=16", "--num_speculative_tokens=7"});
+    CHECK(hs.engine.enable_hisparse && hs.engine.hisparse_host_pool_gb == 250.0 &&
+          hs.engine.hisparse_hot_tokens_per_req == 18432);
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--role=decode", "--enable_hisparse=true"}); }));
+    CHECK(rejects<std::invalid_argument>(
+        [] { parse({"infer", "--role=prefill", "--enable_hisparse=true", "--hisparse_host_pool_gb=64"}); }));
+    CHECK(rejects<std::invalid_argument>(
+        [] { parse({"infer", "--role=decode", "--hisparse_host_pool_gb=64"}); }));
+    CHECK(rejects<std::invalid_argument>([] {
+        parse({"infer", "--role=decode", "--enable_hisparse=true", "--hisparse_host_pool_gb=64", "--page_size=4",
+               "--num_speculative_tokens=7"});
+    }));
+    CHECK(rejects<std::invalid_argument>([] {
+        parse({"infer", "--role=decode", "--enable_hisparse=true", "--hisparse_host_pool_gb=64",
+               "--hisparse_hot_tokens_per_req=65536"});
+    }));
 }
 
 void register_group_fields(const char* config_path) {

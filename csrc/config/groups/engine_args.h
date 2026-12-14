@@ -29,6 +29,9 @@ struct EngineArgs {
     double dram_kv_gb = 0.0;         // 0 表示不创建 L2 共享 DRAM 池。
     std::size_t dram_kv_blocks = 0;  // 0 表示不额外限制 L2 块数上限（与 dram_kv_gb 均为 0 时关闭 L2）。
     HugePageSize dram_kv_hugepage_size = HugePageSize::None;  // none / 2MB / 1GB。
+    bool enable_hisparse = false;                             // 开启 HiSparse：MLA_KV 驻留 NUMA-local HostDRAM 主池，Indexer_K 常驻 HBM。
+    double hisparse_host_pool_gb = 0.0;                       // HiSparse 单 DP 域 HostDRAM 主池容量（GiB，开启时须 > 0）。
+    std::size_t hisparse_hot_tokens_per_req = 0;              // 0 按 (max_decode_query_len + 1) * index_topk 自动推导；上限 32768。
     bool enable_cuda_graph = false;                           // 默认关闭（零开销）；开启后挂载 CudaGraphPlanner。
     std::size_t cuda_graph_max_bs = 0;                        // 0 表示沿用 scheduler.max_batch_size 自动解析档位。
     std::vector<std::size_t> cuda_graph_capture_sizes = {};   // 显式指定严格递增正整数采集列表（与 cuda_graph_max_bs 互斥）。
@@ -62,6 +65,25 @@ inline void validate_engine_args(const EngineArgs& args) {
     }
     if (!std::isfinite(args.dram_kv_gb) || args.dram_kv_gb < 0.0) {
         throw std::invalid_argument("engine.dram_kv_gb must be finite and non-negative");
+    }
+    if (!std::isfinite(args.hisparse_host_pool_gb) || args.hisparse_host_pool_gb < 0.0) {
+        throw std::invalid_argument("engine.hisparse_host_pool_gb must be finite and non-negative");
+    }
+    if (args.enable_hisparse) {
+        if (args.hisparse_host_pool_gb <= 0.0) {
+            throw std::invalid_argument("engine.hisparse_host_pool_gb must be positive when enable_hisparse is true");
+        }
+        if (args.hisparse_hot_tokens_per_req > 32768) {
+            throw std::invalid_argument("engine.hisparse_hot_tokens_per_req must not exceed 32768");
+        }
+        const std::size_t max_q = 1 + args.num_speculative_tokens;
+        if (args.page_size < max_q) {
+            throw std::invalid_argument(
+                "engine.page_size must be >= 1 + num_speculative_tokens when enable_hisparse is true");
+        }
+    } else if (args.hisparse_host_pool_gb > 0.0 || args.hisparse_hot_tokens_per_req > 0) {
+        throw std::invalid_argument(
+            "engine.hisparse_host_pool_gb / hisparse_hot_tokens_per_req require enable_hisparse=true");
     }
     if (!args.speculative_model_path.empty() && args.num_speculative_tokens == 0) {
         throw std::invalid_argument("engine.num_speculative_tokens must be positive when speculative_model_path is set");

@@ -17,9 +17,11 @@ public:
     SharedMemoryRegion& operator=(SharedMemoryRegion&& other) noexcept;
 
     // hugepage_bytes == 0 使用 OS 常规页；2 MiB / 1 GiB 强制使用 Linux HugeTLB 并将底层大小向上对齐至大页倍数（禁止静默降级）。
+    // numa_node >= 0 时在 Linux 下通过 mbind(MPOL_BIND) 将触页绑定到目标 NUMA 节点。
     [[nodiscard]] static SharedMemoryRegion create(const std::string& name,
                                                    std::size_t num_bytes,
-                                                   std::size_t hugepage_bytes = 0);
+                                                   std::size_t hugepage_bytes = 0,
+                                                   int numa_node = -1);
 
     [[nodiscard]] int fd() const noexcept { return fd_; }
     [[nodiscard]] std::size_t num_bytes() const noexcept { return num_bytes_; }

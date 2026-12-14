@@ -46,3 +46,4 @@ python/laoyao_infer/
 - [Kimi K3.1 Pro 与 laoyaoOps 接入](kimi-k3.md)：SM103 AOT 算子映射、KDA/MLA+DSA 物理池打包、Latent MXFP4 MoE 与 Block AttnRes。
 - [KDA 独立 TP 并行（KDA-over-DP/EP）](kda-over-ep.md)：显式 `parallel.kda_tp_size` 权重切分、统一 `shard_size` 全局共享状态池与全路径元数据全局化。
 - [Prefill 上下文并行（PCP）](pcp.md)：`role = prefill` 的 Zigzag 切分、`KVManager` 拓扑无关条带池、`CpPlanner`、MLA+DSA 页级 AllGatherKV 与异构 `PCP8 → DP8` PD 分离。
+- [HiSparse 分层稀疏 KV 卸载](hisparse.md)：`MLA_KV / INDEXER_K` 双缓存组拆分、NUMA-local `HostDRAM` 主池泛化、3 页环形 Active Tail + Token 级 LRU Hot Cache、Full Decode CUDA Graph 与异构 `PCP8 → DP8 HiSparse` PD 分离。

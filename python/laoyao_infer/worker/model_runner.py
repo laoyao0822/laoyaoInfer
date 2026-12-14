@@ -29,7 +29,7 @@ from laoyao_infer.ipc.wire_codec import (
     WorkerOutput,
     WorkerSpec,
 )
-from laoyao_infer.kv_pool import GroupPoolSpec, KVPoolStore
+from laoyao_infer.kv_pool import GroupPoolSpec, KVPoolStore, detect_gpu_numa_node
 from laoyao_infer.layers.latent_moe import LatentMoE
 from laoyao_infer.layers.sampler import Sampler
 from laoyao_infer.models.registry import build_model, load_model_config, resolve_dtype
@@ -57,6 +57,9 @@ class WorkerConfig:
     linear_state_memory_fraction: float = 0.25
     dram_kv_gb: float = 0.0
     dram_kv_blocks: int = 0
+    enable_hisparse: bool = False
+    hisparse_host_pool_gb: float = 0.0
+    hisparse_hot_tokens_per_req: int = 0
     profile_num_tokens: int = 256
     ep_max_tokens: Optional[int] = None
     enable_cuda_graph: bool = False
@@ -89,6 +92,10 @@ class ModelRunner:
             raise ValueError("dram_kv_gb must be finite and non-negative")
         if config.dram_kv_blocks < 0:
             raise ValueError("dram_kv_blocks must be non-negative")
+        if not math.isfinite(config.hisparse_host_pool_gb) or config.hisparse_host_pool_gb < 0.0:
+            raise ValueError("hisparse_host_pool_gb must be finite and non-negative")
+        if config.hisparse_hot_tokens_per_req < 0 or config.hisparse_hot_tokens_per_req > 32768:
+            raise ValueError("hisparse_hot_tokens_per_req must be in [0, 32768]")
         if config.role not in ("hybrid", "prefill", "decode"):
             raise ValueError(f"role must be 'hybrid', 'prefill', or 'decode', got {config.role!r}")
         if bool(config.speculative_model_path) != (config.num_speculative_tokens > 0):
@@ -164,6 +171,49 @@ class ModelRunner:
                     f"draft_kv_cache_dtype={config.draft_kv_cache_dtype!r} requires speculative_model_path"
                 )
             self.attn_backends = list(self.target_attn_backends)
+
+        if config.enable_hisparse:
+            if config.role == "prefill":
+                raise ValueError("enable_hisparse cannot be combined with role='prefill'")
+            if ps.cp_size > 1:
+                raise ValueError("enable_hisparse requires cp_size == 1")
+            if ps.pp_size != 1:
+                raise ValueError("enable_hisparse requires pp_size == 1")
+            if config.hisparse_host_pool_gb <= 0.0:
+                raise ValueError("enable_hisparse requires hisparse_host_pool_gb > 0")
+            if config.page_size < self.decode_tokens_per_req:
+                raise ValueError(
+                    f"enable_hisparse requires page_size ({config.page_size}) >= "
+                    f"decode_tokens_per_req ({self.decode_tokens_per_req})"
+                )
+            mla_backends = [b for b in self.target_attn_backends if isinstance(b, MlaDsaBackend)]
+            if not mla_backends or any(b.index_kv_format is None or b.index_topk <= 0 for b in mla_backends):
+                raise ValueError("enable_hisparse requires a model with DSA sparse MLA attention (index_topk > 0)")
+            for b in mla_backends:
+                b.configure_hisparse(
+                    max_reqs=config.max_reqs,
+                    decode_tokens_per_req=self.decode_tokens_per_req,
+                    hot_tokens_per_req=config.hisparse_hot_tokens_per_req,
+                )
+
+        self._hisparse_executors: list[Any] = [
+            b.hisparse_executor
+            for b in self.target_attn_backends
+            if isinstance(b, MlaDsaBackend) and b.hisparse_executor is not None
+        ]
+
+        self._group_map: list[tuple[AttentionBackend, int]] = []
+        self._backend_group_ids: list[tuple[int, ...]] = []
+        self._num_target_groups: int = 0
+        for b_idx, backend in enumerate(self.attn_backends):
+            n_sub = len(backend.group_pool_specs(config.page_size))
+            start_gid = len(self._group_map)
+            gids = tuple(range(start_gid, start_gid + n_sub))
+            self._backend_group_ids.append(gids)
+            for sub_idx in range(n_sub):
+                self._group_map.append((backend, sub_idx))
+            if b_idx == len(self.target_attn_backends) - 1:
+                self._num_target_groups = len(self._group_map)
 
         self._ep_symm_buffers: list[Any] = []
         self._aux_stream: Optional[torch.cuda.Stream] = None
@@ -324,16 +374,7 @@ class ModelRunner:
             moe.bind_symm_buffer(buf)
 
     def _group_pool_specs(self, page_size: int) -> list[GroupPoolSpec]:
-        return [
-            GroupPoolSpec(
-                cache_group=b.cache_group_spec(),
-                num_layers=b.num_layers,
-                page_bytes_per_layer=b.page_bytes_per_layer(page_size),
-                tp_shared_dram=b.tp_shared_kv(),
-                shard_size=b.kv_shard_size(),
-            )
-            for b in self.attn_backends
-        ]
+        return [spec for b in self.attn_backends for spec in b.group_pool_specs(page_size)]
 
     @torch.inference_mode()
     def _profile_activation_peak(self) -> int:
@@ -399,6 +440,8 @@ class ModelRunner:
             linear_state_memory_fraction=self.config.linear_state_memory_fraction,
             dram_kv_gb=self.config.dram_kv_gb,
             dram_kv_blocks=self.config.dram_kv_blocks,
+            hisparse_host_pool_gb=self.config.hisparse_host_pool_gb if self.config.enable_hisparse else 0.0,
+            numa_node=detect_gpu_numa_node(self.device),
             tp_size=ps.tp_size,
             pp_size=ps.pp_size,
             cp_size=ps.cp_size,
@@ -418,8 +461,10 @@ class ModelRunner:
         )
         cg_runner: Optional[CudaGraphRunner] = None
         try:
-            for gid, backend in enumerate(self.attn_backends):
-                backend.init_pool(store.get(gid), init_plan.page_size, self.config.max_reqs, self.max_model_len)
+            for backend, gids in zip(self.attn_backends, self._backend_group_ids):
+                backend.init_pools(
+                    [store.get(gid) for gid in gids], init_plan.page_size, self.config.max_reqs, self.max_model_len
+                )
             if self.speculator is not None:
                 self.speculator.init_post_kv(self.config.max_reqs, self.max_model_len, init_plan.page_size)
             if self.cuda_graph_capture_sizes:
@@ -450,11 +495,14 @@ class ModelRunner:
 
         self.cuda_graph_runner = cg_runner
         self.kv_pool_store = store
+        target_layer_groups = [
+            (b_idx, self._backend_group_ids[b_idx], l_idx) for b_idx, l_idx in self._target_layer_order
+        ]
         self._transfer_executor = LocalTransferExecutor(
             self.device,
             store,
-            self._target_layer_order,
-            len(self.target_attn_backends),
+            target_layer_groups,
+            self._num_target_groups,
         )
         self._kv_initialized = True
 
@@ -684,7 +732,7 @@ class ModelRunner:
 
         # 3. 登记入场请求、查找驻留槽位并向各 AttentionBackend 应用 KV/State 增量。
         items: list[tuple[Union[NewRequestExec, CachedRequestExec], int]] = []
-        deltas_by_group: list[list[tuple[int, bool, GroupSlotDelta]]] = [[] for _ in self.attn_backends]
+        deltas_by_group: list[list[tuple[int, bool, GroupSlotDelta]]] = [[] for _ in self._group_map]
 
         for req in plan.new_requests:
             slot = self.request_slots.add_request(
@@ -705,12 +753,17 @@ class ModelRunner:
             for delta in req.slot_deltas:
                 deltas_by_group[delta.local_group_id].append((slot, False, delta))
 
-        for gid, backend in enumerate(self.attn_backends):
+        for gid, (backend, sub_idx) in enumerate(self._group_map):
             if deltas_by_group[gid]:
-                backend.apply_deltas(deltas_by_group[gid])
+                backend.apply_deltas_for_sub_group(sub_idx, deltas_by_group[gid])
 
         if not items:
             return self._build_step_output(plan, [], self._transfer_executor.poll_completed())
+
+        if self._hisparse_executors:
+            is_dec_plan = plan.kind == ExecutionKind.DECODE
+            for hs in self._hisparse_executors:
+                hs.prepare_step_tail_restore(items, is_decode=is_dec_plan)
 
         layer_ready_events = xfer_handles.layer_ready_events if xfer_handles is not None else None
 
@@ -785,6 +838,13 @@ class ModelRunner:
                 ),
                 dim=1,
             ).tolist()
+            if self._hisparse_executors:
+                accepted_ranges = [
+                    (slot, int(row[0]) - int(row[1]), int(row[0]))
+                    for (_req, slot), row in zip(items, packed_out)
+                ]
+                for hs in self._hisparse_executors:
+                    hs.mirror_decode_rows_to_host(accepted_ranges)
             out_items = [
                 WorkerItemOutput(
                     request_id=req.request_id,
@@ -901,7 +961,16 @@ class ModelRunner:
                     selected_indices=spec_ctx_sel,
                 )
 
-        # 6. 跨实例 KV 传输启用时确保本卡写入的 KV 在前向返回前对 RDMA 可见（PCP 下额外做 CP barrier 确保全卡落盘）。
+        # 6. HiSparse 持久化镜像（Decode 仅 D2H 接收行，Prefill 确保已落盘）及跨实例 RDMA 可见性同步。
+        if self._hisparse_executors:
+            if batch.is_decode:
+                accepted_ranges = [(slot, req.begin, req.end) for req, slot in items]
+                for hs in self._hisparse_executors:
+                    hs.mirror_decode_rows_to_host(accepted_ranges)
+            else:
+                for hs in self._hisparse_executors:
+                    hs.sync_host_visible()
+
         if self._sync_after_step:
             if pcp_layout is not None:
                 torch.cuda.current_stream(self.device).synchronize()

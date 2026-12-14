@@ -42,6 +42,7 @@ std::vector<TieredMigrator::PromoteSlot> TieredMigrator::collect_promotions(
     const RequestKV& req, std::span<std::size_t> promote_counts) const {
     std::vector<PromoteSlot> slots;
     for_each_request_slot(req, [&](std::size_t g, std::size_t idx, std::span<const PhysicalPage> pages, bool is_rf) {
+        if (reserver_.is_host_primary(g)) return;
         if (has_host_dram(pages)) {
             slots.push_back({g, idx, is_rf});
             ++promote_counts[g];

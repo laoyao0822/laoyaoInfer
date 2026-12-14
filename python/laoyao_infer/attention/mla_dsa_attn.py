@@ -11,12 +11,12 @@ from laoyao_ops import KVCacheFormat
 import torch
 import torch.nn as nn
 
-from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase, PagedBlockTableMixin
+from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase, PagedBlockTable, PagedBlockTableMixin
 from laoyao_infer.attention.pcp_mla_dsa import PcpMlaDsaExecutor, PcpMlaDsaMetadata
 from laoyao_infer.distributed.parallel_state import get_parallel_state
 from laoyao_infer.distributed.pcp_layout import PcpStepLayout
-from laoyao_infer.ipc.wire_codec import CacheGroupKind, CacheGroupSpec, GroupSlotDelta
-from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
+from laoyao_infer.ipc.wire_codec import CacheGroupKind, CacheGroupSpec, GroupSlotDelta, PoolTier
+from laoyao_infer.kv_pool.pool_store import GroupPoolSpec, PhysicalKVPool
 from laoyao_infer.layers.linear import MergedColumnParallelLinear, RowParallelLinear
 from laoyao_infer.layers.norm import LayerNormFP32, RMSNorm
 from laoyao_infer.worker.forward_context import StepBatch, get_forward_context
@@ -53,21 +53,25 @@ def _idx_row_bytes(fmt: KVCacheFormat) -> int:
 
 @dataclass
 class MlaDsaMetadata:
-    slot_mapping: torch.Tensor                  # int32 [T] = phys_block * page_size + offset (-1 = skip)
+    slot_mapping: torch.Tensor                  # int32 [T] MLA slot_mapping (-1 = skip)
     seq_lens: torch.Tensor                      # int32 [B]
     positions: torch.Tensor                     # int32 [T]
-    block_table_active: torch.Tensor            # int32 [B, max_active_blocks]
+    block_table_active: torch.Tensor            # int32 [B, max_active_blocks] MLA block table
     is_decode: bool
     uniform_q_len: bool
     max_seq_len_cpu: int
     q_per_req: int = 1
-    decode_req_ids: Optional[torch.Tensor] = None   # int32 [B * q_per_req] for static Graph remap
+    idx_slot_mapping: Optional[torch.Tensor] = None       # int32 [T] Indexer K slot_mapping (-1 = skip)
+    idx_block_table_active: Optional[torch.Tensor] = None # int32 [B, max_active_blocks] Indexer block table
+    decode_req_ids: Optional[torch.Tensor] = None         # int32 [B * q_per_req] for static Graph remap
     # Prefill / ragged metadata (populated when not is_decode)
     q_token_to_seq: Optional[torch.Tensor] = None   # int32 [T]
     cu_kv_lens: Optional[torch.Tensor] = None       # int32 [B + 1]
     kv_token_to_seq: Optional[torch.Tensor] = None  # int32 [sum(seq_lens)]
     cu_seqlen_ks: Optional[torch.Tensor] = None     # int32 [T]
     cu_seqlen_ke: Optional[torch.Tensor] = None     # int32 [T]
+    # Optional HiSparse per-step metadata attached by HiSparseMlaExecutor
+    hisparse_meta: Any = None
 
 
 class MlaDsaAttention(AttentionLayerBase):
@@ -265,6 +269,22 @@ class MlaDsaAttention(AttentionLayerBase):
             attn_out = laoyao_ops.mla_value_gate(latent_out, self.w_uv_t, gate, w_uv_transposed=True)
             return self.o_proj(attn_out.reshape(num_tokens, self.local_num_heads * self.v_head_dim))
 
+        if backend.hisparse_executor is not None and not meta.is_decode:
+            assert self.has_dsa and self.idx_wk_idx is not None and self.idx_wp_idx is not None
+            wk_off = self.in_proj.offsets[self.idx_wk_idx]
+            wp_off = self.in_proj.offsets[self.idx_wp_idx]
+            latent_out = backend.hisparse_executor.forward_prefill_layer(
+                self,
+                q_a_raw,
+                c_kv_raw,
+                k_pe,
+                in_out[:, wk_off : wk_off + self.index_head_dim],
+                in_out[:, wp_off : wp_off + self.index_num_heads],
+                meta,
+            )
+            attn_out = laoyao_ops.mla_value_gate(latent_out, self.w_uv_t, gate, w_uv_transposed=True)
+            return self.o_proj(attn_out.reshape(num_tokens, self.local_num_heads * self.v_head_dim))
+
         mla_cache = backend.mla_caches[self.local_layer_idx]
 
         idx_q: Optional[torch.Tensor] = None
@@ -290,7 +310,7 @@ class MlaDsaAttention(AttentionLayerBase):
                 mla_cache,
                 meta.slot_mapping,
                 idx_cache,
-                meta.slot_mapping,
+                meta.idx_slot_mapping,
                 mla_kv_format=backend.mla_kv_format,
                 index_kv_format=backend.index_kv_format,
                 mla_k_scale=backend.mla_k_scale,
@@ -326,7 +346,7 @@ class MlaDsaAttention(AttentionLayerBase):
 
 
 class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
-    """Packs `[mla_page | idx_page]` zero-copy strided views inside one TP-shared Layer-First PhysicalKVPool."""
+    """Owns separate Layer-First MLA_KV and INDEXER_K pools (and optional PCP / HiSparse executors)."""
 
     def __init__(
         self,
@@ -358,10 +378,30 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
 
         self.mla_caches: list[torch.Tensor] = []
         self.idx_caches: list[torch.Tensor] = []
-        self.raw_pools: list[torch.Tensor] = []
+        self.mla_raw_pools: list[torch.Tensor] = []
+        self.idx_raw_pools: list[torch.Tensor] = []
+        self._idx_table: Optional[PagedBlockTable] = None
+        self.idx_block_table: Optional[torch.Tensor] = None
         self._q_offsets_cache: dict[int, torch.Tensor] = {}
         self.pcp_executor: Optional[PcpMlaDsaExecutor] = (
             PcpMlaDsaExecutor(self) if get_parallel_state().cp_size > 1 else None
+        )
+        self.hisparse_executor: Any = None
+
+    @property
+    def hisparse_enabled(self) -> bool:
+        return self.hisparse_executor is not None
+
+    def configure_hisparse(
+        self, *, max_reqs: int, decode_tokens_per_req: int, hot_tokens_per_req: int = 0
+    ) -> None:
+        from laoyao_infer.attention.hisparse_mla import HiSparseMlaExecutor
+
+        self.hisparse_executor = HiSparseMlaExecutor(
+            self,
+            max_reqs=max_reqs,
+            decode_tokens_per_req=decode_tokens_per_req,
+            hot_tokens_per_req=hot_tokens_per_req,
         )
 
     def cache_group_spec(self) -> CacheGroupSpec:
@@ -383,8 +423,33 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
         mla_b, idx_b = self._page_layout(page_size)
         return mla_b + idx_b
 
+    def group_pool_specs(self, page_size: int) -> list[GroupPoolSpec]:
+        mla_b, idx_b = self._page_layout(page_size)
+        specs = [
+            GroupPoolSpec(
+                cache_group=CacheGroupSpec(CacheGroupKind.FULL),
+                num_layers=self._num_layers,
+                page_bytes_per_layer=mla_b,
+                tp_shared_dram=True,
+                primary_tier=PoolTier.HOST_DRAM if self.hisparse_enabled else PoolTier.DEVICE_HBM,
+            )
+        ]
+        if idx_b > 0:
+            specs.append(
+                GroupPoolSpec(
+                    cache_group=CacheGroupSpec(CacheGroupKind.FULL),
+                    num_layers=self._num_layers,
+                    page_bytes_per_layer=idx_b,
+                    tp_shared_dram=True,
+                    primary_tier=PoolTier.DEVICE_HBM,
+                )
+            )
+        return specs
+
     def profile_workspace_bytes(self, max_decode_bs: int, max_model_len: int, page_size: int) -> int:
         ws = 0
+        if self.hisparse_executor is not None:
+            ws += self.hisparse_executor.profile_workspace_bytes(max_model_len, page_size)
         if get_parallel_state().cp_size > 1:
             # 24 层共享单块逻辑页 AllGatherKV 工作区。
             ws += (math.ceil(max_model_len / page_size) + 1) * self.page_bytes_per_layer(page_size)
@@ -396,6 +461,40 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
         return ws + min(max_decode_bs * max_logits_len * 2, _DSA_DECODE_LOGITS_BUDGET_BYTES)
 
     def init_pool(self, hbm_pool: PhysicalKVPool, page_size: int, max_reqs: int, max_model_len: int) -> None:
+        self.init_pools([hbm_pool], page_size, max_reqs, max_model_len)
+
+    def _build_mla_views(self, raw_layers: Sequence[torch.Tensor], page_size: int) -> list[torch.Tensor]:
+        views: list[torch.Tensor] = []
+        for raw in raw_layers:
+            num_slots, stride_bytes = raw.shape
+            if self.mla_kv_format == KVCacheFormat.BF16:
+                raw_bf16 = raw.view(torch.bfloat16)
+                views.append(
+                    torch.as_strided(
+                        raw_bf16,
+                        (num_slots, page_size, _MLA_LATENT_DIM),
+                        (stride_bytes // 2, _MLA_LATENT_DIM, 1),
+                        storage_offset=raw_bf16.storage_offset(),
+                    )
+                )
+            else:
+                views.append(
+                    torch.as_strided(
+                        raw,
+                        (num_slots, page_size, self._mla_row_bytes),
+                        (stride_bytes, self._mla_row_bytes, 1),
+                        storage_offset=raw.storage_offset(),
+                    )
+                )
+        return views
+
+    def init_pools(
+        self, pools: Sequence[PhysicalKVPool], page_size: int, max_reqs: int, max_model_len: int
+    ) -> None:
+        expected = 2 if self._idx_row_bytes > 0 else 1
+        if len(pools) != expected:
+            raise ValueError(f"MlaDsaBackend expected {expected} pool(s), got {len(pools)}")
+
         ps = get_parallel_state()
         max_blocks_override = (
             max(1, math.ceil(math.ceil((max_model_len + 16) / page_size) / ps.cp_size))
@@ -403,58 +502,79 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
             else None
         )
         self._init_block_table(max_reqs, max_model_len, page_size, self.device, max_blocks_override=max_blocks_override)
-        mla_page_bytes, _ = self._page_layout(page_size)
-        stride_bytes = hbm_pool.page_bytes_per_layer
-        num_slots = hbm_pool.total_slots
+        mla_pool = pools[0]
+        self.mla_raw_pools = [mla_pool.layer_tensor(l_idx) for l_idx in range(self._num_layers)]
 
-        self.mla_caches = []
-        self.idx_caches = []
-        self.raw_pools = []
-        for l_idx in range(self._num_layers):
-            raw = hbm_pool.layer_tensor(l_idx)  # [num_slots, stride_bytes] uint8
-            self.raw_pools.append(raw)
-            if self.mla_kv_format == KVCacheFormat.BF16:
-                raw_bf16 = raw.view(torch.bfloat16)
-                mla_view = torch.as_strided(
-                    raw_bf16,
-                    (num_slots, page_size, _MLA_LATENT_DIM),
-                    (stride_bytes // 2, _MLA_LATENT_DIM, 1),
-                    storage_offset=raw_bf16.storage_offset(),
+        if self._idx_row_bytes > 0:
+            self._idx_table = PagedBlockTable(
+                max_reqs, max_model_len, page_size, self.device, max_blocks_override=max_blocks_override
+            )
+            self.idx_block_table = self._idx_table.table
+            idx_pool = pools[1]
+            self.idx_raw_pools = [idx_pool.layer_tensor(l_idx) for l_idx in range(self._num_layers)]
+            self.idx_caches = []
+            idx_stride = idx_pool.page_bytes_per_layer
+            idx_slots = idx_pool.total_slots
+            for raw_idx in self.idx_raw_pools:
+                self.idx_caches.append(
+                    torch.as_strided(
+                        raw_idx,
+                        (idx_slots, page_size, self._idx_row_bytes),
+                        (idx_stride, self._idx_row_bytes, 1),
+                        storage_offset=raw_idx.storage_offset(),
+                    )
                 )
-            else:
-                mla_view = torch.as_strided(
-                    raw,
-                    (num_slots, page_size, self._mla_row_bytes),
-                    (stride_bytes, self._mla_row_bytes, 1),
-                    storage_offset=raw.storage_offset(),
-                )
-            self.mla_caches.append(mla_view)
+        else:
+            self._idx_table = None
+            self.idx_block_table = None
+            self.idx_raw_pools = []
+            self.idx_caches = []
 
-            if self._idx_row_bytes > 0:
-                idx_view = torch.as_strided(
-                    raw,
-                    (num_slots, page_size, self._idx_row_bytes),
-                    (stride_bytes, self._idx_row_bytes, 1),
-                    storage_offset=raw.storage_offset() + mla_page_bytes,
-                )
-                self.idx_caches.append(idx_view)
+        if self.hisparse_executor is not None:
+            self.hisparse_executor.init_pools(mla_pool, page_size, max_reqs, max_model_len)
+            self.mla_caches = self._build_mla_views(self.hisparse_executor.gpu_slab_layers, page_size)
+        else:
+            self.mla_caches = self._build_mla_views(self.mla_raw_pools, page_size)
 
     def release_pool(self) -> None:
         self.mla_caches = []
         self.idx_caches = []
-        self.raw_pools = []
+        self.mla_raw_pools = []
+        self.idx_raw_pools = []
+        self._idx_table = None
+        self.idx_block_table = None
         if self.pcp_executor is not None:
             self.pcp_executor.release()
+        if self.hisparse_executor is not None:
+            self.hisparse_executor.release()
 
     def prepare_pcp_metadata(self, global_batch: StepBatch, pcp_layout: PcpStepLayout) -> PcpMlaDsaMetadata:
         assert self.pcp_executor is not None
-        return self.pcp_executor.prepare_metadata(global_batch, pcp_layout, self.block_table)
+        return self.pcp_executor.prepare_metadata(global_batch, pcp_layout, self.block_table, self.idx_block_table)
 
     def free_slots(self, freed_slots: list[int]) -> None:
         self._free_block_table_slots(freed_slots)
+        if self._idx_table is not None:
+            self._idx_table.free_slots(freed_slots)
+        if self.hisparse_executor is not None:
+            self.hisparse_executor.free_slots(freed_slots)
 
     def apply_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
         self._apply_full_deltas(deltas)
+        if self.hisparse_executor is not None:
+            self.hisparse_executor.on_mla_deltas(deltas)
+
+    def apply_deltas_for_sub_group(
+        self, sub_idx: int, deltas: list[tuple[int, bool, GroupSlotDelta]]
+    ) -> None:
+        if sub_idx == 0:
+            self.apply_deltas(deltas)
+        elif sub_idx == 1:
+            if self._idx_table is None:
+                raise RuntimeError("received INDEXER_K deltas on MlaDsaBackend without DSA")
+            self._idx_table.apply_full_deltas(deltas)
+        else:
+            raise IndexError(f"MlaDsaBackend invalid sub_idx={sub_idx}")
 
     def _get_q_offsets(self, q_len: int) -> torch.Tensor:
         t = self._q_offsets_cache.get(q_len)
@@ -464,18 +584,33 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
         return t
 
     def prepare_metadata(self, batch: StepBatch) -> MlaDsaMetadata:
-        phys_blocks, block_offsets = self._compute_block_offsets(batch)
-        slot_mapping = (phys_blocks * self.page_size + block_offsets).to(torch.int32).contiguous()
-        if batch.slot_valid_mask is not None:
-            slot_mapping = torch.where(batch.slot_valid_mask, slot_mapping, -1).contiguous()
         q_per_req = batch.q_per_req if batch.is_decode else 1
         max_seq_len = max(batch.seq_lens_cpu) if batch.seq_lens_cpu else 0
         max_active_blocks = min(
             self.max_blocks_per_req,
             max(1, (max_seq_len + (q_per_req if batch.is_decode else 0) + self.page_size - 1) // self.page_size),
         )
-        bt_active = self.block_table.index_select(0, batch.req_slots.long())[:, :max_active_blocks].contiguous()
+        req_slots_l = batch.req_slots.long()
+        bt_active = self.block_table.index_select(0, req_slots_l)[:, :max_active_blocks].contiguous()
+
+        idx_slot_mapping: Optional[torch.Tensor] = None
+        idx_bt_active: Optional[torch.Tensor] = None
+        if self._idx_table is not None:
+            idx_pb, idx_off = self._idx_table.compute_block_offsets(batch)
+            idx_slot_mapping = (idx_pb * self.page_size + idx_off).to(torch.int32).contiguous()
+            if batch.slot_valid_mask is not None:
+                idx_slot_mapping = torch.where(batch.slot_valid_mask, idx_slot_mapping, -1).contiguous()
+            idx_bt_active = self._idx_table.table.index_select(0, req_slots_l)[:, :max_active_blocks].contiguous()
+
         uniform_q_len = len(set(batch.q_lens_cpu)) <= 1
+        hisparse_meta: Any = None
+        if self.hisparse_executor is not None:
+            slot_mapping, hisparse_meta = self.hisparse_executor.prepare_eager_metadata(batch)
+        else:
+            phys_blocks, block_offsets = self._compute_block_offsets(batch)
+            slot_mapping = (phys_blocks * self.page_size + block_offsets).to(torch.int32).contiguous()
+            if batch.slot_valid_mask is not None:
+                slot_mapping = torch.where(batch.slot_valid_mask, slot_mapping, -1).contiguous()
 
         if batch.is_decode:
             return MlaDsaMetadata(
@@ -483,10 +618,13 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
                 seq_lens=batch.seq_lens,
                 positions=batch.positions,
                 block_table_active=bt_active,
+                idx_slot_mapping=idx_slot_mapping,
+                idx_block_table_active=idx_bt_active,
                 is_decode=True,
                 uniform_q_len=True,
                 max_seq_len_cpu=max_seq_len,
                 q_per_req=q_per_req,
+                hisparse_meta=hisparse_meta,
             )
 
         q_tok_to_seq: list[int] = []
@@ -510,6 +648,8 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
             seq_lens=batch.seq_lens,
             positions=batch.positions,
             block_table_active=bt_active,
+            idx_slot_mapping=idx_slot_mapping,
+            idx_block_table_active=idx_bt_active,
             is_decode=False,
             uniform_q_len=uniform_q_len,
             max_seq_len_cpu=max_seq_len,
@@ -518,6 +658,7 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
             kv_token_to_seq=torch.tensor(kv_tok_to_seq, dtype=torch.int32, device=dev),
             cu_seqlen_ks=torch.tensor(ks_list, dtype=torch.int32, device=dev),
             cu_seqlen_ke=torch.tensor(ke_list, dtype=torch.int32, device=dev),
+            hisparse_meta=hisparse_meta,
         )
 
     def init_cuda_graph_state(self, max_bs: int, q_per_req: int = 1) -> None:
@@ -525,8 +666,18 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
         max_tok = max_bs * q_per_req
         self._cg_slot_mapping = torch.full((max_tok,), -1, dtype=torch.int32, device=self.device)
         self._cg_block_table = torch.zeros((max_bs, self.max_blocks_per_req), dtype=torch.int32, device=self.device)
+        self._cg_idx_slot_mapping: Optional[torch.Tensor] = (
+            torch.full((max_tok,), -1, dtype=torch.int32, device=self.device) if self._idx_table is not None else None
+        )
+        self._cg_idx_block_table: Optional[torch.Tensor] = (
+            torch.zeros((max_bs, self.max_blocks_per_req), dtype=torch.int32, device=self.device)
+            if self._idx_table is not None
+            else None
+        )
         self._cg_req_ids = torch.arange(max_bs, dtype=torch.int32, device=self.device).repeat_interleave(q_per_req)
         self._get_q_offsets(q_per_req)
+        if self.hisparse_executor is not None:
+            self.hisparse_executor.init_cuda_graph_state(max_bs, q_per_req)
 
     def prepare_metadata_for_capture(self, bs: int, static_batch: StepBatch) -> MlaDsaMetadata:
         # slot_mapping=-1 令 prologue/kv_insert 跳过写入；seq_lens=0 令 indexer/mla 跳过计算并输出 0。
@@ -534,16 +685,31 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
         n_tok = bs * q
         self._cg_slot_mapping[:n_tok].fill_(-1)
         self._cg_block_table[:bs].zero_()
+        idx_sm = None
+        idx_bt = None
+        if self._cg_idx_slot_mapping is not None and self._cg_idx_block_table is not None:
+            self._cg_idx_slot_mapping[:n_tok].fill_(-1)
+            self._cg_idx_block_table[:bs].zero_()
+            idx_sm = self._cg_idx_slot_mapping[:n_tok]
+            idx_bt = self._cg_idx_block_table[:bs]
+        hisparse_meta = (
+            self.hisparse_executor.prepare_metadata_for_capture(bs, static_batch, self._cg_block_table[:bs])
+            if self.hisparse_executor is not None
+            else None
+        )
         return MlaDsaMetadata(
             slot_mapping=self._cg_slot_mapping[:n_tok],
             seq_lens=static_batch.seq_lens,
             positions=static_batch.positions,
             block_table_active=self._cg_block_table[:bs],
+            idx_slot_mapping=idx_sm,
+            idx_block_table_active=idx_bt,
             is_decode=True,
             uniform_q_len=True,
             max_seq_len_cpu=self.max_blocks_per_req * self.page_size,
             q_per_req=q,
             decode_req_ids=self._cg_req_ids[:n_tok],
+            hisparse_meta=hisparse_meta,
         )
 
     def prepare_metadata_for_replay(self, bs: int, raw_bs: int, step_batch: Optional[StepBatch]) -> None:
@@ -556,15 +722,36 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
             tok_slots = req_slots if q == 1 else req_slots.repeat_interleave(q)
             logical_block = (step_batch.positions // self.page_size).long()
             block_offset = (step_batch.positions % self.page_size).long()
-            phys_block = self.block_table[tok_slots, logical_block]
-            slot_map = (phys_block * self.page_size + block_offset).to(torch.int32)
-            if step_batch.slot_valid_mask is not None:
-                slot_map = torch.where(step_batch.slot_valid_mask, slot_map, -1)
-            self._cg_slot_mapping[:raw_tok].copy_(slot_map)
+            if self.hisparse_executor is not None:
+                mla_slot_map = self.hisparse_executor.compute_tail_slot_mapping(
+                    tok_slots, logical_block, block_offset, step_batch.slot_valid_mask
+                )
+            else:
+                phys_block = self.block_table[tok_slots, logical_block]
+                mla_slot_map = (phys_block * self.page_size + block_offset).to(torch.int32)
+                if step_batch.slot_valid_mask is not None:
+                    mla_slot_map = torch.where(step_batch.slot_valid_mask, mla_slot_map, -1)
+            self._cg_slot_mapping[:raw_tok].copy_(mla_slot_map)
             torch.index_select(self.block_table, 0, req_slots, out=self._cg_block_table[:raw_bs])
+            if (
+                self._idx_table is not None
+                and self._cg_idx_slot_mapping is not None
+                and self._cg_idx_block_table is not None
+            ):
+                idx_pb = self._idx_table.table[tok_slots, logical_block]
+                idx_sm = (idx_pb * self.page_size + block_offset).to(torch.int32)
+                if step_batch.slot_valid_mask is not None:
+                    idx_sm = torch.where(step_batch.slot_valid_mask, idx_sm, -1)
+                self._cg_idx_slot_mapping[:raw_tok].copy_(idx_sm)
+                torch.index_select(self._idx_table.table, 0, req_slots, out=self._cg_idx_block_table[:raw_bs])
         if raw_bs < bs:
             self._cg_slot_mapping[raw_tok:n_tok].fill_(-1)
             self._cg_block_table[raw_bs:bs].zero_()
+            if self._cg_idx_slot_mapping is not None and self._cg_idx_block_table is not None:
+                self._cg_idx_slot_mapping[raw_tok:n_tok].fill_(-1)
+                self._cg_idx_block_table[raw_bs:bs].zero_()
+        if self.hisparse_executor is not None:
+            self.hisparse_executor.prepare_metadata_for_replay(bs, raw_bs, step_batch)
 
     def _quant_indexer_q(
         self, idx_q: torch.Tensor, idx_weights: torch.Tensor, weight_scale: float
@@ -619,6 +806,91 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
         )
         return per_tok_seq_lens, req_ids
 
+    def _score_decode_topk(
+        self,
+        idx_q: torch.Tensor,
+        idx_weights: torch.Tensor,
+        layer: MlaDsaAttention,
+        meta: MlaDsaMetadata,
+        idx_bt: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        idx_cache = self.idx_caches[layer.local_layer_idx]
+        q_idx, q_sc, w_fold = self._quant_indexer_q(idx_q, idx_weights, layer.index_weight_scale)
+        bs = idx_bt.shape[0]
+        q_len = meta.q_per_req
+        row_bytes = idx_bt.shape[1] * self.page_size * 2  # bfloat16 logits
+        per_tok_seq_lens, req_ids = self._decode_per_tok_meta(meta, bs)
+
+        def _score_and_topk(s: int, e: int, out_topk: Optional[torch.Tensor] = None) -> torch.Tensor:
+            ts, te = s * q_len, e * q_len
+            logits_c = laoyao_ops.dsa_indexer_mqa_logits_paged(
+                q_idx[ts:te],
+                idx_cache,
+                w_fold[ts:te],
+                meta.seq_lens[s:e],
+                idx_bt[s:e],
+                q_scales=None if q_sc is None else q_sc[ts:te],
+                kv_format=self.index_kv_format,
+                next_n=q_len,
+                causal_verify=True,
+                skip_short_threshold=layer.index_topk,
+                out_dtype=torch.bfloat16,
+            )
+            return laoyao_ops.dsa_topk_select(
+                logits_c, seq_lens=per_tok_seq_lens[ts:te], top_k=layer.index_topk, out=out_topk
+            )
+
+        req_row_bytes = q_len * row_bytes
+        if bs * req_row_bytes <= _DSA_DECODE_LOGITS_BUDGET_BYTES:
+            topk = _score_and_topk(0, bs)
+        else:
+            chunk_reqs = max(1, _DSA_DECODE_LOGITS_BUDGET_BYTES // req_row_bytes)
+            topk = torch.empty((bs * q_len, layer.index_topk), dtype=torch.int32, device=self.device)
+            for s in range(0, bs, chunk_reqs):
+                e = min(s + chunk_reqs, bs)
+                _score_and_topk(s, e, out_topk=topk[s * q_len : e * q_len])
+        return topk, req_ids
+
+    def _score_prefill_topk(
+        self,
+        idx_q: torch.Tensor,
+        idx_weights: torch.Tensor,
+        layer: MlaDsaAttention,
+        meta: MlaDsaMetadata,
+        idx_bt: torch.Tensor,
+    ) -> torch.Tensor:
+        idx_cache = self.idx_caches[layer.local_layer_idx]
+        q_idx, q_sc, w_fold = self._quant_indexer_q(idx_q, idx_weights, layer.index_weight_scale)
+        k_gath, k_sc = laoyao_ops.dsa_indexer_k_gather(
+            idx_cache, idx_bt, meta.cu_kv_lens, meta.kv_token_to_seq, meta.seq_lens, kv_format=self.index_kv_format  # type: ignore[arg-type]
+        )
+        if layer.index_num_heads == _DSA_FUSED_PREFILL_HEADS:
+            return laoyao_ops.dsa_fused_mqa_topk_prefill(
+                q_idx,
+                k_gath,
+                k_sc,
+                w_fold,
+                meta.cu_seqlen_ks,  # type: ignore[arg-type]
+                meta.cu_seqlen_ke,  # type: ignore[arg-type]
+                q_scales=q_sc,
+                kv_format=self.index_kv_format,  # type: ignore[arg-type]
+                top_k=layer.index_topk,
+            )
+        logits = laoyao_ops.dsa_indexer_mqa_logits_prefill(
+            q_idx,
+            k_gath,
+            k_sc,
+            w_fold,
+            meta.cu_seqlen_ks,  # type: ignore[arg-type]
+            meta.cu_seqlen_ke,  # type: ignore[arg-type]
+            q_scales=q_sc,
+            kv_format=self.index_kv_format,  # type: ignore[arg-type]
+            max_seqlen_k=meta.max_seq_len_cpu,
+        )
+        row_starts = torch.zeros_like(meta.cu_seqlen_ks)  # type: ignore[arg-type]
+        row_ends = meta.cu_seqlen_ke - meta.cu_seqlen_ks  # type: ignore[operator]
+        return laoyao_ops.dsa_topk_select(logits, row_starts, row_ends, top_k=layer.index_topk)
+
     def forward_mla(
         self,
         q_mla: torch.Tensor,
@@ -627,8 +899,12 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
         layer: MlaDsaAttention,
         meta: MlaDsaMetadata,
     ) -> torch.Tensor:
+        if self.hisparse_executor is not None:
+            return self.hisparse_executor.forward_mla(q_mla, idx_q, idx_weights, layer, meta)
+
         mla_cache = self.mla_caches[layer.local_layer_idx]
         bt = meta.block_table_active
+        idx_bt = meta.idx_block_table_active if meta.idx_block_table_active is not None else bt
         use_dsa_sparse = layer.has_dsa and meta.max_seq_len_cpu > layer.index_topk
 
         # 1. 短上下文（<= index_topk 且非 FP8_DS_MLA）统一 batch 或纯 Decode：直走单核 dense_mla_fwd（跳过 Indexer）。
@@ -647,41 +923,8 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
 
         # 2. 长上下文纯 Decode（> index_topk 或 FP8_DS_MLA）：统一 DSA Paged Indexer (BF16) -> TopK -> Remap -> Sparse MLA。
         if meta.is_decode and layer.has_dsa:
-            idx_cache = self.idx_caches[layer.local_layer_idx]
-            q_idx, q_sc, w_fold = self._quant_indexer_q(idx_q, idx_weights, layer.index_weight_scale)  # type: ignore[arg-type]
-            bs = bt.shape[0]
-            q_len = meta.q_per_req
-            row_bytes = bt.shape[1] * self.page_size * 2  # bfloat16 logits
-            per_tok_seq_lens, req_ids = self._decode_per_tok_meta(meta, bs)
-
-            def _score_and_topk(s: int, e: int, out_topk: Optional[torch.Tensor] = None) -> torch.Tensor:
-                ts, te = s * q_len, e * q_len
-                logits_c = laoyao_ops.dsa_indexer_mqa_logits_paged(
-                    q_idx[ts:te],
-                    idx_cache,
-                    w_fold[ts:te],
-                    meta.seq_lens[s:e],
-                    bt[s:e],
-                    q_scales=None if q_sc is None else q_sc[ts:te],
-                    kv_format=self.index_kv_format,
-                    next_n=q_len,
-                    causal_verify=True,
-                    skip_short_threshold=layer.index_topk,
-                    out_dtype=torch.bfloat16,
-                )
-                return laoyao_ops.dsa_topk_select(
-                    logits_c, seq_lens=per_tok_seq_lens[ts:te], top_k=layer.index_topk, out=out_topk
-                )
-
-            req_row_bytes = q_len * row_bytes
-            if bs * req_row_bytes <= _DSA_DECODE_LOGITS_BUDGET_BYTES:
-                topk = _score_and_topk(0, bs)
-            else:
-                chunk_reqs = max(1, _DSA_DECODE_LOGITS_BUDGET_BYTES // req_row_bytes)
-                topk = torch.empty((bs * q_len, layer.index_topk), dtype=torch.int32, device=self.device)
-                for s in range(0, bs, chunk_reqs):
-                    e = min(s + chunk_reqs, bs)
-                    _score_and_topk(s, e, out_topk=topk[s * q_len : e * q_len])
+            assert idx_q is not None and idx_weights is not None
+            topk, req_ids = self._score_decode_topk(idx_q, idx_weights, layer, meta, idx_bt)
             return self._run_sparse_mla(q_mla, mla_cache, req_ids, bt, topk, layer.scale)
 
         # 3. 变长短上下文（如 Chunked/Mixed 批内各请求 q_len 不等，或无 DSA 的 FP8_DS_MLA）：直接构造因果逻辑索引走 sparse_mla_fwd。
@@ -696,39 +939,8 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
             return self._run_sparse_mla(q_mla, mla_cache, req_ids, bt, topk_dense, layer.scale)
 
         # 4. 长上下文 Prefill / Chunked Prefill / Mixed（> index_topk）：完整 DSA Prefill 链 -> Sparse MLA。
-        idx_cache = self.idx_caches[layer.local_layer_idx]
-        q_idx, q_sc, w_fold = self._quant_indexer_q(idx_q, idx_weights, layer.index_weight_scale)  # type: ignore[arg-type]
-        k_gath, k_sc = laoyao_ops.dsa_indexer_k_gather(
-            idx_cache, bt, meta.cu_kv_lens, meta.kv_token_to_seq, meta.seq_lens, kv_format=self.index_kv_format  # type: ignore[arg-type]
-        )
-        if layer.index_num_heads == _DSA_FUSED_PREFILL_HEADS:
-            topk = laoyao_ops.dsa_fused_mqa_topk_prefill(
-                q_idx,
-                k_gath,
-                k_sc,
-                w_fold,
-                meta.cu_seqlen_ks,  # type: ignore[arg-type]
-                meta.cu_seqlen_ke,  # type: ignore[arg-type]
-                q_scales=q_sc,
-                kv_format=self.index_kv_format,  # type: ignore[arg-type]
-                top_k=layer.index_topk,
-            )
-        else:
-            logits = laoyao_ops.dsa_indexer_mqa_logits_prefill(
-                q_idx,
-                k_gath,
-                k_sc,
-                w_fold,
-                meta.cu_seqlen_ks,  # type: ignore[arg-type]
-                meta.cu_seqlen_ke,  # type: ignore[arg-type]
-                q_scales=q_sc,
-                kv_format=self.index_kv_format,  # type: ignore[arg-type]
-                max_seqlen_k=meta.max_seq_len_cpu,
-            )
-            row_starts = torch.zeros_like(meta.cu_seqlen_ks)  # type: ignore[arg-type]
-            row_ends = meta.cu_seqlen_ke - meta.cu_seqlen_ks  # type: ignore[operator]
-            topk = laoyao_ops.dsa_topk_select(logits, row_starts, row_ends, top_k=layer.index_topk)
-
+        assert idx_q is not None and idx_weights is not None
+        topk = self._score_prefill_topk(idx_q, idx_weights, layer, meta, idx_bt)
         return self._run_sparse_mla(q_mla, mla_cache, meta.q_token_to_seq, bt, topk, layer.scale)  # type: ignore[arg-type]
 
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:  # type: ignore[override]

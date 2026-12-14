@@ -16,6 +16,7 @@
 
 #ifdef __linux__
 #include <linux/memfd.h>
+#include <sys/syscall.h>
 #endif
 
 namespace laoyao::infer {
@@ -32,6 +33,8 @@ constexpr int kMadvPopulateWrite = 23;
 #endif
 constexpr std::size_t kMinBytesPerPrefaultThread = std::size_t{64} << 20;  // 64 MiB
 constexpr std::size_t kMaxPrefaultThreads = 16;
+constexpr unsigned long kMpolBind = 2UL;
+constexpr unsigned long kMpolMfStrict = 1UL;
 
 std::size_t round_up(std::size_t value, std::size_t align) {
     if (value > std::numeric_limits<std::size_t>::max() - (align - 1)) {
@@ -40,7 +43,7 @@ std::size_t round_up(std::size_t value, std::size_t align) {
     return ((value + align - 1) / align) * align;
 }
 
-void prefault_region(int fd, std::size_t alloc_bytes, std::size_t page_size, bool is_hugetlb) {
+void prefault_region(int fd, std::size_t alloc_bytes, std::size_t page_size, bool is_hugetlb, int numa_node) {
     void* base = ::mmap(nullptr, alloc_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (base == MAP_FAILED) {
         throw std::runtime_error(std::string("mmap shared memory region for prefault failed: ") + std::strerror(errno));
@@ -50,6 +53,18 @@ void prefault_region(int fd, std::size_t alloc_bytes, std::size_t page_size, boo
         std::size_t len;
         ~UnmapGuard() { (void)::munmap(addr, len); }
     } guard{base, alloc_bytes};
+
+    if (numa_node >= 0) {
+        const std::size_t bits_per_word = sizeof(unsigned long) * 8;
+        const std::size_t word_idx = static_cast<std::size_t>(numa_node) / bits_per_word;
+        std::vector<unsigned long> nodemask(word_idx + 1, 0UL);
+        nodemask[word_idx] = 1UL << (static_cast<std::size_t>(numa_node) % bits_per_word);
+        const unsigned long maxnode = static_cast<unsigned long>(numa_node) + 2UL;
+        if (::syscall(SYS_mbind, base, alloc_bytes, kMpolBind, nodemask.data(), maxnode, kMpolMfStrict) != 0) {
+            throw std::runtime_error("mbind(MPOL_BIND, numa_node=" + std::to_string(numa_node) +
+                                     ") failed: " + std::strerror(errno));
+        }
+    }
 
     const std::size_t total_pages = (alloc_bytes + page_size - 1) / page_size;
     const std::size_t max_threads =
@@ -126,7 +141,8 @@ void SharedMemoryRegion::close() noexcept {
 
 SharedMemoryRegion SharedMemoryRegion::create(const std::string& name,
                                               std::size_t num_bytes,
-                                              std::size_t hugepage_bytes) {
+                                              std::size_t hugepage_bytes,
+                                              int numa_node) {
     if (num_bytes == 0) throw std::invalid_argument("SharedMemoryRegion num_bytes must be positive");
     if (hugepage_bytes != 0 && hugepage_bytes != kHugePage2MB && hugepage_bytes != kHugePage1GB) {
         throw std::invalid_argument("SharedMemoryRegion hugepage_bytes must be 0, 2MB, or 1GB");
@@ -172,7 +188,9 @@ SharedMemoryRegion SharedMemoryRegion::create(const std::string& name,
 
     SharedMemoryRegion region(fd, alloc_bytes, page_size);
 #ifdef __linux__
-    prefault_region(region.fd(), alloc_bytes, page_size, hugepage_bytes != 0);
+    prefault_region(region.fd(), alloc_bytes, page_size, hugepage_bytes != 0, numa_node);
+#else
+    (void)numa_node;
 #endif
     return region;
 }

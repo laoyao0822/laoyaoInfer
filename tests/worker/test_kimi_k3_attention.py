@@ -455,21 +455,23 @@ def test_mla_dsa_aot_formats_and_paths() -> None:
         layer.local_layer_idx = 0
 
         backend = layer.create_backend([layer], torch.bfloat16, dev)
-        g_spec = GroupPoolSpec(backend.cache_group_spec(), backend.num_layers, backend.page_bytes_per_layer(page_size))
+        g_specs = backend.group_pool_specs(page_size)
+        assert len(g_specs) == 2
         init_plan = KVInitPlan(
             rank=0,
             cache_namespace=f"mla_dsa_{case_idx}",
             page_size=page_size,
-            pools=[LocalPoolAllocation(0, num_blocks=16, tier=PoolTier.DEVICE_HBM, bytes_per_block=g_spec.bytes_per_block)],
+            pools=[
+                LocalPoolAllocation(0, num_blocks=16, tier=PoolTier.DEVICE_HBM, bytes_per_block=g_specs[0].bytes_per_block),
+                LocalPoolAllocation(1, num_blocks=16, tier=PoolTier.DEVICE_HBM, bytes_per_block=g_specs[1].bytes_per_block),
+            ],
         )
-        store = KVPoolStore.allocate_for_groups(init_plan, [g_spec], dev)
-        backend.init_pool(store.get(0), page_size=page_size, max_reqs=8, max_model_len=64)
+        store = KVPoolStore.allocate_for_groups(init_plan, g_specs, dev)
+        backend.init_pools([store.get(0), store.get(1)], page_size=page_size, max_reqs=8, max_model_len=64)
 
-        # Verify zero-copy strided `[mla_page | idx_page]` packing & 16-byte alignment.
-        raw = store.get(0).layer_tensor(0)
-        mla_page_bytes, _ = backend._page_layout(page_size)
-        assert backend.mla_caches[0].data_ptr() == raw.data_ptr()
-        assert backend.idx_caches[0].data_ptr() == raw.data_ptr() + mla_page_bytes
+        # Verify independent MLA_KV and INDEXER_K pools are zero-copy bound and 16-byte aligned.
+        assert backend.mla_caches[0].data_ptr() == store.get(0).layer_tensor(0).data_ptr()
+        assert backend.idx_caches[0].data_ptr() == store.get(1).layer_tensor(0).data_ptr()
         assert (backend.mla_caches[0].data_ptr() & 15) == 0 and (backend.idx_caches[0].data_ptr() & 15) == 0
 
         torch.manual_seed(700 + case_idx)
@@ -483,17 +485,22 @@ def test_mla_dsa_aot_formats_and_paths() -> None:
             with set_forward_context(ForwardContext([backend], [meta], is_profile=False)):
                 return layer(x, batch.positions)
 
+        def apply_dual(items: list[tuple[int, bool, list[int]]]) -> None:
+            # Deliberately assign disjoint page IDs (p vs p + 6) to MLA_KV and INDEXER_K to verify independent tables!
+            backend.apply_deltas_for_sub_group(
+                0, [(s, is_new, GroupSlotDelta(0, 0, FullSlotDelta(pages))) for s, is_new, pages in items]
+            )
+            backend.apply_deltas_for_sub_group(
+                1,
+                [(s, is_new, GroupSlotDelta(1, 1, FullSlotDelta([p + 6 for p in pages]))) for s, is_new, pages in items],
+            )
+
         # 1. Uniform short prefill A [0..4) (Case 1 dense_mla_fwd, or Case 3 for FP8_DS_MLA).
-        backend.apply_deltas([(1, True, GroupSlotDelta(0, 0, FullSlotDelta([0])))])
+        apply_dual([(1, True, [0])])
         o_a0 = run_step(x_a[:4], _make_step_batch([0, 1, 2, 3], [1], [4], [4], False, dev))
 
         # 2. Ragged short mixed batch: A [4..6) (q=2, s=6) + B [0..5) (q=5, s=5) -> Case 3 vectorized causal sparse_mla_fwd!
-        backend.apply_deltas(
-            [
-                (1, False, GroupSlotDelta(0, 0, FullSlotDelta([1]))),
-                (2, True, GroupSlotDelta(0, 0, FullSlotDelta([2, 3]))),
-            ]
-        )
+        apply_dual([(1, False, [1]), (2, True, [2, 3])])
         o_mix_short = run_step(
             torch.cat([x_a[4:6], x_b[:5]], dim=0),
             _make_step_batch([4, 5, 0, 1, 2, 3, 4], [1, 2], [2, 5], [6, 5], False, dev),
@@ -501,11 +508,11 @@ def test_mla_dsa_aot_formats_and_paths() -> None:
         o_a1, o_b0 = o_mix_short[:2], o_mix_short[2:]
 
         # 3. Long chunked prefill A [6..12) (s=12 > topk=8) -> Case 4 (fused H=32 or unfused H=16 DSA prefill).
-        backend.apply_deltas([(1, False, GroupSlotDelta(0, 0, FullSlotDelta([4])))])
+        apply_dual([(1, False, [4])])
         o_a2 = run_step(x_a[6:12], _make_step_batch([6, 7, 8, 9, 10, 11], [1], [6], [12], False, dev))
 
         # 4. Pure decode mixing long A (s=13,14 > 8) & short B (s=6,7 <= 8) -> Case 2 paged DSA w/ skip_short_threshold!
-        backend.apply_deltas([(1, False, GroupSlotDelta(0, 0, FullSlotDelta([5])))])
+        apply_dual([(1, False, [5])])
         o_dec0 = run_step(
             torch.cat([x_a[12:13], x_b[5:6]], dim=0),
             _make_step_batch([12, 5], [1, 2], [1, 1], [13, 6], True, dev),

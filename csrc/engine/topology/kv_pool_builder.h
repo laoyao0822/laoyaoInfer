@@ -21,6 +21,7 @@ struct RankGroupBinding {
     CacheGroupKind kind = CacheGroupKind::Full;
     PoolTier tier = PoolTier::DeviceHBM;
     bool striped = false;
+    bool is_primary = true;  // true 表示主分配池（DeviceHBM 或 HiSparse HostDRAM 主池）；false 表示 L2 降级池。
 
     bool operator==(const RankGroupBinding&) const = default;
 };

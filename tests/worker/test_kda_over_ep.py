@@ -119,6 +119,7 @@ def _init_mini_runner(
             pools=[
                 LocalPoolAllocation(0, 32, PoolTier.DEVICE_HBM, spec.pools[0].bytes_per_block),
                 LocalPoolAllocation(1, 64, PoolTier.DEVICE_HBM, spec.pools[1].bytes_per_block),
+                LocalPoolAllocation(2, 64, PoolTier.DEVICE_HBM, spec.pools[2].bytes_per_block),
             ],
         )
     )
@@ -199,7 +200,7 @@ def _mode_worker(
                 1, rank, ExecutionKind.PREFILL,
                 new_requests=[NewRequestExec(
                     "A", PROMPT_A, 4, [], 0, len(PROMPT_A), True,
-                    [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2]))],
+                    [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2])), GroupSlotDelta(2, 2, FullSlotDelta([0, 1, 2]))],
                 )],
                 ep_meta=ep_meta_pf,
             )
@@ -208,7 +209,7 @@ def _mode_worker(
                 1, rank, ExecutionKind.PREFILL,
                 new_requests=[NewRequestExec(
                     "B", PROMPT_B, 4, [], 0, len(PROMPT_B), True,
-                    [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=dp_size - 1)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1]))],
+                    [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=dp_size - 1)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1])), GroupSlotDelta(2, 2, FullSlotDelta([0, 1]))],
                 )],
                 ep_meta=ep_meta_pf,
             )
@@ -279,6 +280,7 @@ def _prefix_cow_worker(rank: int, port: int, ckpt_dir: str, out_path: str) -> No
                     [
                         GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0, checkpoint_pos=16, checkpoint_slot=5)),
                         GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2, 3])),
+                        GroupSlotDelta(2, 2, FullSlotDelta([0, 1, 2, 3])),
                     ],
                 )],
                 ep_meta=EpStepMeta(16, is_decode=False),
@@ -312,6 +314,7 @@ def _prefix_cow_worker(rank: int, port: int, ckpt_dir: str, out_path: str) -> No
                     [
                         GroupSlotDelta(0, 0, LinearStateDelta(working_slot=6, restore_from=5)),
                         GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2, 3, 4])),
+                        GroupSlotDelta(2, 2, FullSlotDelta([0, 1, 2, 3, 4])),
                     ],
                 )],
                 ep_meta=EpStepMeta(4, is_decode=False),
@@ -324,6 +327,7 @@ def _prefix_cow_worker(rank: int, port: int, ckpt_dir: str, out_path: str) -> No
                     [
                         GroupSlotDelta(0, 0, LinearStateDelta(working_slot=7, restore_from=5)),
                         GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2, 3, 4])),
+                        GroupSlotDelta(2, 2, FullSlotDelta([0, 1, 2, 3, 4])),
                     ],
                 )],
                 ep_meta=EpStepMeta(4, is_decode=False),
@@ -395,6 +399,7 @@ def _mtp_worker(
                     [
                         GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0, checkpoint_pos=16, checkpoint_slot=5)),
                         GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2, 3, 4, 5, 6])),
+                        GroupSlotDelta(2, 2, FullSlotDelta([0, 1, 2, 3, 4, 5, 6])),
                     ],
                 )],
                 ep_meta=ep_pf,
@@ -407,6 +412,7 @@ def _mtp_worker(
                     [
                         GroupSlotDelta(0, 0, LinearStateDelta(working_slot=1)),
                         GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2, 3, 4, 5, 6])),
+                        GroupSlotDelta(2, 2, FullSlotDelta([0, 1, 2, 3, 4, 5, 6])),
                     ],
                 )],
                 ep_meta=ep_pf,
@@ -417,8 +423,11 @@ def _mtp_worker(
         if ps.dp_rank == 0:
             slot_cow = runner.request_slots.add_request("A_COW", pref_a, max_new_tokens=16)
             kda.apply_deltas([(slot_cow, True, GroupSlotDelta(0, 0, LinearStateDelta(working_slot=2, restore_from=5)))])
-            runner.target_attn_backends[1].apply_deltas(
-                [(slot_cow, True, GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2, 3, 7, 8, 9])))]
+            runner.target_attn_backends[1].apply_deltas_for_sub_group(
+                0, [(slot_cow, True, GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2, 3, 7, 8, 9])))]
+            )
+            runner.target_attn_backends[1].apply_deltas_for_sub_group(
+                1, [(slot_cow, True, GroupSlotDelta(2, 2, FullSlotDelta([0, 1, 2, 3, 7, 8, 9])))]
             )
 
         def _make_verify_batch(req_ids: list[str], tok_lists: list[list[int]], start_pos: list[int]) -> StepBatch:
@@ -541,7 +550,7 @@ def _single_gpu_prefill_logits(ckpt_dir: str, tokens: list[int]) -> torch.Tensor
             1, 0, ExecutionKind.PREFILL,
             new_requests=[NewRequestExec(
                 "REF", tokens, 2, [], 0, n, True,
-                [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)), GroupSlotDelta(1, 1, FullSlotDelta(list(range(n_pages))))],
+                [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)), GroupSlotDelta(1, 1, FullSlotDelta(list(range(n_pages)))), GroupSlotDelta(2, 2, FullSlotDelta(list(range(n_pages))))],
             )],
         )
         runner.execute_plan(p)
@@ -563,7 +572,7 @@ def _single_gpu_seq_logits(ckpt_dir: str, prompt: list[int], n_decode: int = 2) 
             1, 0, ExecutionKind.PREFILL,
             new_requests=[NewRequestExec(
                 "REF", prompt, n_decode + 1, [], 0, len(prompt), True,
-                [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)), GroupSlotDelta(1, 1, FullSlotDelta(list(range(_ceil_div(len(prompt) + n_decode, 4)))))],
+                [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)), GroupSlotDelta(1, 1, FullSlotDelta(list(range(_ceil_div(len(prompt) + n_decode, 4))))), GroupSlotDelta(2, 2, FullSlotDelta(list(range(_ceil_div(len(prompt) + n_decode, 4)))))],
             )],
         )
         runner.execute_plan(p1)
@@ -596,8 +605,8 @@ def _single_gpu_mtp_baseline(ckpt_dir: str) -> dict[str, torch.Tensor]:
             ExecutionPlan(
                 1, 0, ExecutionKind.PREFILL,
                 new_requests=[
-                    NewRequestExec("A", pref_a, 16, [], 0, 16, False, [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2, 3, 4, 5, 6]))]),
-                    NewRequestExec("B", pref_b, 16, [], 0, 16, False, [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=1)), GroupSlotDelta(1, 1, FullSlotDelta([7, 8, 9, 10, 11, 12, 13]))]),
+                    NewRequestExec("A", pref_a, 16, [], 0, 16, False, [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2, 3, 4, 5, 6])), GroupSlotDelta(2, 2, FullSlotDelta([0, 1, 2, 3, 4, 5, 6]))]),
+                    NewRequestExec("B", pref_b, 16, [], 0, 16, False, [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=1)), GroupSlotDelta(1, 1, FullSlotDelta([7, 8, 9, 10, 11, 12, 13])), GroupSlotDelta(2, 2, FullSlotDelta([7, 8, 9, 10, 11, 12, 13]))]),
                 ],
             )
         )

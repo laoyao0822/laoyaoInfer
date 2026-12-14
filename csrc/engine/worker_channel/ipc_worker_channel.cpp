@@ -254,7 +254,8 @@ void IpcWorkerChannel::init_kv(std::span<const KVInitPlan> plans,
             }
             regions.push_back(SharedMemoryRegion::create("laoyao_kv_r" + std::to_string(i),
                                                          shared_regions[i].num_bytes,
-                                                         config_.dram_hugepage_bytes));
+                                                         config_.dram_hugepage_bytes,
+                                                         shared_regions[i].numa_node));
         }
 
         for (const auto& plan : plans) {
@@ -605,6 +606,17 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
     if (e.dram_kv_blocks > 0) {
         cfg.command.push_back("--dram-kv-blocks");
         cfg.command.push_back(std::to_string(e.dram_kv_blocks));
+    }
+    if (e.enable_hisparse) {
+        cfg.command.push_back("--enable-hisparse");
+        std::ostringstream hs_gb;
+        hs_gb << std::fixed << std::setprecision(4) << e.hisparse_host_pool_gb;
+        cfg.command.push_back("--hisparse-host-pool-gb");
+        cfg.command.push_back(hs_gb.str());
+        if (e.hisparse_hot_tokens_per_req > 0) {
+            cfg.command.push_back("--hisparse-hot-tokens-per-req");
+            cfg.command.push_back(std::to_string(e.hisparse_hot_tokens_per_req));
+        }
     }
     if (e.enable_cuda_graph) {
         const auto sizes = resolve_decode_capture_sizes(e, args.scheduler.max_batch_size);

@@ -23,6 +23,9 @@ struct PoolMeta {
     bool tp_shared = false;
     std::size_t domain_count = 1;
     std::size_t shard_size = 0;  // 0 表示默认 tp_size；跨 DP 共享池（如 KDA-TP）等于其分片并行度。
+    bool is_host_primary = false;  // true 时该 HostDRAM 池为缓存组主存储层（如 HiSparse），非 L2 降级池。
+
+    [[nodiscard]] bool is_primary() const noexcept { return tier == PoolTier::DeviceHBM || is_host_primary; }
 
     [[nodiscard]] bool covers_domain(std::size_t dp) const noexcept {
         return dp >= domain_id && dp < domain_id + domain_count;

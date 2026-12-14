@@ -22,14 +22,11 @@ class GroupPoolSpec:
     page_bytes_per_layer: int
     tp_shared_dram: bool = False
     shard_size: int = 0
+    primary_tier: PoolTier = PoolTier.DEVICE_HBM
 
     @property
     def bytes_per_block(self) -> int:
         return self.num_layers * self.page_bytes_per_layer
-
-    @property
-    def layer_stride_bytes(self) -> int:
-        return self.total_slots * self.page_bytes_per_layer
 
 
 @dataclass(frozen=True)
@@ -40,14 +37,12 @@ class PoolLayoutSpec:
     num_layers: int
     page_bytes_per_layer: int
     tp_shared: bool = False
+    page_offset: int = 0
+    mapped: bool = False
 
     @property
     def bytes_per_block(self) -> int:
         return self.num_layers * self.page_bytes_per_layer
-
-    @property
-    def layer_stride_bytes(self) -> int:
-        return self.total_slots * self.page_bytes_per_layer
 
 
 class PhysicalKVPool:
@@ -98,6 +93,10 @@ class PhysicalKVPool:
     def is_cuda_registered(self) -> bool:
         return self._shared_buf is not None and self._shared_buf.is_cuda_registered
 
+    @property
+    def is_mapped(self) -> bool:
+        return self._shared_buf is not None and self._shared_buf.is_mapped
+
     def layer_tensor(self, layer_idx: int) -> torch.Tensor:
         return self.data[layer_idx]
 
@@ -129,10 +128,22 @@ class KVPoolStore:
         num_groups = len(group_specs)
         specs: dict[int, PoolLayoutSpec] = {}
         for gid, g in enumerate(group_specs):
-            specs[gid] = PoolLayoutSpec(gid, g.num_layers, g.page_bytes_per_layer, tp_shared=False)
-            specs[num_groups + gid] = PoolLayoutSpec(
-                num_groups + gid, g.num_layers, g.page_bytes_per_layer, tp_shared=g.tp_shared_dram
-            )
+            if g.primary_tier == PoolTier.HOST_DRAM:
+                specs[gid] = PoolLayoutSpec(
+                    gid,
+                    g.num_layers,
+                    g.page_bytes_per_layer,
+                    tp_shared=g.tp_shared_dram,
+                    page_offset=1,
+                    mapped=True,
+                )
+            else:
+                specs[gid] = PoolLayoutSpec(
+                    gid, g.num_layers, g.page_bytes_per_layer, tp_shared=g.tp_shared_dram, page_offset=1
+                )
+                specs[num_groups + gid] = PoolLayoutSpec(
+                    num_groups + gid, g.num_layers, g.page_bytes_per_layer, tp_shared=g.tp_shared_dram, page_offset=0
+                )
         return specs
 
     @classmethod
@@ -152,6 +163,8 @@ class KVPoolStore:
         linear_state_memory_fraction: float = 0.25,
         dram_kv_gb: float = 0.0,
         dram_kv_blocks: int = 0,
+        hisparse_host_pool_gb: float = 0.0,
+        numa_node: int = -1,
         tp_size: int = 1,
         pp_size: int = 1,
         cp_size: int = 1,
@@ -159,9 +172,31 @@ class KVPoolStore:
         """Compute available HBM and optional HostDRAM block budgets and build the handshake WorkerSpec."""
         if not group_specs:
             raise ValueError("group_specs must not be empty")
-        total_bytes_per_block = sum(g.bytes_per_block for g in group_specs)
-        if total_bytes_per_block <= 0:
-            raise RuntimeError("total bytes_per_block must be positive")
+        if any(g.bytes_per_block <= 0 for g in group_specs):
+            raise RuntimeError("all group bytes_per_block must be positive")
+
+        host_primary_gids = [gid for gid, g in enumerate(group_specs) if g.primary_tier == PoolTier.HOST_DRAM]
+        hbm_gids = [gid for gid, g in enumerate(group_specs) if g.primary_tier == PoolTier.DEVICE_HBM]
+
+        host_primary_blocks = 0
+        if host_primary_gids:
+            if not math.isfinite(hisparse_host_pool_gb) or hisparse_host_pool_gb <= 0.0:
+                raise ValueError(
+                    f"hisparse_host_pool_gb must be positive when HOST_DRAM-primary groups exist, got {hisparse_host_pool_gb}"
+                )
+            host_primary_bpb = sum(
+                group_specs[gid].bytes_per_block * (1 if group_specs[gid].tp_shared_dram else tp_size)
+                for gid in host_primary_gids
+            )
+            # 预留 1 个 0 号 padding sink 页（page_offset = 1），使 HostDRAM 主池与 HBM 页表编址完全一致。
+            host_primary_blocks = int(hisparse_host_pool_gb * (1024**3)) // host_primary_bpb - 1
+            if max_blocks is not None:
+                host_primary_blocks = min(host_primary_blocks, max_blocks)
+            if host_primary_blocks < 1:
+                raise RuntimeError(
+                    f"insufficient hisparse_host_pool_gb={hisparse_host_pool_gb} on rank {rank}: "
+                    f"host_primary_bpb={host_primary_bpb}"
+                )
 
         free_mem, total_mem = torch.cuda.mem_get_info(device)
         current_used = total_mem - free_mem
@@ -170,15 +205,15 @@ class KVPoolStore:
         block_table_bytes = len(group_specs) * (max_reqs + 1) * max_blocks_per_req * 4
         avail_for_kv = target_used - current_used - activation_peak_bytes - block_table_bytes
 
-        linear_gids = [gid for gid, g in enumerate(group_specs) if g.cache_group.kind == CacheGroupKind.LINEAR_STATE]
-        paged_gids = [gid for gid, g in enumerate(group_specs) if g.cache_group.kind != CacheGroupKind.LINEAR_STATE]
+        linear_gids = [gid for gid in hbm_gids if group_specs[gid].cache_group.kind == CacheGroupKind.LINEAR_STATE]
+        paged_gids = [gid for gid in hbm_gids if group_specs[gid].cache_group.kind != CacheGroupKind.LINEAR_STATE]
 
         def _size_paged_groups(rem_bytes: int) -> dict[int, int]:
             full_gids = [gid for gid in paged_gids if group_specs[gid].cache_group.kind == CacheGroupKind.FULL]
             swa_gids = [gid for gid in paged_gids if group_specs[gid].cache_group.kind == CacheGroupKind.SWA]
             paged_bpb = sum(group_specs[gid].bytes_per_block for gid in paged_gids)
             equal_blocks = rem_bytes // paged_bpb - 1
-            if cp_size > 1 and full_gids and swa_gids:
+            if (cp_size > 1 or bool(host_primary_gids)) and full_gids and swa_gids:
                 full_bpb = sum(group_specs[gid].bytes_per_block for gid in full_gids)
                 swa_bpb = sum(group_specs[gid].bytes_per_block for gid in swa_gids)
                 max_win_pages = max(
@@ -192,6 +227,8 @@ class KVPoolStore:
                 else:
                     swa_blocks = equal_blocks
                     full_blocks = equal_blocks
+                if host_primary_gids:
+                    full_blocks = min(full_blocks, host_primary_blocks)
                 if max_blocks is not None:
                     swa_blocks = min(swa_blocks, max_blocks)
                     full_blocks = min(full_blocks, max_blocks)
@@ -211,8 +248,16 @@ class KVPoolStore:
                     f"insufficient GPU memory for paged KV cache on rank {rank}: "
                     f"rem_for_paged={rem_bytes}, paged_bpb={paged_bpb}"
                 )
-            return {gid: int(paged_blocks) for gid in paged_gids}
+            return {
+                gid: int(
+                    min(paged_blocks, host_primary_blocks)
+                    if (host_primary_gids and group_specs[gid].cache_group.kind == CacheGroupKind.FULL)
+                    else paged_blocks
+                )
+                for gid in paged_gids
+            }
 
+        hbm_blocks_by_gid: dict[int, int] = {}
         if linear_gids and paged_gids:
             # 混合模型（如 KDA + MLA）：按显式槽数或可用显存比例切分 LinearState 与页式 KV 池。
             if linear_state_slots < 0:
@@ -253,48 +298,61 @@ class KVPoolStore:
                 )
             rem_for_paged = avail_for_kv - (linear_blocks + 1) * linear_bpb
             paged_by_gid = _size_paged_groups(rem_for_paged)
-            hbm_blocks_by_gid = [
-                int(linear_blocks) if g.cache_group.kind == CacheGroupKind.LINEAR_STATE else paged_by_gid[gid]
-                for gid, g in enumerate(group_specs)
-            ]
+            for gid in linear_gids:
+                hbm_blocks_by_gid[gid] = int(linear_blocks)
+            hbm_blocks_by_gid.update(paged_by_gid)
         elif paged_gids:
-            paged_by_gid = _size_paged_groups(avail_for_kv)
-            hbm_blocks_by_gid = [paged_by_gid[gid] for gid in range(len(group_specs))]
-        else:
-            # 仅含 LinearState 组：每组预留 1 块作 0 号 padding sink，因此净可上报块数减 1。
-            avail_blocks = avail_for_kv // total_bytes_per_block - 1
+            hbm_blocks_by_gid.update(_size_paged_groups(avail_for_kv))
+        elif linear_gids:
+            linear_bpb = sum(group_specs[gid].bytes_per_block for gid in linear_gids)
+            avail_blocks = avail_for_kv // linear_bpb - 1
             if max_blocks is not None:
                 avail_blocks = min(avail_blocks, max_blocks)
             if avail_blocks < 1:
                 raise RuntimeError(
                     f"insufficient GPU memory for KV cache on rank {rank}: "
-                    f"avail_for_kv={avail_for_kv}, bytes_per_block={total_bytes_per_block}"
+                    f"avail_for_kv={avail_for_kv}, bytes_per_block={linear_bpb}"
                 )
-            hbm_blocks_by_gid = [int(avail_blocks) for _ in group_specs]
+            for gid in linear_gids:
+                hbm_blocks_by_gid[gid] = int(avail_blocks)
 
         num_groups = len(group_specs)
         groups = [g.cache_group for g in group_specs]
-        pools = [
-            LocalPoolSpec(
-                local_pool_id=gid,
-                available_blocks=hbm_blocks_by_gid[gid],
-                group_indices=[gid],
-                tier=PoolTier.DEVICE_HBM,
-                tp_shared=False,
-                bytes_per_block=g.bytes_per_block,
-                shard_size=g.shard_size,
-            )
-            for gid, g in enumerate(group_specs)
-        ]
+        pools: list[LocalPoolSpec] = []
+        for gid, g in enumerate(group_specs):
+            if g.primary_tier == PoolTier.HOST_DRAM:
+                pools.append(
+                    LocalPoolSpec(
+                        local_pool_id=gid,
+                        available_blocks=int(host_primary_blocks),
+                        group_indices=[gid],
+                        tier=PoolTier.HOST_DRAM,
+                        tp_shared=g.tp_shared_dram,
+                        bytes_per_block=g.bytes_per_block,
+                        shard_size=g.shard_size,
+                    )
+                )
+            else:
+                pools.append(
+                    LocalPoolSpec(
+                        local_pool_id=gid,
+                        available_blocks=hbm_blocks_by_gid[gid],
+                        group_indices=[gid],
+                        tier=PoolTier.DEVICE_HBM,
+                        tp_shared=g.tp_shared_dram,
+                        bytes_per_block=g.bytes_per_block,
+                        shard_size=g.shard_size,
+                    )
+                )
 
-        if dram_kv_gb > 0.0 or dram_kv_blocks > 0:
+        if (dram_kv_gb > 0.0 or dram_kv_blocks > 0) and hbm_gids:
             if dram_kv_gb > 0.0:
-                # dram_kv_gb 表示整机共享 DRAM 总预算：按 (tp_shared ? 1 : shard_size) * pp 折算（与 KVPoolBuilder SharedRegionKey 对齐）。
+                # dram_kv_gb 表示整机共享 DRAM 总预算：仅对 HBM 主池组配置 L2 降级池。
                 host_bytes_per_block = sum(
-                    g.bytes_per_block
-                    * (1 if g.tp_shared_dram else (g.shard_size if g.shard_size > 0 else tp_size))
+                    group_specs[gid].bytes_per_block
+                    * (1 if group_specs[gid].tp_shared_dram else (group_specs[gid].shard_size or tp_size))
                     * pp_size
-                    for g in group_specs
+                    for gid in hbm_gids
                 )
                 dram_blocks = int(dram_kv_gb * (1024**3)) // host_bytes_per_block
                 if dram_kv_blocks > 0:
@@ -304,10 +362,10 @@ class KVPoolStore:
             if dram_blocks < 1:
                 raise RuntimeError(
                     f"insufficient HostDRAM budget for KV cache on rank {rank}: "
-                    f"dram_kv_gb={dram_kv_gb}, dram_kv_blocks={dram_kv_blocks}, "
-                    f"bytes_per_block={total_bytes_per_block}"
+                    f"dram_kv_gb={dram_kv_gb}, dram_kv_blocks={dram_kv_blocks}"
                 )
-            for gid, g in enumerate(group_specs):
+            for gid in hbm_gids:
+                g = group_specs[gid]
                 pools.append(
                     LocalPoolSpec(
                         local_pool_id=num_groups + gid,
@@ -320,7 +378,7 @@ class KVPoolStore:
                     )
                 )
 
-        return WorkerSpec(rank=rank, page_size=page_size, groups=groups, pools=pools)
+        return WorkerSpec(rank=rank, page_size=page_size, groups=groups, pools=pools, numa_node=numa_node)
 
     @classmethod
     def allocate_for_groups(
@@ -332,7 +390,7 @@ class KVPoolStore:
         *,
         register_cuda: bool = True,
     ) -> KVPoolStore:
-        """Allocate all HBM/DRAM pools for group_specs and verify every group received a DeviceHBM pool."""
+        """Allocate all HBM/DRAM pools for group_specs and verify every group received its primary-tier pool."""
         store = cls.allocate(
             init_plan,
             cls._layout_specs_from_groups(group_specs),
@@ -341,11 +399,11 @@ class KVPoolStore:
             register_cuda=register_cuda,
         )
         try:
-            hbm_pools = store.pools_by_tier(PoolTier.DEVICE_HBM)
-            if len(hbm_pools) != len(group_specs) or any(gid not in hbm_pools for gid in range(len(group_specs))):
-                raise ValueError(
-                    f"KVInitPlan DeviceHBM pools ({sorted(hbm_pools)}) do not match {len(group_specs)} cache groups"
-                )
+            for gid, g in enumerate(group_specs):
+                if gid not in store or store.get(gid).tier != g.primary_tier:
+                    raise ValueError(
+                        f"KVInitPlan missing primary pool for group {gid} (expected tier={g.primary_tier.name})"
+                    )
         except Exception:
             store.close()
             raise
@@ -411,14 +469,19 @@ class KVPoolStore:
                     fd = fds_list[idx]
                     fd_owned[idx] = False
 
-                    total_bytes = alloc.num_blocks * spec.bytes_per_block
+                    page_offset = spec.page_offset
+                    total_slots = alloc.num_blocks + page_offset
+                    total_bytes = total_slots * spec.bytes_per_block
                     shared_buf = SharedPinnedBuffer(
                         fd,
                         total_bytes,
                         align_granularity=spec.page_bytes_per_layer,
                         register_cuda=register_cuda,
+                        mapped=spec.mapped,
                     )
-                    data = shared_buf.tensor.view(spec.num_layers, alloc.num_blocks, spec.page_bytes_per_layer)
+                    data = shared_buf.tensor.view(spec.num_layers, total_slots, spec.page_bytes_per_layer)
+                    if page_offset > 0:
+                        data[:, :page_offset, :].zero_()
                     pools[pid] = PhysicalKVPool(
                         local_pool_id=pid,
                         tier=PoolTier.HOST_DRAM,
@@ -426,7 +489,7 @@ class KVPoolStore:
                         num_blocks=alloc.num_blocks,
                         page_bytes_per_layer=spec.page_bytes_per_layer,
                         data=data,
-                        page_offset=0,
+                        page_offset=page_offset,
                         tp_shared=spec.tp_shared,
                         shared_buf=shared_buf,
                     )

@@ -33,7 +33,7 @@ void validate_worker_spec(const WorkerSpec& spec) {
     for (const auto& group : spec.groups) (void)group.to_cache_group();
 
     std::unordered_set<PoolId> seen_pools;
-    std::vector<bool> hbm_covered(spec.groups.size(), false);
+    std::vector<bool> covered(spec.groups.size(), false);
     for (const auto& pool : spec.pools) {
         if (pool.available_blocks == 0) throw std::invalid_argument("local pool available_blocks must be positive");
         if (!seen_pools.insert(pool.local_pool_id).second) {
@@ -47,11 +47,11 @@ void validate_worker_spec(const WorkerSpec& spec) {
             if (group_idx >= spec.groups.size() || !seen_groups.insert(group_idx).second) {
                 throw std::invalid_argument("invalid or duplicate group_index in LocalPoolSpec");
             }
-            if (pool.tier == PoolTier::DeviceHBM) hbm_covered[group_idx] = true;
+            covered[group_idx] = true;
         }
     }
-    if (std::ranges::any_of(hbm_covered, [](bool covered) { return !covered; })) {
-        throw std::invalid_argument("every cache group in WorkerSpec must belong to a DeviceHBM local pool");
+    if (std::ranges::any_of(covered, [](bool c) { return !c; })) {
+        throw std::invalid_argument("every cache group in WorkerSpec must belong to a local pool");
     }
 }
 
@@ -93,10 +93,11 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
     std::vector<bool> group_striped;
     PoolBindingTable bindings{.by_rank = std::vector<std::vector<RankGroupBinding>>(world_size)};
 
-    // 按已排序的全局缓存组集合归并整机共享 HostDRAM 池，并按统一分片组键合并 DeviceHBM 池（常规池 shard_size=tp_size）。
+    // 按已排序的全局缓存组集合归并整机 L2 共享 HostDRAM 池，并按统一分片组键合并 DeviceHBM 及 HostDRAM 主池。
     std::map<std::vector<std::size_t>, PoolId> shared_dram_by_groups;
-    using HbmPoolKey = std::tuple<std::size_t, std::size_t, std::size_t, std::vector<std::size_t>>;
-    std::map<HbmPoolKey, PoolId> hbm_by_key;
+    using DomainPoolKey = std::tuple<std::size_t, std::size_t, std::size_t, std::vector<std::size_t>>;
+    std::map<DomainPoolKey, PoolId> hbm_by_key;
+    std::map<DomainPoolKey, PoolId> primary_dram_by_key;
     std::vector<std::vector<std::size_t>> pool_group_signatures;
 
     struct WorkerPoolRef {
@@ -106,6 +107,8 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
         std::size_t bytes_per_block = 0;
         bool tp_shared = false;
         std::size_t shard_size = 1;
+        bool is_primary = true;
+        std::int32_t numa_node = -1;
     };
     std::vector<std::vector<WorkerPoolRef>> worker_pool_refs(world_size);
 
@@ -149,11 +152,18 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                     }
                 }
 
-                // DeviceHBM 按 (group_dp_base, pp, cp_key, groups) 合并：
+                std::vector<bool> local_has_hbm(leader.groups.size(), false);
+                for (const auto& ps : leader.pools) {
+                    if (ps.tier == PoolTier::DeviceHBM) {
+                        for (const auto lg : ps.group_indices) local_has_hbm[lg] = true;
+                    }
+                }
+
+                // DeviceHBM 与 HostDRAM 主池按 (group_dp_base, pp, cp_key, groups) 建池：
                 // - cp_size > 1 的 Full 池按 cp 拆分为条带池（group_striped=true），每 CP 独立池；
                 // - 跨秩分片池（如 KDA shard_size=CP*TP 或跨 DP）按分片组归并为单全局池；
                 // - cp_size > 1 的非条带本地池（如 Draft SWA）跨 CP 归并为单共享池（cp_key=0）；
-                // HostDRAM 按相同全局组集合合并为整机唯一共享池。
+                // - L2 降级 HostDRAM（对应组存在 DeviceHBM 池）按全局组集合合并为整机唯一共享池。
                 const std::size_t cp_tp = pargs.cp_size * pargs.tp_size;
                 const std::size_t stage_ranks = pargs.dp_size * cp_tp;
                 for (std::size_t p = 0; p < leader.pools.size(); ++p) {
@@ -171,6 +181,21 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                     if (pool_spec.tp_shared && shard_size != pargs.tp_size) {
                         throw std::invalid_argument("tp_shared pool cannot use cross-rank shard_size");
                     }
+                    bool is_primary_dram = false;
+                    if (pool_spec.tier == PoolTier::HostDRAM) {
+                        bool any_hbm = false;
+                        bool any_dram_only = false;
+                        for (const auto lg : pool_spec.group_indices) {
+                            if (local_has_hbm[lg]) any_hbm = true;
+                            else any_dram_only = true;
+                        }
+                        if (any_hbm && any_dram_only) {
+                            throw std::invalid_argument(
+                                "HostDRAM pool cannot mix DeviceHBM-backed and HostDRAM-primary cache groups");
+                        }
+                        is_primary_dram = any_dram_only;
+                    }
+                    const bool is_primary = pool_spec.tier == PoolTier::DeviceHBM || is_primary_dram;
                     const bool all_full = std::ranges::all_of(pool_spec.group_indices, [&](std::size_t lg) {
                         return leader.groups[lg].kind == CacheGroupKind::Full;
                     });
@@ -186,7 +211,7 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                     std::ranges::sort(global_group_sig);
 
                     PoolId global_pool_id = 0;
-                    if (pool_spec.tier == PoolTier::HostDRAM) {
+                    if (pool_spec.tier == PoolTier::HostDRAM && !is_primary_dram) {
                         if (auto it = shared_dram_by_groups.find(global_group_sig); it != shared_dram_by_groups.end()) {
                             global_pool_id = it->second;
                             if (global_pool_metas[global_pool_id].tp_shared != pool_spec.tp_shared) {
@@ -217,13 +242,14 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                             for (const auto gg : global_group_sig) group_pools[gg].push_back(global_pool_id);
                         }
                     } else {
-                        const HbmPoolKey hbm_key{group_dp_base, pp, cp_key, global_group_sig};
-                        if (auto it = hbm_by_key.find(hbm_key); it != hbm_by_key.end()) {
+                        auto& domain_map = (pool_spec.tier == PoolTier::DeviceHBM) ? hbm_by_key : primary_dram_by_key;
+                        const DomainPoolKey dom_key{group_dp_base, pp, cp_key, global_group_sig};
+                        if (auto it = domain_map.find(dom_key); it != domain_map.end()) {
                             global_pool_id = it->second;
                             if (global_pool_metas[global_pool_id].tp_shared != pool_spec.tp_shared ||
                                 global_pool_metas[global_pool_id].shard_size != shard_size ||
                                 global_pool_bytes_per_block[global_pool_id] != pool_spec.bytes_per_block) {
-                                throw std::invalid_argument("conflicting layout on shared DeviceHBM shard group pool");
+                                throw std::invalid_argument("conflicting layout on shared domain primary pool");
                             }
                             global_pool_sizes[global_pool_id] =
                                 std::min(global_pool_sizes[global_pool_id], min_blocks[p]);
@@ -232,15 +258,16 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                             global_pool_sizes.push_back(min_blocks[p]);
                             global_pool_bytes_per_block.push_back(pool_spec.bytes_per_block);
                             global_pool_metas.push_back(PoolMeta{
-                                .tier = PoolTier::DeviceHBM,
+                                .tier = pool_spec.tier,
                                 .domain_id = group_dp_base,
                                 .demote_pool = std::nullopt,
                                 .tp_shared = pool_spec.tp_shared,
                                 .domain_count = dp_span,
                                 .shard_size = shard_size,
+                                .is_host_primary = is_primary_dram,
                             });
                             pool_group_signatures.push_back(global_group_sig);
-                            hbm_by_key.emplace(hbm_key, global_pool_id);
+                            domain_map.emplace(dom_key, global_pool_id);
                             for (const auto lg : pool_spec.group_indices) {
                                 const auto gg = local_to_global[lg];
                                 group_pools[gg].push_back(global_pool_id);
@@ -250,14 +277,16 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                     }
 
                     const auto local_pool_id = pool_spec.local_pool_id;
+                    const std::int32_t pool_numa = is_primary_dram ? leader.numa_node : -1;
                     for (std::size_t tp = 0; tp < pargs.tp_size; ++tp) {
                         const auto r = topology.rank_of(dp, pp, cp, tp);
                         worker_pool_refs[r].push_back(
                             {local_pool_id, global_pool_id, pool_spec.tier, pool_spec.bytes_per_block,
-                             pool_spec.tp_shared, shard_size});
+                             pool_spec.tp_shared, shard_size, is_primary, pool_numa});
                         for (const auto lg : pool_spec.group_indices) {
                             bindings.by_rank[r].push_back({local_to_global[lg], global_pool_id, lg, local_pool_id,
-                                                           leader.groups[lg].kind, pool_spec.tier, is_cp_striped});
+                                                           leader.groups[lg].kind, pool_spec.tier, is_cp_striped,
+                                                           is_primary});
                         }
                     }
                 }
@@ -315,7 +344,9 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
             const auto num_blocks = global_pool_sizes[ref.global_pool_id];
             std::int32_t shm_fd_index = -1;
             if (ref.tier == PoolTier::HostDRAM && ref.bytes_per_block > 0) {
-                if (num_blocks > std::numeric_limits<std::size_t>::max() / ref.bytes_per_block) {
+                // HostDRAM 主池预留 0 号 padding sink（page_offset=1）；L2 降级 HostDRAM 池 page_offset=0。
+                const std::size_t total_slots = ref.is_primary ? (num_blocks + 1) : num_blocks;
+                if (total_slots > std::numeric_limits<std::size_t>::max() / ref.bytes_per_block) {
                     throw std::overflow_error("HostDRAM shared region byte size overflow");
                 }
                 const std::size_t stage_idx =
@@ -324,7 +355,7 @@ BuiltKVPools KVPoolBuilder::build(const ParallelTopology& topology, std::string 
                                           ref.tp_shared ? std::size_t{0} : (stage_idx % ref.shard_size)};
                 auto [it, inserted] = region_by_key.emplace(key, shared_regions.size());
                 if (inserted) {
-                    shared_regions.push_back({it->second, num_blocks * ref.bytes_per_block});
+                    shared_regions.push_back({it->second, total_slots * ref.bytes_per_block, ref.numa_node});
                 }
                 shm_fd_index = static_cast<std::int32_t>(worker_plans[r].shm_region_ids.size());
                 worker_plans[r].shm_region_ids.push_back(it->second);

@@ -29,7 +29,10 @@ std::map<CoordKey, const PoolRegionInfo*> collect_pool_regions(const PeerTranspo
         auto [it, inserted] = by_coord.emplace(key, &region);
         if (!inserted) {
             if (region.tier == PoolTier::HostDRAM || (info.cp_size > 1 && region.cp_rank != it->second->cp_rank)) {
-                if (region.cp_rank < it->second->cp_rank) it->second = &region;
+                if (std::tie(region.cp_rank, region.tp_rank) <
+                    std::tie(it->second->cp_rank, it->second->tp_rank)) {
+                    it->second = &region;
+                }
             } else {
                 throw std::invalid_argument(
                     "duplicate non-shared PoolRegionInfo for same (global_pool_id, pp, cp, shard)");
@@ -103,7 +106,10 @@ PeerTransportInfo build_peer_transport_info(
                 (pm != nullptr && pm->shard_size > 0) ? pm->shard_size : topology.args().tp_size;
             const std::size_t stage_idx =
                 (coord.dp_rank * topology.args().cp_size + coord.cp_rank) * topology.args().tp_size + coord.tp_rank;
-            const std::size_t shard_rank = tp_shared ? coord.tp_rank : (stage_idx % shard_size);
+            // 共享 HostDRAM + tp_shared=true 全 TP 仅持唯一物理缓冲区，归并至 shard_rank=0 避免重复 RDMA。
+            const std::size_t shard_rank = (binding.tier == PoolTier::HostDRAM && tp_shared)
+                                               ? std::size_t{0}
+                                               : (tp_shared ? coord.tp_rank : (stage_idx % shard_size));
             PoolRegionInfo region{
                 .rank = r,
                 .dp_rank = coord.dp_rank,
@@ -193,9 +199,11 @@ std::vector<RemoteCopyOp> TransferPlanner::plan(const PeerTransportInfo& src, co
         }
 
         const auto block_bytes = src_sample->bytes_per_block;
+        const bool src_single_dram = src_sample->tier == PoolTier::HostDRAM && src_sample->tp_shared;
         for (const auto& [dst_coord, dst_region] : dst_regions) {
             const auto [pp, dst_shard] = dst_coord;
-            const auto src_shard = src_sample->tp_shared ? (dst_shard % src_shard_size) : dst_shard;
+            const auto src_shard =
+                src_single_dram ? std::size_t{0} : (src_sample->tp_shared ? (dst_shard % src_shard_size) : dst_shard);
             const auto sit = src_regions.find(CoordKey{pp, src_shard});
             if (sit == src_regions.end()) {
                 throw std::invalid_argument("missing matching source rank region for (pp, shard)");

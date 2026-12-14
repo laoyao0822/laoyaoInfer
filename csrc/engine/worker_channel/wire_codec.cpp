@@ -259,6 +259,7 @@ std::vector<std::uint8_t> encode_worker_spec(const WorkerSpec& spec) {
         w.u64(p.bytes_per_block);
         w.u32(static_cast<std::uint32_t>(p.shard_size));
     }
+    w.i32(spec.numa_node);
     return w.finish();
 }
 
@@ -454,6 +455,7 @@ WorkerSpec decode_worker_spec(std::span<const std::uint8_t> payload) {
         p.shard_size = static_cast<std::size_t>(r.u32());
         spec.pools.push_back(std::move(p));
     }
+    spec.numa_node = r.i32();
     r.expect_eof();
     return spec;
 }

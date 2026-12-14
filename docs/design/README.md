@@ -46,6 +46,7 @@ flowchart TD
 | | [kimi-k3.md](worker/kimi-k3.md) | Kimi K3.1 Pro 与 `laoyaoOps`（SM103 AOT）接入设计：KDA/MLA+DSA 池布局、Latent MXFP4 MoE 与 Block AttnRes |
 | | [kda-over-ep.md](worker/kda-over-ep.md) | KDA 独立 TP 并行（`parallel.kda_tp_size`）：权重切分、统一 `shard_size` 全局状态池、全路径元数据全局化与 DRAM/NIXL 联动 |
 | | [pcp.md](worker/pcp.md) | Prefill 上下文并行（`cp_size > 1`）：`KVManager` 拓扑无关条带池、`CpPlanner`、MLA+DSA 页级 AllGatherKV、Weight-AG 与异构 `PCP8 → DP8` PD |
+| | [hisparse.md](worker/hisparse.md) | HiSparse 分层稀疏注意力 KV 卸载：`MLA_KV / INDEXER_K` 双组拆分、NUMA-local `HostDRAM` 主池、3 页环形 Active Tail + Token 级 LRU Hot Cache 与 Full CG 闭环 |
 | **kv_manager** | [kv-cache.md](kv_manager/kv-cache.md) | 本地 KV Cache 总体分层、对外 6 个接口与主链路 |
 | | [request-kv.md](kv_manager/request-kv.md) | 每条请求的 `RequestKV` 账本与 Full/SWA/KDA 组件规则 |
 | | [linear-state-snapshot.md](kv_manager/linear-state-snapshot.md) | LinearState（KDA）前缀快照顺路导出、Decode 双槽 COW 轮转与满载 best-effort 策略 |

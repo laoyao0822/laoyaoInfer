@@ -77,6 +77,17 @@ void domain_placement_binding_and_validation() {
     CHECK(placement.hbm_pools(1).size() == 1 && placement.hbm_pools(1)[0] == 2);
     CHECK(placement.all_hbm_pools().size() == 2);
 
+    // HiSparse HostDRAM 主池（is_host_primary=true）归入对应域 primary pools。
+    const std::vector<PoolMeta> hisparse_metas{
+        {.tier = PoolTier::HostDRAM, .domain_id = 0, .is_host_primary = true},
+        {.tier = PoolTier::DeviceHBM, .domain_id = 0},
+        {.tier = PoolTier::HostDRAM, .domain_id = 1, .is_host_primary = true},
+        {.tier = PoolTier::DeviceHBM, .domain_id = 1},
+    };
+    DomainPlacement hs_placement(2, hisparse_metas);
+    CHECK(hs_placement.hbm_pools(0).size() == 2 && hs_placement.hbm_pools(0)[0] == 0 && hs_placement.hbm_pools(0)[1] == 1);
+    CHECK(hs_placement.hbm_pools(1).size() == 2 && hs_placement.hbm_pools(1)[0] == 2 && hs_placement.hbm_pools(1)[1] == 3);
+
     placement.bind("r1", 1);
     CHECK(placement.domain_of("r1") == 1 && placement.bound_count() == 1);
     CHECK(throws<std::logic_error>([&] { placement.bind("r1", 0); }));

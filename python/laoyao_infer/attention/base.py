@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 from laoyao_infer.ipc.wire_codec import CacheGroupSpec, FullSlotDelta, GroupSlotDelta, LinearStateDelta, SwaSlotDelta
-from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
+from laoyao_infer.kv_pool.pool_store import GroupPoolSpec, PhysicalKVPool
 
 if TYPE_CHECKING:
     from laoyao_infer.worker.forward_context import StepBatch
@@ -77,9 +77,29 @@ class AttentionBackend(ABC):
         """Number of ranks cooperatively sharding one logical block (0 = default tp_size)."""
         return 0
 
+    def group_pool_specs(self, page_size: int) -> list[GroupPoolSpec]:
+        """Return 1 or more GroupPoolSpecs owned by this backend (override for multi-pool backends like MLA+DSA)."""
+        return [
+            GroupPoolSpec(
+                cache_group=self.cache_group_spec(),
+                num_layers=self.num_layers,
+                page_bytes_per_layer=self.page_bytes_per_layer(page_size),
+                tp_shared_dram=self.tp_shared_kv(),
+                shard_size=self.kv_shard_size(),
+            )
+        ]
+
     @abstractmethod
     def init_pool(self, hbm_pool: PhysicalKVPool, page_size: int, max_reqs: int, max_model_len: int) -> None:
         """Bind zero-copy views onto the allocated HBM PhysicalKVPool and initialize block/state tables."""
+
+    def init_pools(
+        self, pools: Sequence[PhysicalKVPool], page_size: int, max_reqs: int, max_model_len: int
+    ) -> None:
+        """Bind zero-copy views onto all primary pools owned by this backend (single-pool default)."""
+        if len(pools) != 1:
+            raise ValueError(f"{type(self).__name__} expected 1 pool, got {len(pools)}")
+        self.init_pool(pools[0], page_size, max_reqs, max_model_len)
 
     def release_pool(self) -> None:
         """Release all zero-copy views referencing PhysicalKVPool tensors before pool shutdown."""
@@ -91,6 +111,14 @@ class AttentionBackend(ABC):
     @abstractmethod
     def apply_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
         """Apply per-step (req_slot, is_new, GroupSlotDelta) updates to this backend's GPU table."""
+
+    def apply_deltas_for_sub_group(
+        self, sub_idx: int, deltas: list[tuple[int, bool, GroupSlotDelta]]
+    ) -> None:
+        """Apply deltas for sub-group `sub_idx` (override for multi-pool backends)."""
+        if sub_idx != 0:
+            raise IndexError(f"{type(self).__name__} has only 1 cache group, got sub_idx={sub_idx}")
+        self.apply_deltas(deltas)
 
     @abstractmethod
     def prepare_metadata(self, batch: StepBatch) -> Any:
@@ -116,14 +144,10 @@ class AttentionBackend(ABC):
         raise NotImplementedError(f"{type(self).__name__} does not implement CUDA Graph replay yet")
 
 
-class PagedBlockTableMixin:
-    """Reusable 2D GPU block table for paged attention backends (Full / SWA / MLA / MLA+DSA).
+class PagedBlockTable:
+    """Reusable 2D GPU block table mapping C++ PageId `p` -> physical block `p + 1` (block 0 = padding sink)."""
 
-    Maps C++ PageId `p` -> physical GPU block `p + 1`, keeping GPU block `0` permanently
-    reserved as a safe padding sink for Dummy steps and CUDA Graph padding.
-    """
-
-    def _init_block_table(
+    def __init__(
         self,
         max_reqs: int,
         max_model_len: int,
@@ -139,20 +163,20 @@ class PagedBlockTableMixin:
             if max_blocks_override is not None
             else max(1, math.ceil((max_model_len + max_extra_tokens) / page_size))
         )
-        self.block_table = torch.zeros((max_reqs + 1, self.max_blocks_per_req), dtype=torch.int32, device=device)
+        self.table = torch.zeros((max_reqs + 1, self.max_blocks_per_req), dtype=torch.int32, device=device)
         self._req_base = [0] * (max_reqs + 1)
         self._req_num_blocks = [0] * (max_reqs + 1)
 
-    def _free_block_table_slots(self, freed_slots: list[int]) -> None:
+    def free_slots(self, freed_slots: list[int]) -> None:
         if not freed_slots:
             return
         for s in freed_slots:
             self._req_base[s] = 0
             self._req_num_blocks[s] = 0
-        idx = torch.tensor(freed_slots, dtype=torch.long, device=self.block_table.device)
-        self.block_table.index_fill_(0, idx, 0)
+        idx = torch.tensor(freed_slots, dtype=torch.long, device=self.table.device)
+        self.table.index_fill_(0, idx, 0)
 
-    def _apply_full_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
+    def apply_full_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
         if not deltas:
             return
         rows: list[int] = []
@@ -175,13 +199,13 @@ class PagedBlockTableMixin:
             self._req_num_blocks[req_slot] = start + len(pages)
 
         if vals:
-            dev = self.block_table.device
+            dev = self.table.device
             r_t = torch.tensor(rows, dtype=torch.long, device=dev)
             c_t = torch.tensor(cols, dtype=torch.long, device=dev)
             v_t = torch.tensor(vals, dtype=torch.int32, device=dev)
-            self.block_table[r_t, c_t] = v_t
+            self.table[r_t, c_t] = v_t
 
-    def _apply_swa_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
+    def apply_swa_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
         if not deltas:
             return
         rows: list[int] = []
@@ -212,19 +236,57 @@ class PagedBlockTableMixin:
             self._req_num_blocks[req_slot] = start + len(pages)
 
         if vals:
-            dev = self.block_table.device
+            dev = self.table.device
             r_t = torch.tensor(rows, dtype=torch.long, device=dev)
             c_t = torch.tensor(cols, dtype=torch.long, device=dev)
             v_t = torch.tensor(vals, dtype=torch.int32, device=dev)
-            self.block_table[r_t, c_t] = v_t
+            self.table[r_t, c_t] = v_t
 
-    def _compute_block_offsets(self, batch: StepBatch) -> tuple[torch.Tensor, torch.Tensor]:
+    def compute_block_offsets(self, batch: StepBatch) -> tuple[torch.Tensor, torch.Tensor]:
         q_lens = batch.cu_seqlens_q[1:] - batch.cu_seqlens_q[:-1]
         token_slots = torch.repeat_interleave(batch.req_slots.long(), q_lens.long())
         logical_block = (batch.positions // self.page_size).long()
         block_offset = (batch.positions % self.page_size).long()
-        phys_block = self.block_table[token_slots, logical_block].long()
+        phys_block = self.table[token_slots, logical_block].long()
         return phys_block, block_offset
+
+
+class PagedBlockTableMixin:
+    """Mixin delegating single-table paged attention backends to a PagedBlockTable instance."""
+
+    def _init_block_table(
+        self,
+        max_reqs: int,
+        max_model_len: int,
+        page_size: int,
+        device: torch.device,
+        *,
+        max_extra_tokens: int = 16,
+        max_blocks_override: Optional[int] = None,
+    ) -> None:
+        self._paged_table = PagedBlockTable(
+            max_reqs,
+            max_model_len,
+            page_size,
+            device,
+            max_extra_tokens=max_extra_tokens,
+            max_blocks_override=max_blocks_override,
+        )
+        self.page_size = self._paged_table.page_size
+        self.max_blocks_per_req = self._paged_table.max_blocks_per_req
+        self.block_table = self._paged_table.table
+
+    def _free_block_table_slots(self, freed_slots: list[int]) -> None:
+        self._paged_table.free_slots(freed_slots)
+
+    def _apply_full_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
+        self._paged_table.apply_full_deltas(deltas)
+
+    def _apply_swa_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
+        self._paged_table.apply_swa_deltas(deltas)
+
+    def _compute_block_offsets(self, batch: StepBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._paged_table.compute_block_offsets(batch)
 
 
 class LinearStateTableMixin:

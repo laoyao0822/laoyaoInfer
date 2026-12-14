@@ -36,7 +36,7 @@ class LocalTransferExecutor:
         self,
         device: torch.device,
         kv_pool_store: KVPoolStore,
-        target_layer_order: Sequence[tuple[int, int]],
+        target_layer_order: Sequence[tuple[int, tuple[int, ...], int]],
         num_target_groups: int,
     ) -> None:
         self.device = device
@@ -107,14 +107,14 @@ class LocalTransferExecutor:
             self._h2d_stream.wait_event(self._ev_before_xfer)
             if per_layer_h2d:
                 layer_ready_events = {}
-                for gid, l_idx in self._target_layer_order:
-                    entry = h2d_by_group.get(gid)
-                    if entry is None:
+                for backend_idx, gids, l_idx in self._target_layer_order:
+                    entries = [h2d_by_group[g] for g in gids if g in h2d_by_group]
+                    if not entries:
                         continue
-                    copy_kv_pages([entry], stream=self._h2d_stream, layer_idx=l_idx)
-                    ev = self._get_layer_event(gid, l_idx)
+                    copy_kv_pages(entries, stream=self._h2d_stream, layer_idx=l_idx)
+                    ev = self._get_layer_event(backend_idx, l_idx)
                     ev.record(self._h2d_stream)
-                    layer_ready_events[(gid, l_idx)] = ev
+                    layer_ready_events[(backend_idx, l_idx)] = ev
                 tail_entries = [
                     entry for gid, entry in sorted(h2d_by_group.items()) if gid >= self._num_target_groups
                 ]

@@ -11,9 +11,9 @@ DomainPlacement::DomainPlacement(std::size_t dp_size, std::span<const PoolMeta> 
 
     for (std::size_t p = 0; p < pool_metas.size(); ++p) {
         const auto& meta = pool_metas[p];
-        if (meta.tier != PoolTier::DeviceHBM) continue;
+        if (!meta.is_primary()) continue;
         if (meta.domain_count == 0 || meta.domain_id >= dp_size || meta.domain_id + meta.domain_count > dp_size) {
-            throw std::out_of_range("DeviceHBM pool domain range exceeds dp_size");
+            throw std::out_of_range("primary pool domain range exceeds dp_size");
         }
         for (std::size_t dp = meta.domain_id; dp < meta.domain_id + meta.domain_count; ++dp) {
             hbm_pools_[dp].push_back(p);
@@ -28,7 +28,7 @@ DomainPlacement::DomainPlacement(std::size_t dp_size, std::span<const PoolMeta> 
     if (dp_size > 1 && !pool_metas.empty()) {
         for (std::size_t dp = 0; dp < dp_size; ++dp) {
             if (hbm_pools_[dp].empty()) {
-                throw std::invalid_argument("multi-DP domain has no DeviceHBM pool configured");
+                throw std::invalid_argument("multi-DP domain has no primary pool configured");
             }
         }
     }

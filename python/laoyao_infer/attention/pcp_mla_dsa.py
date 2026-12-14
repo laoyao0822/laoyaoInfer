@@ -32,14 +32,16 @@ class PcpMlaDsaMetadata:
     ws_bt: torch.Tensor                  # int32 [B, max_tot_pages] mapping logical page -> ws slot
     # History page AllGather indices (hist_k_per_rank == 0 when all requests start at pos 0)
     hist_k_per_rank: int
-    hist_local_phys: torch.Tensor        # int64 [n_local_hist] physical slots in this rank's pool
-    hist_gather_src: torch.Tensor        # int64 [H_pages] flat indices into [CP * hist_k_per_rank]
-    hist_ws_dst: torch.Tensor            # int64 [H_pages] workspace page slots
-    # New token scatter into logical workspace & owned-page persistence into local pool
-    new_ws_pages: torch.Tensor           # int64 [T_global] workspace page slot per global new token
-    new_tok_offsets: torch.Tensor        # int64 [T_global] intra-page offset per global new token
-    persist_src_ws: torch.Tensor         # int64 [n_owned_new_pages] workspace page slots owned by this CP rank
-    persist_dst_phys: torch.Tensor       # int64 [n_owned_new_pages] local physical pool slots for owned pages
+    hist_local_phys: torch.Tensor                  # int64 [n_local_hist] physical slots in MLA pool
+    hist_local_idx_phys: Optional[torch.Tensor]    # int64 [n_local_hist] physical slots in INDEXER_K pool
+    hist_gather_src: torch.Tensor                  # int64 [H_pages] flat indices into [CP * hist_k_per_rank]
+    hist_ws_dst: torch.Tensor                      # int64 [H_pages] workspace page slots
+    # New token scatter into logical workspace & owned-page persistence into local pools
+    new_ws_pages: torch.Tensor                     # int64 [T_global] workspace page slot per global new token
+    new_tok_offsets: torch.Tensor                  # int64 [T_global] intra-page offset per global new token
+    persist_src_ws: torch.Tensor                   # int64 [n_owned_new_pages] workspace page slots owned by this CP rank
+    persist_dst_phys: torch.Tensor                 # int64 [n_owned_new_pages] local MLA pool slots
+    persist_dst_idx_phys: Optional[torch.Tensor]   # int64 [n_owned_new_pages] local INDEXER_K pool slots
     # Local Zigzag query attention indices
     local_positions: torch.Tensor        # int32 [local_valid]
     local_q_token_to_seq: torch.Tensor   # int32 [local_valid]
@@ -80,6 +82,7 @@ class PcpMlaDsaExecutor:
         global_batch: StepBatch,
         pcp_layout: PcpStepLayout,
         block_table: torch.Tensor,
+        idx_block_table: Optional[torch.Tensor] = None,
     ) -> PcpMlaDsaMetadata:
         dev = self.backend.device
         page_size = self.backend.page_size
@@ -140,9 +143,14 @@ class PcpMlaDsaExecutor:
             for parts in hist_ws_by_rank
         ]
         hist_k = max((int(t.shape[0]) for t in hist_rank_ws if t is not None), default=0)
+        hist_local_idx_phys: Optional[torch.Tensor] = empty_l if idx_block_table is not None else None
         if hist_k > 0:
             if my_hist_slots_parts:
-                hist_local_phys = block_table[_cat_to_dev(my_hist_slots_parts, dev), _cat_to_dev(my_hist_m_parts, dev)].long()
+                h_slots = _cat_to_dev(my_hist_slots_parts, dev)
+                h_m = _cat_to_dev(my_hist_m_parts, dev)
+                hist_local_phys = block_table[h_slots, h_m].long()
+                if idx_block_table is not None:
+                    hist_local_idx_phys = idx_block_table[h_slots, h_m].long()
             else:
                 hist_local_phys = empty_l
             src_parts: list[torch.Tensor] = []
@@ -158,10 +166,13 @@ class PcpMlaDsaExecutor:
             hist_gather_src = empty_l
             hist_ws_dst = empty_l
 
+        persist_dst_idx_phys: Optional[torch.Tensor] = empty_l if idx_block_table is not None else None
         if persist_src_ws_parts:
-            persist_dst_phys = block_table[
-                _cat_to_dev(persist_req_slots_parts, dev), _cat_to_dev(persist_local_m_parts, dev)
-            ].long()
+            p_slots = _cat_to_dev(persist_req_slots_parts, dev)
+            p_m = _cat_to_dev(persist_local_m_parts, dev)
+            persist_dst_phys = block_table[p_slots, p_m].long()
+            if idx_block_table is not None:
+                persist_dst_idx_phys = idx_block_table[p_slots, p_m].long()
             persist_src_ws = _cat_to_dev(persist_src_ws_parts, dev)
         else:
             persist_dst_phys = empty_l
@@ -198,12 +209,14 @@ class PcpMlaDsaExecutor:
             ws_bt=ws_bt_cpu.to(dev, non_blocking=True),
             hist_k_per_rank=hist_k,
             hist_local_phys=hist_local_phys,
+            hist_local_idx_phys=hist_local_idx_phys,
             hist_gather_src=hist_gather_src,
             hist_ws_dst=hist_ws_dst,
             new_ws_pages=new_ws_pages,
             new_tok_offsets=new_tok_offsets,
             persist_src_ws=persist_src_ws,
             persist_dst_phys=persist_dst_phys,
+            persist_dst_idx_phys=persist_dst_idx_phys,
             local_positions=pcp_layout.local_positions,
             local_q_token_to_seq=pcp_layout.local_q_token_to_seq,
             cu_kv_lens=cu_kv_t,
@@ -228,9 +241,10 @@ class PcpMlaDsaExecutor:
         dev = backend.device
         page_size = backend.page_size
         num_tokens = q_a_raw.shape[0]
-        raw_pool = backend.raw_pools[layer.local_layer_idx]
-        page_stride = raw_pool.shape[1]
-        mla_page_bytes, _ = backend._page_layout(page_size)
+        mla_raw_pool = backend.mla_raw_pools[layer.local_layer_idx]
+        idx_raw_pool = backend.idx_raw_pools[layer.local_layer_idx] if backend.idx_raw_pools else None
+        mla_page_bytes, idx_page_bytes = backend._page_layout(page_size)
+        page_stride = mla_page_bytes + idx_page_bytes
         mla_row_b = backend._mla_row_bytes
         idx_row_b = backend._idx_row_bytes
         # 16B 对齐确保 dsa_fused_prologue 命中 4-CTA 快速路径（mla_ok_fast & idx_ok_fast）。
@@ -300,12 +314,11 @@ class PcpMlaDsaExecutor:
         w_slots = ws_raw.shape[0]
         if meta.hist_k_per_rank > 0:
             n_my = meta.hist_local_phys.numel()
-            if n_my == meta.hist_k_per_rank:
-                local_hist = raw_pool.index_select(0, meta.hist_local_phys)
-            else:
-                local_hist = torch.zeros((meta.hist_k_per_rank, page_stride), dtype=torch.uint8, device=dev)
-                if n_my > 0:
-                    local_hist[:n_my].copy_(raw_pool.index_select(0, meta.hist_local_phys))
+            local_hist = torch.zeros((meta.hist_k_per_rank, page_stride), dtype=torch.uint8, device=dev)
+            if n_my > 0:
+                local_hist[:n_my, :mla_page_bytes].copy_(mla_raw_pool.index_select(0, meta.hist_local_phys))
+                if idx_raw_pool is not None and meta.hist_local_idx_phys is not None:
+                    local_hist[:n_my, mla_page_bytes:].copy_(idx_raw_pool.index_select(0, meta.hist_local_idx_phys))
             gathered_hist = ps.cp_all_gather(local_hist)
             ws_raw.index_copy_(0, meta.hist_ws_dst, gathered_hist.index_select(0, meta.hist_gather_src))
 
@@ -332,9 +345,12 @@ class PcpMlaDsaExecutor:
                 :, mla_row_b + idx_data_b : mla_row_b + idx_row_b
             ]
 
-        # 3. 仅将归属本 CP rank 的新页（g % CP == cp_rank）持久化回本卡 PhysicalKVPool。
+        # 3. 仅将归属本 CP rank 的新页（g % CP == cp_rank）持久化回本卡独立 MLA_KV 与 INDEXER_K 物理池。
         if meta.persist_dst_phys.numel() > 0:
-            raw_pool.index_copy_(0, meta.persist_dst_phys, ws_raw.index_select(0, meta.persist_src_ws))
+            owned_ws = ws_raw.index_select(0, meta.persist_src_ws)
+            mla_raw_pool.index_copy_(0, meta.persist_dst_phys, owned_ws[:, :mla_page_bytes])
+            if idx_raw_pool is not None and meta.persist_dst_idx_phys is not None:
+                idx_raw_pool.index_copy_(0, meta.persist_dst_idx_phys, owned_ws[:, mla_page_bytes:])
 
         # 4. 本地有效 Zigzag Query 执行 TopK + Sparse MLA（原生支持非连续 Zigzag 因果区间）。
         local_valid = pcp_layout.local_valid_tokens

@@ -86,8 +86,8 @@ void InstanceMonitor::update_kv_load(std::span<const PoolCapacity> capacities, s
         if (meta.tier == PoolTier::HostDRAM) {
             dram_free += avail;
             dram_total += cap.total;
-            continue;
         }
+        if (!meta.is_primary()) continue;
         if (meta.domain_id >= dp_count) continue;
         const auto dp_end = std::min(dp_count, meta.domain_id + std::max<std::size_t>(1, meta.domain_count));
         for (std::size_t dp = meta.domain_id; dp < dp_end; ++dp) {

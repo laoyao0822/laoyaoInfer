@@ -467,6 +467,43 @@ void test_transfer_planner_topologies_and_fail_fast() {
         CHECK(threw_mismatch);
     }
 
+    // HiSparse 异构层级传输：P(TP=2, DeviceHBM, tp_shared=true) <-> D(TP=2, HostDRAM, tp_shared=true)
+    // 共享 HostDRAM 经 shard_rank=0 自动去重为单写（P->D 1 op），且 D->P 可扇出至对端全 TP HBM（2 ops）。
+    {
+        PeerTransportInfo dst_dram;
+        dst_dram.instance_id = "d-his-tp2";
+        dst_dram.cache_namespace = "ns";
+        dst_dram.page_size = 16;
+        dst_dram.tp_size = 2;
+        dst_dram.groups = {{.kind = CacheGroupKind::Full}};
+        for (std::size_t tp = 0; tp < 2; ++tp) {
+            dst_dram.pools.push_back(PoolRegionInfo{
+                .rank = tp,
+                .tp_rank = tp,
+                .shard_rank = 0,
+                .shard_size = 2,
+                .global_pool_id = 0,
+                .local_pool_id = 0,
+                .tier = PoolTier::HostDRAM,
+                .tp_shared = true,
+                .bytes_per_block = 1024,
+                .num_blocks = 16,
+                .transport_endpoint = "d-r" + std::to_string(tp),
+            });
+        }
+        const auto p_hbm = make_info(2, true);
+        const auto p2d = TransferPlanner::plan(p_hbm, dst_dram, pairs, TransferDirection::RdmaRead);
+        CHECK(p2d.size() == 1);
+        CHECK(p2d[0].src_tier == PoolTier::DeviceHBM && p2d[0].dst_tier == PoolTier::HostDRAM);
+        CHECK(p2d[0].src_rank == 0 && p2d[0].dst_rank == 0);
+        const auto d2p = TransferPlanner::plan(dst_dram, p_hbm, pairs, TransferDirection::RdmaRead);
+        CHECK(d2p.size() == 2);
+        CHECK(d2p[0].src_tier == PoolTier::HostDRAM && d2p[0].dst_tier == PoolTier::DeviceHBM &&
+              d2p[0].src_rank == 0 && d2p[0].dst_rank == 0);
+        CHECK(d2p[1].src_tier == PoolTier::HostDRAM && d2p[1].dst_tier == PoolTier::DeviceHBM &&
+              d2p[1].src_rank == 0 && d2p[1].dst_rank == 1);
+    }
+
     // 命名空间 / page_size 不匹配：必须 fail-fast 抛异常。
     {
         bool threw_ns = false;
@@ -871,6 +908,81 @@ void test_transfer_planner_hetero_cp_to_dp() {
     CHECK(threw);
 }
 
+void test_transfer_planner_hetero_pcp_to_hisparse_dp() {
+    // P(CP=4, HBM MLA+Idx) -> D(DP=4, HiSparse HostDRAM-primary MLA + HBM Idx):
+    // 验证 dp=3 直接由 rank 3 本地 NIC 并发从 P rank 0..3 拉取 VRAM->DRAM（MLA）与 VRAM->VRAM（Idx），零 rank-0 汇聚。
+    constexpr std::size_t kN = 4;
+    const std::vector<CacheGroupSpec> groups{
+        {.kind = CacheGroupKind::Full},                             // G0: MLA_KV
+        {.kind = CacheGroupKind::Full},                             // G1: INDEXER_K
+        {.kind = CacheGroupKind::LinearState, .checkpoint_interval = 16},  // G2: KDA
+        {.kind = CacheGroupKind::Swa, .window_tokens = 32},         // G3: SWA
+    };
+    std::vector<WorkerSpec> p_specs, d_specs;
+    for (std::size_t r = 0; r < kN; ++r) {
+        p_specs.push_back(WorkerSpec{
+            .rank = r,
+            .page_size = 16,
+            .groups = groups,
+            .pools = {
+                {0, 64, {0}, PoolTier::DeviceHBM, true, 9216, 1},
+                {1, 64, {1}, PoolTier::DeviceHBM, true, 1088, 1},
+                {2, 32, {2}, PoolTier::DeviceHBM, false, 8192, kN},
+                {3, 32, {3}, PoolTier::DeviceHBM, false, 2048, 1},
+            },
+        });
+        d_specs.push_back(WorkerSpec{
+            .rank = r,
+            .page_size = 16,
+            .groups = groups,
+            .pools = {
+                {0, 256, {0}, PoolTier::HostDRAM, true, 9216, 1},
+                {1, 256, {1}, PoolTier::DeviceHBM, true, 1088, 1},
+                {2, 32, {2}, PoolTier::DeviceHBM, false, 8192, kN},
+                {3, 32, {3}, PoolTier::DeviceHBM, false, 2048, 1},
+            },
+            .numa_node = static_cast<std::int32_t>(r / 2),
+        });
+    }
+
+    const ParallelTopology p_topo({.tp_size = 1, .pp_size = 1, .cp_size = kN, .dp_size = 1, .ep_size = kN});
+    const auto p_built = KVPoolBuilder::build(p_topo, "k31p-hs", p_specs);
+    KVManager p_kv(p_built.kv_layout);
+    const auto p_info = build_peer_transport_info("p-cp4", p_topo, p_kv, p_built.bindings, p_built.worker_plans,
+                                                  p_built.group_specs, "p-cp4", TransferDirection::RdmaRead);
+
+    const ParallelTopology d_topo({.tp_size = 1, .pp_size = 1, .cp_size = 1, .dp_size = kN, .ep_size = kN});
+    const auto d_built = KVPoolBuilder::build(d_topo, "k31p-hs", d_specs);
+    KVManager d_kv(d_built.kv_layout);
+    const auto d_info = build_peer_transport_info("d-hs4", d_topo, d_kv, d_built.bindings, d_built.worker_plans,
+                                                  d_built.group_specs, "d-hs4", TransferDirection::RdmaRead);
+
+    const PoolId d_mla_dp3 = d_built.kv_layout.group_pools[0][3];
+    const PoolId d_idx_dp3 = d_built.kv_layout.group_pools[1][3];
+    std::vector<PageCopyPair> pairs;
+    for (std::size_t idx = 0; idx < 8; ++idx) {
+        pairs.push_back({p_built.kv_layout.group_pools[0][idx % kN], idx / kN, d_mla_dp3, idx});
+        pairs.push_back({p_built.kv_layout.group_pools[1][idx % kN], idx / kN, d_idx_dp3, idx});
+    }
+    const auto ops = TransferPlanner::plan(p_info, d_info, pairs, TransferDirection::RdmaRead);
+    CHECK(ops.size() == 16);
+    std::size_t dram_ops = 0;
+    std::size_t vram_ops = 0;
+    for (const auto& op : ops) {
+        // 目标端必须精准落在 dp=3 自身 rank 3，绝不退化到 rank 0！
+        CHECK(op.dst_rank == 3);
+        CHECK(op.src_tier == PoolTier::DeviceHBM);
+        if (op.dst_tier == PoolTier::HostDRAM) {
+            CHECK(op.num_bytes == 9216);
+            ++dram_ops;
+        } else {
+            CHECK(op.dst_tier == PoolTier::DeviceHBM && op.num_bytes == 1088);
+            ++vram_ops;
+        }
+    }
+    CHECK(dram_ops == 8 && vram_ops == 8);
+}
+
 }  // namespace
 
 int main() {
@@ -878,6 +990,7 @@ int main() {
     test_transfer_planner_topologies_and_fail_fast();
     test_transfer_planner_layer_first_and_coalescing();
     test_transfer_planner_hetero_cp_to_dp();
+    test_transfer_planner_hetero_pcp_to_hisparse_dp();
     test_ipc_transport_backend_round_trip();
     test_e2e_pd_handoff(TransferDirection::RdmaRead);
     test_e2e_pd_handoff(TransferDirection::RdmaWrite);

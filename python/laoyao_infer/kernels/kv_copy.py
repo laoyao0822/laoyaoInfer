@@ -79,6 +79,89 @@ def _coalesce_page_runs(page_pairs: Sequence[tuple[int, int]]) -> list[tuple[int
     return runs
 
 
+def _submit_batch_memcpy(
+    srcs: list[int],
+    dsts: list[int],
+    sizes: list[int],
+    attrs: list[_CUmemcpyAttributes],
+    attr_idxs: list[int],
+    stream: Optional[torch.cuda.Stream],
+) -> int:
+    count = len(dsts)
+    if count == 0:
+        return 0
+    h_stream = int((stream if stream is not None else torch.cuda.current_stream()).cuda_stream)
+    fn = _load_cu_memcpy_batch_async()
+    err = int(
+        fn(
+            (ctypes.c_uint64 * count)(*dsts),
+            (ctypes.c_uint64 * count)(*srcs),
+            (ctypes.c_size_t * count)(*sizes),
+            count,
+            (_CUmemcpyAttributes * len(attrs))(*attrs),
+            (ctypes.c_size_t * len(attr_idxs))(*attr_idxs),
+            len(attrs),
+            ctypes.c_void_p(h_stream),
+        )
+    )
+    if err != 0:
+        raise RuntimeError(f"cuMemcpyBatchAsync_v2 failed with CUresult={err} (count={count})")
+    return count
+
+
+def copy_kv_row_spans(
+    *,
+    src_base: int,
+    src_layer_stride: int,
+    src_page_bytes: int,
+    src_is_host: bool,
+    src_device_id: int,
+    dst_base: int,
+    dst_layer_stride: int,
+    dst_page_bytes: int,
+    dst_is_host: bool,
+    dst_device_id: int,
+    row_spans: Sequence[tuple[int, int, int, int, int]],
+    row_bytes: int,
+    num_layers: int,
+    stream: Optional[torch.cuda.Stream] = None,
+    layer_idx: Optional[int] = None,
+) -> int:
+    """Batch-copy contiguous intra-page row spans `(src_slot, src_off, dst_slot, dst_off, count)` via 0-SM DMA."""
+    if not row_spans:
+        return 0
+    if layer_idx is not None:
+        if layer_idx < 0 or layer_idx >= num_layers:
+            raise IndexError(f"layer_idx {layer_idx} out of range [0, {num_layers})")
+        layer_range = range(layer_idx, layer_idx + 1)
+    else:
+        layer_range = range(num_layers)
+
+    src_loc = (_CU_MEM_LOCATION_TYPE_HOST, 0) if src_is_host else (_CU_MEM_LOCATION_TYPE_DEVICE, src_device_id)
+    dst_loc = (_CU_MEM_LOCATION_TYPE_HOST, 0) if dst_is_host else (_CU_MEM_LOCATION_TYPE_DEVICE, dst_device_id)
+    src_access_order = _CU_MEMCPY_SRC_ACCESS_ORDER_ANY if src_is_host else _CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+    attrs = [
+        _CUmemcpyAttributes(
+            src_access_order,
+            _CUmemLocation(src_loc[0], src_loc[1]),
+            _CUmemLocation(dst_loc[0], dst_loc[1]),
+            _CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE,
+        )
+    ]
+
+    srcs: list[int] = []
+    dsts: list[int] = []
+    sizes: list[int] = []
+    for l_idx in layer_range:
+        s_lp = src_base + l_idx * src_layer_stride
+        d_lp = dst_base + l_idx * dst_layer_stride
+        for s_slot, s_off, d_slot, d_off, cnt in row_spans:
+            srcs.append(s_lp + s_slot * src_page_bytes + s_off * row_bytes)
+            dsts.append(d_lp + d_slot * dst_page_bytes + d_off * row_bytes)
+            sizes.append(cnt * row_bytes)
+    return _submit_batch_memcpy(srcs, dsts, sizes, attrs, [0], stream)
+
+
 def copy_kv_pages(
     transfers: Sequence[tuple[PhysicalKVPool, PhysicalKVPool, Sequence[tuple[int, int]]]],
     *,
@@ -172,24 +255,4 @@ def copy_kv_pages(
                 dsts.append(d_layer_ptr + (d_start + d_off) * p_bytes)
                 sizes.append(rlen * p_bytes)
 
-    count = len(dsts)
-    if count == 0:
-        return 0
-
-    h_stream = int((stream if stream is not None else torch.cuda.current_stream()).cuda_stream)
-    fn = _load_cu_memcpy_batch_async()
-    err = int(
-        fn(
-            (ctypes.c_uint64 * count)(*dsts),
-            (ctypes.c_uint64 * count)(*srcs),
-            (ctypes.c_size_t * count)(*sizes),
-            count,
-            (_CUmemcpyAttributes * len(attrs))(*attrs),
-            (ctypes.c_size_t * len(attr_idxs))(*attr_idxs),
-            len(attrs),
-            ctypes.c_void_p(h_stream),
-        )
-    )
-    if err != 0:
-        raise RuntimeError(f"cuMemcpyBatchAsync_v2 failed with CUresult={err} (count={count})")
-    return count
+    return _submit_batch_memcpy(srcs, dsts, sizes, attrs, attr_idxs, stream)

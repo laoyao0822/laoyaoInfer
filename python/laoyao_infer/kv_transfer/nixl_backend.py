@@ -12,6 +12,7 @@ from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
 from laoyao_infer.kv_transfer.base import TransferOp, WorkerTransferBackend
 
 _POLL_SLEEP_SECONDS = 0.00005
+_MAX_DRAM_MR_CHUNK_BYTES = 64 << 30  # 64 GiB per NIXL DRAM MR chunk (matches cudaHostRegister chunking)
 
 
 def _tier_to_nixl_mem(tier: PoolTier) -> str:
@@ -50,13 +51,28 @@ class NixlTransferBackend(WorkerTransferBackend):
         mem_type = _tier_to_nixl_mem(pool.tier)
         dev_id = int(data.device.index) if pool.tier == PoolTier.DEVICE_HBM else 0
 
-        reg_descs = self._agent.register_memory([(base_addr, total_bytes, dev_id, "")], mem_type=mem_type)
-        if not reg_descs:
-            raise RuntimeError(
-                f"NIXL register_memory failed for pool {pool.local_pool_id} "
-                f"(mem_type={mem_type}, dev_id={dev_id}, bytes={total_bytes})"
-            )
-        self._reg_handles.append(reg_descs)
+        if pool.tier == PoolTier.HOST_DRAM and total_bytes > _MAX_DRAM_MR_CHUNK_BYTES:
+            p_bytes = pool.page_bytes_per_layer
+            chunk_bytes = max(p_bytes, (_MAX_DRAM_MR_CHUNK_BYTES // p_bytes) * p_bytes)
+            offset = 0
+            while offset < total_bytes:
+                size = min(chunk_bytes, total_bytes - offset)
+                reg_descs = self._agent.register_memory([(base_addr + offset, size, dev_id, "")], mem_type=mem_type)
+                if not reg_descs:
+                    raise RuntimeError(
+                        f"NIXL register_memory chunk failed for pool {pool.local_pool_id} "
+                        f"(offset={offset}, size={size}, mem_type={mem_type})"
+                    )
+                self._reg_handles.append(reg_descs)
+                offset += size
+        else:
+            reg_descs = self._agent.register_memory([(base_addr, total_bytes, dev_id, "")], mem_type=mem_type)
+            if not reg_descs:
+                raise RuntimeError(
+                    f"NIXL register_memory failed for pool {pool.local_pool_id} "
+                    f"(mem_type={mem_type}, dev_id={dev_id}, bytes={total_bytes})"
+                )
+            self._reg_handles.append(reg_descs)
 
         return RegisteredPoolInfo(
             local_pool_id=pool.local_pool_id,

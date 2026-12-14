@@ -503,14 +503,18 @@ def _runner_greedy_sequence(ckpt_dir: Path, prompt: list[int], num_new: int) -> 
                 pools=[
                     LocalPoolAllocation(0, 16, PoolTier.DEVICE_HBM, spec.pools[0].bytes_per_block),
                     LocalPoolAllocation(1, 32, PoolTier.DEVICE_HBM, spec.pools[1].bytes_per_block),
+                    LocalPoolAllocation(2, 32, PoolTier.DEVICE_HBM, spec.pools[2].bytes_per_block),
                 ],
             )
         )
         num_pages = (len(prompt) + 3) // 4
         slot = runner.request_slots.add_request("P", prompt)
         runner.attn_backends[0].apply_deltas([(slot, True, GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)))])
-        runner.attn_backends[1].apply_deltas(
-            [(slot, True, GroupSlotDelta(1, 1, FullSlotDelta(list(range(num_pages)))))]
+        runner.attn_backends[1].apply_deltas_for_sub_group(
+            0, [(slot, True, GroupSlotDelta(1, 1, FullSlotDelta(list(range(num_pages)))))]
+        )
+        runner.attn_backends[1].apply_deltas_for_sub_group(
+            1, [(slot, True, GroupSlotDelta(2, 2, FullSlotDelta(list(range(num_pages)))))]
         )
         batch, _, _ = runner._build_step_batch(
             [(NewRequestExec("P", prompt, num_new, [], 0, len(prompt), True), slot)]
@@ -528,6 +532,7 @@ def _runner_greedy_sequence(ckpt_dir: Path, prompt: list[int], num_new: int) -> 
             deltas = []
             if pos % 4 == 0:
                 deltas.append(GroupSlotDelta(1, 1, FullSlotDelta([next_page])))
+                deltas.append(GroupSlotDelta(2, 2, FullSlotDelta([next_page])))
                 next_page += 1
             res = runner.execute_plan(
                 ExecutionPlan(

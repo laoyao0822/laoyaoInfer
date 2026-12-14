@@ -125,6 +125,7 @@ def _init_runner(
             pools=[
                 LocalPoolAllocation(0, num_blocks=16, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[0].bytes_per_block),
                 LocalPoolAllocation(1, num_blocks=32, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[1].bytes_per_block),
+                LocalPoolAllocation(2, num_blocks=32, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[2].bytes_per_block),
             ],
         )
     )
@@ -190,6 +191,7 @@ def _run_single_dp_scenario(
                         slots=[
                             GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)),
                             GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2])),
+                            GroupSlotDelta(2, 2, FullSlotDelta([0, 1, 2])),
                         ],
                     ),
                     NewRequestExec(
@@ -202,6 +204,7 @@ def _run_single_dp_scenario(
                         slots=[
                             GroupSlotDelta(0, 0, LinearStateDelta(working_slot=1)),
                             GroupSlotDelta(1, 1, FullSlotDelta([3, 4])),
+                            GroupSlotDelta(2, 2, FullSlotDelta([3, 4])),
                         ],
                     ),
                 ],
@@ -258,7 +261,7 @@ def _run_single_dp_scenario(
                 rank=rank,
                 kind=ExecutionKind.DECODE,
                 cached_requests=[
-                    CachedRequestExec("A", 12, 13, True, [GroupSlotDelta(1, 1, FullSlotDelta([5]))]),
+                    CachedRequestExec("A", 12, 13, True, [GroupSlotDelta(1, 1, FullSlotDelta([5])), GroupSlotDelta(2, 2, FullSlotDelta([5]))]),
                     CachedRequestExec("B", 7, 8, True),
                 ],
                 graph_meta=_gm(2),
@@ -278,7 +281,7 @@ def _run_single_dp_scenario(
                 kind=ExecutionKind.DECODE,
                 cached_requests=[
                     CachedRequestExec("A", 13, 14, True),
-                    CachedRequestExec("B", 8, 9, True, [GroupSlotDelta(1, 1, FullSlotDelta([6]))]),
+                    CachedRequestExec("B", 8, 9, True, [GroupSlotDelta(1, 1, FullSlotDelta([6])), GroupSlotDelta(2, 2, FullSlotDelta([6]))]),
                 ],
                 graph_meta=_gm(4),
             )
@@ -503,11 +506,11 @@ def _dp_ep_cg_worker(
                     new_requests=[
                         NewRequestExec(
                             "A", PROMPT_A, 5, [], 0, 10, True,
-                            [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2]))],
+                            [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1, 2])), GroupSlotDelta(2, 2, FullSlotDelta([0, 1, 2]))],
                         ),
                         NewRequestExec(
                             "A2", PROMPT_B, 5, [], 0, 6, True,
-                            [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=1)), GroupSlotDelta(1, 1, FullSlotDelta([3, 4]))],
+                            [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=1)), GroupSlotDelta(1, 1, FullSlotDelta([3, 4])), GroupSlotDelta(2, 2, FullSlotDelta([3, 4]))],
                         ),
                     ],
                     ep_meta=EpStepMeta(_ceil_div(16, tp_size), is_decode=False),
@@ -520,7 +523,7 @@ def _dp_ep_cg_worker(
                     new_requests=[
                         NewRequestExec(
                             "B", PROMPT_B, 5, [], 0, 6, True,
-                            [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=2)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1]))],
+                            [GroupSlotDelta(0, 0, LinearStateDelta(working_slot=2)), GroupSlotDelta(1, 1, FullSlotDelta([0, 1])), GroupSlotDelta(2, 2, FullSlotDelta([0, 1]))],
                         ),
                     ],
                     ep_meta=EpStepMeta(_ceil_div(16, tp_size), is_decode=False),
@@ -581,7 +584,7 @@ def _dp_ep_cg_worker(
                 p5 = ExecutionPlan(
                     step_id=5, rank=rank, kind=ExecutionKind.DECODE,
                     cached_requests=[
-                        CachedRequestExec("A", 12, 13, True, [GroupSlotDelta(1, 1, FullSlotDelta([5]))]),
+                        CachedRequestExec("A", 12, 13, True, [GroupSlotDelta(1, 1, FullSlotDelta([5])), GroupSlotDelta(2, 2, FullSlotDelta([5]))]),
                         CachedRequestExec("A2", 7, 8, True),
                     ],
                     graph_meta=_gm(2), ep_meta=_ep(2, 2),

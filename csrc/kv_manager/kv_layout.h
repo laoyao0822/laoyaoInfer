@@ -40,18 +40,22 @@ public:
     bool empty() const { return pool_groups_.empty(); }
     // 返回该组关联的全部物理池（含 HBM 与共享 DRAM）。
     std::span<const PoolId> pools_of(std::size_t group_id) const { return group_pools_.at(group_id); }
-    // 返回该组默认的 L1 主分配池（仅 DeviceHBM，防止未指定 target_pools 时误领 L2 DRAM）。
+    // 返回该组默认的主分配池（优先 DeviceHBM，若该组仅配置了 HostDRAM 则返回其 HostDRAM 主池）。
     std::span<const PoolId> alloc_pools_of(std::size_t group_id) const { return alloc_group_pools_.at(group_id); }
     std::span<const std::size_t> groups_of(PoolId pool) const { return pool_groups_.at(pool); }
     bool is_striped(std::size_t group_id) const {
         return group_id < group_striped_.size() && group_striped_[group_id];
     }
+    bool is_host_primary(std::size_t group_id) const {
+        return group_id < group_host_primary_.size() && group_host_primary_[group_id];
+    }
 
 private:
     std::vector<std::vector<PoolId>> group_pools_;        // group_id -> 该组使用的全部物理池列表。
-    std::vector<std::vector<PoolId>> alloc_group_pools_;  // group_id -> 该组默认的 DeviceHBM 主分配池列表。
+    std::vector<std::vector<PoolId>> alloc_group_pools_;  // group_id -> 该组默认的主分配池列表（HBM 优先，无 HBM 则 HostDRAM）。
     std::vector<std::vector<std::size_t>> pool_groups_;   // pool_id -> 往该池存放页的缓存组列表。
     std::vector<bool> group_striped_;                     // group_id -> 是否按逻辑页号轮询条带分配。
+    std::vector<bool> group_host_primary_;                // group_id -> 是否以 HostDRAM 为唯一主分配层（HiSparse）。
 };
 
 }  // namespace detail

@@ -126,6 +126,7 @@ def _dp2_ep_worker(
                 pools=[
                     LocalPoolAllocation(0, num_blocks=16, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[0].bytes_per_block),
                     LocalPoolAllocation(1, num_blocks=128, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[1].bytes_per_block),
+                    LocalPoolAllocation(2, num_blocks=128, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[2].bytes_per_block),
                 ],
             )
         )
@@ -160,6 +161,7 @@ def _dp2_ep_worker(
                         slots=[
                             GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)),
                             GroupSlotDelta(1, 1, FullSlotDelta([0, 1])),
+                            GroupSlotDelta(2, 2, FullSlotDelta([0, 1])),
                         ],
                     )
                 ],
@@ -187,7 +189,7 @@ def _dp2_ep_worker(
                         begin=6,
                         end=10,
                         sample=True,
-                        slot_deltas=[GroupSlotDelta(1, 1, FullSlotDelta([2]))],
+                        slot_deltas=[GroupSlotDelta(1, 1, FullSlotDelta([2])), GroupSlotDelta(2, 2, FullSlotDelta([2]))],
                     )
                 ],
                 ep_meta=EpStepMeta(ep_t2, is_decode=False),
@@ -208,6 +210,7 @@ def _dp2_ep_worker(
                         slots=[
                             GroupSlotDelta(0, 0, LinearStateDelta(working_slot=1)),
                             GroupSlotDelta(1, 1, FullSlotDelta([0, 1])),
+                            GroupSlotDelta(2, 2, FullSlotDelta([0, 1])),
                         ],
                     )
                 ],
@@ -242,7 +245,7 @@ def _dp2_ep_worker(
             captured_logits.clear()
             gmeta = GraphStepMeta(GraphMode.FULL, padded_tokens=1, padded_bs=1) if step_idx == 6 else None
             if ps.dp_rank == 0:
-                deltas = [GroupSlotDelta(1, 1, FullSlotDelta([3]))] if a_pos == 12 else []
+                deltas = [GroupSlotDelta(1, 1, FullSlotDelta([3])), GroupSlotDelta(2, 2, FullSlotDelta([3]))] if a_pos == 12 else []
                 p_d = ExecutionPlan(
                     step_id=step_idx,
                     rank=rank,
@@ -252,7 +255,7 @@ def _dp2_ep_worker(
                     ep_meta=EpStepMeta(1),
                 )
             else:
-                deltas = [GroupSlotDelta(1, 1, FullSlotDelta([2]))] if b_pos == 8 else []
+                deltas = [GroupSlotDelta(1, 1, FullSlotDelta([2])), GroupSlotDelta(2, 2, FullSlotDelta([2]))] if b_pos == 8 else []
                 p_d = ExecutionPlan(
                     step_id=step_idx,
                     rank=rank,
@@ -304,6 +307,7 @@ def _dp2_ep_worker(
                         slots=[
                             GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)),
                             GroupSlotDelta(1, 1, FullSlotDelta(list(range(len(long_prompt) // 4)))),
+                            GroupSlotDelta(2, 2, FullSlotDelta(list(range(len(long_prompt) // 4)))),
                         ],
                     )
                 ],
@@ -360,6 +364,7 @@ def _tp2_ep2_worker(rank: int, port: int, ckpt_dir: str, out_path: str) -> None:
                 pools=[
                     LocalPoolAllocation(0, num_blocks=16, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[0].bytes_per_block),
                     LocalPoolAllocation(1, num_blocks=32, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[1].bytes_per_block),
+                    LocalPoolAllocation(2, num_blocks=32, tier=PoolTier.DEVICE_HBM, bytes_per_block=spec.pools[2].bytes_per_block),
                 ],
             )
         )
@@ -392,6 +397,7 @@ def _tp2_ep2_worker(rank: int, port: int, ckpt_dir: str, out_path: str) -> None:
                         slots=[
                             GroupSlotDelta(0, 0, LinearStateDelta(working_slot=0)),
                             GroupSlotDelta(1, 1, FullSlotDelta([0])),
+                            GroupSlotDelta(2, 2, FullSlotDelta([0])),
                         ],
                     )
                 ],
@@ -405,7 +411,7 @@ def _tp2_ep2_worker(rank: int, port: int, ckpt_dir: str, out_path: str) -> None:
                 rank=rank,
                 kind=ExecutionKind.PREFILL,
                 cached_requests=[
-                    CachedRequestExec("A", 3, 10, True, [GroupSlotDelta(1, 1, FullSlotDelta([1, 2]))])
+                    CachedRequestExec("A", 3, 10, True, [GroupSlotDelta(1, 1, FullSlotDelta([1, 2])), GroupSlotDelta(2, 2, FullSlotDelta([1, 2]))])
                 ],
                 ep_meta=EpStepMeta(_ceil_div(7, 2)),
             )
@@ -417,7 +423,7 @@ def _tp2_ep2_worker(rank: int, port: int, ckpt_dir: str, out_path: str) -> None:
 
         for step_idx, pos in enumerate((10, 11, 12), start=3):
             captured_logits.clear()
-            deltas = [GroupSlotDelta(1, 1, FullSlotDelta([3]))] if pos == 12 else []
+            deltas = [GroupSlotDelta(1, 1, FullSlotDelta([3])), GroupSlotDelta(2, 2, FullSlotDelta([3]))] if pos == 12 else []
             out_d = runner.execute_plan(
                 ExecutionPlan(
                     step_id=step_idx,

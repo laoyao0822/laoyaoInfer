@@ -155,13 +155,18 @@ void builder_rejects_invalid_specs() {
         (void)KVPoolBuilder::build(
             tp2, "ns", std::array{WorkerSpec{0, 4, two, {{0, 10, {0}}}}, WorkerSpec{1, 4, two, {{0, 10, {0}}}}});
     }));
-    // 仅含 HostDRAM 无 DeviceHBM 的组与共享 DRAM tp_shared 冲突均须拦截。
-    CHECK(rejects<std::invalid_argument>([&] {
-        (void)KVPoolBuilder::build(
+    // 仅含 HostDRAM 主池（HiSparse）可合法构建并标记 is_host_primary；共享 DRAM tp_shared 冲突须拦截。
+    {
+        const auto dram_primary = KVPoolBuilder::build(
             tp2, "ns",
-            std::array{WorkerSpec{0, 4, full, {{0, 10, {0}, PoolTier::HostDRAM}}},
-                       WorkerSpec{1, 4, full, {{0, 10, {0}, PoolTier::HostDRAM}}}});
-    }));
+            std::array{WorkerSpec{0, 4, full, {{0, 10, {0}, PoolTier::HostDRAM, true, 4096}}},
+                       WorkerSpec{1, 4, full, {{0, 10, {0}, PoolTier::HostDRAM, true, 4096}}}});
+        CHECK(dram_primary.kv_layout.pool_metas.size() == 1);
+        CHECK(dram_primary.kv_layout.pool_metas[0].tier == PoolTier::HostDRAM);
+        CHECK(dram_primary.kv_layout.pool_metas[0].is_host_primary);
+        CHECK(dram_primary.shared_regions.size() == 1);
+        CHECK(dram_primary.shared_regions[0].num_bytes == (10 + 1) * 4096);
+    }
     const ParallelTopology dp2({.dp_size = 2});
     CHECK(rejects<std::invalid_argument>([&] {
         (void)KVPoolBuilder::build(
@@ -431,6 +436,87 @@ void pcp_striped_full_kda_and_swa_layout() {
     CHECK(kv.exchange(std::array{KVManager::Request{"r3", q160}}).grants[0].matched_tokens == 160);
 }
 
+// 9. 验证 HiSparse HostDRAM 主池按 DP 域私有 NUMA 建池、page_offset=1 共享段尺寸、is_primary 绑定及零升迁前缀复用。
+void hisparse_host_primary_per_dp_numa_and_prefix_reuse() {
+    const ParallelTopology topo({.tp_size = 1, .pp_size = 1, .dp_size = 2, .ep_size = 2, .kda_tp_size = 2});
+    const std::vector<CacheGroupSpec> groups{
+        {.kind = CacheGroupKind::Full},                             // G0: MLA_KV (HostDRAM primary)
+        {.kind = CacheGroupKind::Full},                             // G1: INDEXER_K (DeviceHBM)
+        {.kind = CacheGroupKind::LinearState, .checkpoint_interval = 16},  // G2: KDA (global HBM)
+        {.kind = CacheGroupKind::Swa, .window_tokens = 32},         // G3: DSpark SWA (DeviceHBM)
+    };
+    const std::size_t kMlaBpb = 36864;
+    const std::size_t kIdxBpb = 4352;
+    const std::vector<WorkerSpec> specs{
+        WorkerSpec{
+            .rank = 0,
+            .page_size = 16,
+            .groups = groups,
+            .pools = {
+                {0, 200, {0}, PoolTier::HostDRAM, true, kMlaBpb, 1},
+                {1, 180, {1}, PoolTier::DeviceHBM, true, kIdxBpb, 1},
+                {2, 64, {2}, PoolTier::DeviceHBM, false, 8192, 2},
+                {3, 32, {3}, PoolTier::DeviceHBM, false, 2048, 1},
+            },
+            .numa_node = 0,
+        },
+        WorkerSpec{
+            .rank = 1,
+            .page_size = 16,
+            .groups = groups,
+            .pools = {
+                {0, 220, {0}, PoolTier::HostDRAM, true, kMlaBpb, 1},
+                {1, 180, {1}, PoolTier::DeviceHBM, true, kIdxBpb, 1},
+                {2, 64, {2}, PoolTier::DeviceHBM, false, 8192, 2},
+                {3, 32, {3}, PoolTier::DeviceHBM, false, 2048, 1},
+            },
+            .numa_node = 1,
+        },
+    };
+
+    const auto built = KVPoolBuilder::build(topo, "hisparse-dp2", specs);
+    // G0 (MLA_KV HostDRAM 主池) 按 DP 拆分为 2 个域私有 HostDRAM 池，不合并为整机单共享池！
+    CHECK(built.kv_layout.group_pools[0].size() == 2);
+    const PoolId mla_dp0 = built.kv_layout.group_pools[0][0];
+    const PoolId mla_dp1 = built.kv_layout.group_pools[0][1];
+    CHECK(mla_dp0 != mla_dp1);
+    CHECK(built.kv_layout.pool_metas[mla_dp0].tier == PoolTier::HostDRAM);
+    CHECK(built.kv_layout.pool_metas[mla_dp0].domain_id == 0 && built.kv_layout.pool_metas[mla_dp0].domain_count == 1);
+    CHECK(built.kv_layout.pool_metas[mla_dp1].domain_id == 1 && built.kv_layout.pool_metas[mla_dp1].domain_count == 1);
+    CHECK(built.kv_layout.pool_sizes[mla_dp0] == 200 && built.kv_layout.pool_sizes[mla_dp1] == 220);
+
+    // 共享内存段为每 DP 独立，携带对应 GPU NUMA 节点，且按 (num_blocks + 1) * bytes_per_block 预留 0 号 sink！
+    CHECK(built.shared_regions.size() == 2);
+    CHECK(built.shared_regions[0].num_bytes == (200 + 1) * kMlaBpb && built.shared_regions[0].numa_node == 0);
+    CHECK(built.shared_regions[1].num_bytes == (220 + 1) * kMlaBpb && built.shared_regions[1].numa_node == 1);
+
+    // 绑定标记 is_primary == true，使 KvDeltaPlanner 向 Worker 下发 HostDRAM PageId 增量。
+    CHECK(built.bindings.by_rank[0][0].tier == PoolTier::HostDRAM && built.bindings.by_rank[0][0].is_primary);
+    CHECK(built.bindings.by_rank[1][0].tier == PoolTier::HostDRAM && built.bindings.by_rank[1][0].is_primary);
+
+    // KVManager 分配、前缀命中与零升迁端到端验证。
+    KVManager kv(built.kv_layout);
+    const std::vector<PoolId> dp1_targets{mla_dp1, built.kv_layout.group_pools[1][1],
+                                          built.kv_layout.group_pools[2][0], built.kv_layout.group_pools[3][1]};
+    std::vector<std::int32_t> tok(32);
+    for (std::size_t i = 0; i < tok.size(); ++i) tok[i] = static_cast<std::int32_t>(i + 1);
+    (void)kv.exchange(std::array{KVManager::Request{.request_id = "r1", .token_ids = tok, .allowed_pools = dp1_targets}});
+    std::vector<std::shared_ptr<const MigrationLease>> migs;
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{.request_id = "r1", .begin = 0, .end = 32, .is_prefill = true}},
+                     dp1_targets, &migs)
+              .admitted == 1);
+    CHECK(migs.empty());
+    kv.confirm("r1", tok, true);
+    (void)kv.exchange({}, {}, std::array<std::string, 1>{"r1"});
+    CHECK(kv.exchange(std::array{KVManager::Request{.request_id = "r2", .token_ids = tok, .allowed_pools = dp1_targets}})
+              .grants[0]
+              .matched_tokens == 32);
+    CHECK(kv.prepare(std::array{KVManager::StepRequest{.request_id = "r2", .begin = 32, .end = 33, .is_prefill = false}},
+                     dp1_targets, &migs)
+              .admitted == 1);
+    CHECK(migs.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -442,5 +528,6 @@ int main() {
     shared_dram_region_planning_tp_shared_and_sharded();
     cross_dp_shard_size_global_pool_and_prefix_reuse();
     pcp_striped_full_kda_and_swa_layout();
+    hisparse_host_primary_per_dp_numa_and_prefix_reuse();
     return 0;
 }

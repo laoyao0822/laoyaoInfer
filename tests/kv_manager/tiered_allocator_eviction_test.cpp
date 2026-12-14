@@ -68,17 +68,48 @@ void kv_allocator_pool_tiers_and_validation() {
         (void)KVAllocator(std::span(sizes).first(2), bad);
     });
 
-    // 自动推断若将某个组只映射到 HostDRAM（无 DeviceHBM），构造阶段即应报错。
+    // 空池列表的组应在构造阶段拦截；仅含 HostDRAM 的组则作为 HiSparse 主池合法构建且跳过升迁。
     expect_throw([&] {
         KVManager bad_mgr({
             .page_size = 4,
-            .cache_namespace = "no-hbm-group",
+            .cache_namespace = "empty-group-pool",
             .groups = {CacheGroup::full(), CacheGroup::swa(8)},
-            .pool_sizes = {4, 4},
-            .pool_metas = {{.tier = PoolTier::DeviceHBM}, {.tier = PoolTier::HostDRAM}},
+            .pool_sizes = {4},
+            .group_pools = {{0}, {}},
+            .pool_metas = {{.tier = PoolTier::DeviceHBM}},
         });
         (void)bad_mgr;
     });
+    {
+        KVManager hisparse_mgr({
+            .page_size = 4,
+            .cache_namespace = "hisparse-host-primary",
+            .groups = {CacheGroup::full(), CacheGroup::full()},
+            .pool_sizes = {8, 8},
+            .group_pools = {{0}, {1}},
+            .pool_metas = {{.tier = PoolTier::HostDRAM}, {.tier = PoolTier::DeviceHBM}},
+        });
+        const std::vector<std::int32_t> tok{10, 11, 12, 13, 14, 15, 16, 17};
+        (void)hisparse_mgr.exchange(std::array{KVManager::Request{.request_id = "h1", .token_ids = tok}});
+        std::vector<std::shared_ptr<const MigrationLease>> migrations;
+        CHECK(hisparse_mgr
+                  .prepare(
+                      std::array{KVManager::StepRequest{.request_id = "h1", .begin = 0, .end = 8, .is_prefill = true}},
+                      {}, &migrations)
+                  .admitted == 1);
+        CHECK(migrations.empty());
+        hisparse_mgr.confirm("h1", tok, true);
+        (void)hisparse_mgr.exchange({}, {}, std::array<std::string, 1>{"h1"});
+        const auto ex = hisparse_mgr.exchange(std::array{KVManager::Request{.request_id = "h2", .token_ids = tok}});
+        CHECK(ex.grants[0].matched_tokens == 8);
+        CHECK(hisparse_mgr
+                  .prepare(
+                      std::array{KVManager::StepRequest{.request_id = "h2", .begin = 8, .end = 9, .is_prefill = false}},
+                      {}, &migrations)
+                  .admitted == 1);
+        // HostDRAM 主池命中前缀后绝不触发 HBM 升迁租约。
+        CHECK(migrations.empty());
+    }
     // 同一个缓存组内重复登记同一 PoolId 应在构造阶段拦截。
     expect_throw([&] {
         KVManager dup_pool_mgr({

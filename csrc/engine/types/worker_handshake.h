@@ -53,6 +53,7 @@ struct WorkerSpec {
     std::size_t page_size = 0;
     std::vector<CacheGroupSpec> groups = {};
     std::vector<LocalPoolSpec> pools = {};
+    std::int32_t numa_node = -1;  // GPU 本地 PCI NUMA 节点（<0 表示不强制 NUMA 绑定）。
 
     bool operator==(const WorkerSpec&) const = default;
 };
@@ -61,6 +62,7 @@ struct WorkerSpec {
 struct SharedRegionSpec {
     std::size_t region_id = 0;
     std::size_t num_bytes = 0;
+    std::int32_t numa_node = -1;
 
     bool operator==(const SharedRegionSpec&) const = default;
 };
@@ -94,7 +96,7 @@ struct RegisteredPoolInfo {
     std::uint64_t base_addr = 0;
     std::size_t num_layers = 0;
     std::size_t page_bytes_per_layer = 0;
-    std::size_t page_offset = 0;         // HBM = 1（0 号 padding 槽）；HostDRAM = 0。
+    std::size_t page_offset = 0;         // HBM 及 HostDRAM 主池 = 1（0 号 padding 槽）；L2 HostDRAM = 0。
     std::size_t layer_stride_bytes = 0;  // (num_blocks + page_offset) * page_bytes_per_layer。
     std::uint32_t device_id = 0;
     std::uint32_t rkey = 0;

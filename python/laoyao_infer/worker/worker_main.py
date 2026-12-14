@@ -35,6 +35,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--linear-state-memory-fraction", type=float, default=0.25)
     parser.add_argument("--dram-kv-gb", type=float, default=0.0)
     parser.add_argument("--dram-kv-blocks", type=int, default=0)
+    parser.add_argument("--enable-hisparse", action="store_true")
+    parser.add_argument("--hisparse-host-pool-gb", type=float, default=0.0)
+    parser.add_argument("--hisparse-hot-tokens-per-req", type=int, default=0)
     parser.add_argument("--profile-num-tokens", type=int, default=256)
     parser.add_argument("--enable-cuda-graph", action="store_true")
     parser.add_argument("--cuda-graph-capture-sizes", type=str, default=None)
@@ -100,6 +103,9 @@ def main(argv: list[str] | None = None) -> int:
             linear_state_memory_fraction=args.linear_state_memory_fraction,
             dram_kv_gb=args.dram_kv_gb,
             dram_kv_blocks=args.dram_kv_blocks,
+            enable_hisparse=args.enable_hisparse,
+            hisparse_host_pool_gb=args.hisparse_host_pool_gb,
+            hisparse_hot_tokens_per_req=args.hisparse_hot_tokens_per_req,
             profile_num_tokens=args.profile_num_tokens,
             enable_cuda_graph=args.enable_cuda_graph,
             cuda_graph_capture_sizes=cg_sizes,

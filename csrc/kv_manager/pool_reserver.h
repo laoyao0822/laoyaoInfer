@@ -22,6 +22,7 @@ public:
 
     [[nodiscard]] bool has_pools() const noexcept { return !pool_map_.empty(); }
     [[nodiscard]] bool is_striped(std::size_t group_id) const { return pool_map_.is_striped(group_id); }
+    [[nodiscard]] bool is_host_primary(std::size_t group_id) const { return pool_map_.is_host_primary(group_id); }
     // 条带组按 logical_idx % N 返回单池切片，常规组返回组内全部池。
     [[nodiscard]] std::span<const PoolId> slot_pools(std::size_t group_id, std::span<const PoolId> group_pools,
                                                      std::size_t logical_idx) const;

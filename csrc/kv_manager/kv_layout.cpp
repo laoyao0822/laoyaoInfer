@@ -39,9 +39,11 @@ KVPoolMap KVPoolMap::build(std::size_t group_count, std::size_t pool_count,
 
     map.pool_groups_.resize(pool_count);
     map.alloc_group_pools_.resize(group_count);
+    map.group_host_primary_.assign(group_count, false);
     for (std::size_t g = 0; g < group_pools.size(); ++g) {
         std::vector<PoolId> seen_in_group;
         seen_in_group.reserve(group_pools[g].size());
+        std::vector<PoolId> dram_in_group;
         for (const auto pool : group_pools[g]) {
             if (pool >= pool_count) throw std::out_of_range("KV pool id out of range");
             if (std::ranges::find(seen_in_group, pool) != seen_in_group.end()) {
@@ -54,10 +56,16 @@ KVPoolMap KVPoolMap::build(std::size_t group_count, std::size_t pool_count,
             const PoolTier tier = pool_metas.empty() ? PoolTier::DeviceHBM : pool_metas[pool].tier;
             if (tier == PoolTier::DeviceHBM) {
                 map.alloc_group_pools_[g].push_back(pool);
+            } else {
+                dram_in_group.push_back(pool);
             }
         }
         if (map.alloc_group_pools_[g].empty()) {
-            throw std::invalid_argument("cache group has no DeviceHBM pool configured");
+            if (dram_in_group.empty()) {
+                throw std::invalid_argument("cache group has no physical pool configured");
+            }
+            map.alloc_group_pools_[g] = std::move(dram_in_group);
+            map.group_host_primary_[g] = true;
         }
     }
     map.group_pools_ = std::move(group_pools);

@@ -45,6 +45,17 @@ inline void validate_runtime_topology(const ServerArgs& args) {
             throw std::invalid_argument("parallel.cp_size > 1 cannot be combined with enable_cuda_graph");
         }
     }
+    if (args.engine.enable_hisparse) {
+        if (args.role == InstanceRole::Prefill) {
+            throw std::invalid_argument("engine.enable_hisparse requires role=decode or role=hybrid");
+        }
+        if (args.parallel.cp_size > 1) {
+            throw std::invalid_argument("engine.enable_hisparse cannot be combined with parallel.cp_size > 1");
+        }
+        if (args.parallel.pp_size > 1) {
+            throw std::invalid_argument("engine.enable_hisparse requires parallel.pp_size == 1");
+        }
+    }
 }
 
 }  // namespace laoyao::infer

@@ -13,6 +13,9 @@ from typing import Optional
 import torch
 
 _DEFAULT_REGISTER_CHUNK_BYTES = 64 << 30  # 64 GiB per cudaHostRegister chunk
+_CUDA_HOST_REGISTER_MAPPED = 0x02
+_CU_POINTER_ATTRIBUTE_MEMORY_TYPE = 2
+_CU_MEMORYTYPE_HOST = 1
 
 
 @functools.cache
@@ -23,6 +26,45 @@ def _libc() -> ctypes.CDLL:
     lib.munlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     lib.munlock.restype = ctypes.c_int
     return lib
+
+
+@functools.cache
+def _libcuda() -> ctypes.CDLL:
+    lib = ctypes.CDLL("libcuda.so.1")
+    lib.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    lib.cuDeviceGet.restype = ctypes.c_int
+    lib.cuDeviceGetPCIBusId.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+    lib.cuDeviceGetPCIBusId.restype = ctypes.c_int
+    lib.cuMemHostGetDevicePointer_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p, ctypes.c_uint]
+    lib.cuMemHostGetDevicePointer_v2.restype = ctypes.c_int
+    lib.cuPointerGetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64]
+    lib.cuPointerGetAttribute.restype = ctypes.c_int
+    return lib
+
+
+def detect_gpu_numa_node(device: torch.device) -> int:
+    """Return the NUMA node closest to `device` via PCI Bus ID sysfs, or -1 if unavailable."""
+    if sys.platform != "linux" or device.type != "cuda":
+        return -1
+    torch.cuda.init()
+    dev_idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    lib = _libcuda()
+    cu_dev = ctypes.c_int(0)
+    if lib.cuDeviceGet(ctypes.byref(cu_dev), dev_idx) != 0:
+        return -1
+    buf = ctypes.create_string_buffer(32)
+    if lib.cuDeviceGetPCIBusId(buf, len(buf), cu_dev.value) != 0:
+        return -1
+    bdf = buf.value.decode("ascii", errors="ignore").strip().lower()
+    if not bdf:
+        return -1
+    numa_path = f"/sys/bus/pci/devices/{bdf}/numa_node"
+    try:
+        with open(numa_path, "r", encoding="ascii") as f:
+            node = int(f.read().strip())
+        return node if node >= 0 else -1
+    except OSError:
+        return -1
 
 
 def _detect_backing_page_size(fd: int) -> int:
@@ -70,6 +112,7 @@ class SharedPinnedBuffer:
         *,
         align_granularity: int = 1,
         register_cuda: bool = True,
+        mapped: bool = False,
         max_chunk_bytes: int = _DEFAULT_REGISTER_CHUNK_BYTES,
     ) -> None:
         if fd < 0:
@@ -84,6 +127,7 @@ class SharedPinnedBuffer:
         self._mapped_bytes = num_bytes
         self._mm: Optional[mmap.mmap] = None
         self._base_ptr = 0
+        self._mapped = False
         self._registered_ranges: list[tuple[int, int]] = []
         self._mlocked = False
         self._tensor: Optional[torch.Tensor] = None
@@ -115,6 +159,8 @@ class SharedPinnedBuffer:
 
             if register_cuda:
                 cudart = torch.cuda.cudart()
+                reg_flags = _CUDA_HOST_REGISTER_MAPPED if mapped else 0
+                libcuda = _libcuda() if mapped else None
                 for addr, size in _compute_register_ranges(
                     self._base_ptr,
                     self._mapped_bytes,
@@ -122,12 +168,32 @@ class SharedPinnedBuffer:
                     max_chunk_bytes,
                     page_size=self._backing_page_size,
                 ):
-                    err = int(cudart.cudaHostRegister(addr, size, 0))
+                    err = int(cudart.cudaHostRegister(addr, size, reg_flags))
                     if err != 0:
                         raise RuntimeError(
-                            f"cudaHostRegister failed at 0x{addr:x} ({size} bytes): cudaError={err}"
+                            f"cudaHostRegister(flags=0x{reg_flags:x}) failed at 0x{addr:x} ({size} bytes): cudaError={err}"
                         )
                     self._registered_ranges.append((addr, size))
+                    if libcuda is not None:
+                        dptr = ctypes.c_uint64(0)
+                        err_dptr = int(libcuda.cuMemHostGetDevicePointer_v2(ctypes.byref(dptr), ctypes.c_void_p(addr), 0))
+                        if err_dptr != 0 or dptr.value != addr:
+                            raise RuntimeError(
+                                f"UVA host-to-device mapping failed at 0x{addr:x}: err={err_dptr}, dptr=0x{dptr.value:x}"
+                            )
+                        mtype = ctypes.c_uint(0)
+                        err_attr = int(
+                            libcuda.cuPointerGetAttribute(
+                                ctypes.byref(mtype), _CU_POINTER_ATTRIBUTE_MEMORY_TYPE, ctypes.c_uint64(dptr.value)
+                            )
+                        )
+                        if err_attr != 0 or mtype.value != _CU_MEMORYTYPE_HOST:
+                            raise RuntimeError(
+                                f"UVA pointer attribute verification failed at 0x{addr:x}: "
+                                f"err={err_attr}, memory_type={mtype.value}"
+                            )
+                if mapped:
+                    self._mapped = True
 
                 # HugeTLB 页在 Linux 内核中天然不可换出，仅 4 KiB 常规页需要额外 mlock 防换出。
                 if not is_hugetlb:
@@ -152,6 +218,10 @@ class SharedPinnedBuffer:
         if self._mm is None:
             raise RuntimeError("SharedPinnedBuffer has been closed")
         return self._base_ptr
+
+    @property
+    def is_mapped(self) -> bool:
+        return self._mapped and self._base_ptr != 0
 
     @property
     def num_bytes(self) -> int:
@@ -196,6 +266,7 @@ class SharedPinnedBuffer:
             self._mm.close()
             self._mm = None
             self._base_ptr = 0
+            self._mapped = False
 
         if self._fd >= 0:
             os.close(self._fd)

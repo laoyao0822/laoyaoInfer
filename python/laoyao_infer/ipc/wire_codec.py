@@ -73,6 +73,7 @@ class WorkerSpec:
     page_size: int = 0
     groups: list[CacheGroupSpec] = field(default_factory=list)
     pools: list[LocalPoolSpec] = field(default_factory=list)
+    numa_node: int = -1
 
 
 @dataclass
@@ -269,6 +270,9 @@ class _Writer:
     def u32(self, v: int) -> None:
         self._chunks.append(struct.pack("<I", v))
 
+    def i32(self, v: int) -> None:
+        self._chunks.append(struct.pack("<i", v))
+
     def u64(self, v: int) -> None:
         self._chunks.append(struct.pack("<Q", v))
 
@@ -425,6 +429,7 @@ def encode_worker_spec(spec: WorkerSpec) -> bytes:
         w.flag(p.tp_shared)
         w.u64(p.bytes_per_block)
         w.u32(p.shard_size)
+    w.i32(spec.numa_node)
     return w.finish()
 
 

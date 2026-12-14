@@ -150,7 +150,7 @@ std::vector<GroupSlotDelta> KvDeltaPlanner::diff(std::size_t rank, const std::st
     deltas.reserve(rank_bindings.size());
     for (std::size_t b = 0; b < rank_bindings.size(); ++b) {
         const auto& binding = rank_bindings[b];
-        if (binding.tier != PoolTier::DeviceHBM) continue;
+        if (!binding.is_primary) continue;
         if (auto delta = diff_group(binding, kv.groups.at(binding.global_group_id), next_cursors[b], is_new, step_begin,
                                     step_end)) {
             deltas.push_back(std::move(*delta));

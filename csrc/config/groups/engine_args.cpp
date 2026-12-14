@@ -32,6 +32,9 @@ void register_engine_args(Options& options, EngineArgs& args) {
     options.add_arg("engine", "dram_kv_gb", args.dram_kv_gb);
     options.add_arg("engine", "dram_kv_blocks", args.dram_kv_blocks);
     options.add_arg("engine", "dram_kv_hugepage_size", args.dram_kv_hugepage_size);
+    options.add_arg("engine", "enable_hisparse", args.enable_hisparse);
+    options.add_arg("engine", "hisparse_host_pool_gb", args.hisparse_host_pool_gb);
+    options.add_arg("engine", "hisparse_hot_tokens_per_req", args.hisparse_hot_tokens_per_req);
     options.add_arg("engine", "enable_cuda_graph", args.enable_cuda_graph);
     options.add_arg("engine", "cuda_graph_max_bs", args.cuda_graph_max_bs);
     options.add_arg("engine", "cuda_graph_capture_sizes", args.cuda_graph_capture_sizes);

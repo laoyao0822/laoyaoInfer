@@ -130,4 +130,4 @@ flowchart TD
 
 ---
 
-返回 [Python GPU Worker 总览](gpu-worker.md) · [StepPlanPipeline](../engine/step-plan-pipeline.md) · [执行计划协议](../engine/execution-plan.md) · [KV Cache 总体设计](../kv_manager/kv-cache.md) · [跨实例 KV 传输](../kv_transfer/kv-transfer.md) · [KDA 独立 TP 并行](kda-over-ep.md)
+返回 [Python GPU Worker 总览](gpu-worker.md) · [HiSparse 分层稀疏 KV 卸载](hisparse.md) · [StepPlanPipeline](../engine/step-plan-pipeline.md) · [执行计划协议](../engine/execution-plan.md) · [KV Cache 总体设计](../kv_manager/kv-cache.md) · [跨实例 KV 传输](../kv_transfer/kv-transfer.md) · [KDA 独立 TP 并行](kda-over-ep.md)
