@@ -18,6 +18,11 @@ from laoyao_infer.attention.kda_attn import KdaAttention
 from laoyao_infer.attention.mla_dsa_attn import MlaDsaAttention
 from laoyao_infer.layers.latent_moe import DenseMLP, LatentMoE
 from laoyao_infer.layers.linear import ColumnParallelLinear, VocabParallelEmbedding
+from laoyao_infer.layers.mxfp8_proj import (
+    is_mxfp8_linear,
+    quantize_linear_to_mxfp8,
+    warmup_swizzle_mxfp8_scales,
+)
 from laoyao_infer.layers.norm import AttnResidual, RMSNorm
 from laoyao_infer.models.kimi_k3_vision import KimiK3VisionTower
 from laoyao_infer.worker.forward_context import get_forward_context
@@ -71,6 +76,7 @@ class KimiLinearDecoderLayer(nn.Module):
         mla_kv_format: KVCacheFormat = KVCacheFormat.BF16,
         index_kv_format: KVCacheFormat = KVCacheFormat.FP8_E4M3,
         kda_ssm_dtype: torch.dtype = torch.float32,
+        separate_dsa_g_proj: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -118,6 +124,7 @@ class KimiLinearDecoderLayer(nn.Module):
                 dsa_config=layer_dsa_cfg,
                 mla_kv_format=mla_kv_format,
                 index_kv_format=index_kv_format,
+                separate_g_proj=separate_dsa_g_proj,
             )
         else:
             raise ValueError(f"layer {layer_num_1based} is in neither kda_layers nor full_attn_layers")
@@ -204,41 +211,107 @@ class KimiLinearDecoderLayer(nn.Module):
         prev_aux_slot: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.self_attention_res is not None and self.mlp_res is not None
-        # 融合上一层残差 delta 加法、块边界快照（含 Layer 0 写入 bank[:, 0, :]）及 input_layernorm。
-        attn_in = self.self_attention_res(
-            prefix_sum,
-            bank,
-            self.input_layernorm.weight,
-            nvb=self.prev_valid_blocks,
-            write_prefix=self.is_block_write_layer,
-            delta=delta,
-        )
-        if aux_out is not None and prev_aux_slot is not None:
-            h_dim = prefix_sum.shape[1]
-            aux_out[:, prev_aux_slot * h_dim : (prev_aux_slot + 1) * h_dim].copy_(prefix_sum)
-
-        self._arm_shared_weight_prefetch()
-        attn_out = self.self_attn(attn_in, positions)
+        ctx = get_forward_context()
+        # 融合上一层残差 delta 加法、块边界快照（含 Layer 0 写入 bank[:, 0, :]）、input_layernorm 及可选 MXFP8 量化。
+        attn = self.self_attn
+        if isinstance(attn, KdaAttention) and is_mxfp8_linear(attn.in_proj):
+            kda_needs_ag = (ctx.cp_meta is not None) or attn.cross_dp
+            attn_mx, _ = self.self_attention_res.forward_mxfp8(
+                prefix_sum,
+                bank,
+                self.input_layernorm.weight,
+                nvb=self.prev_valid_blocks,
+                write_prefix=self.is_block_write_layer,
+                swizzled=not kda_needs_ag,
+                return_bf16=False,
+                delta=delta,
+            )
+            if aux_out is not None and prev_aux_slot is not None:
+                h_dim = prefix_sum.shape[1]
+                aux_out[:, prev_aux_slot * h_dim : (prev_aux_slot + 1) * h_dim].copy_(prefix_sum)
+            self._arm_shared_weight_prefetch()
+            attn_out = attn(attn_mx, positions)
+        elif isinstance(attn, MlaDsaAttention) and is_mxfp8_linear(attn.g_proj):
+            attn_mx, attn_bf16 = self.self_attention_res.forward_mxfp8(
+                prefix_sum,
+                bank,
+                self.input_layernorm.weight,
+                nvb=self.prev_valid_blocks,
+                write_prefix=self.is_block_write_layer,
+                swizzled=True,
+                return_bf16=True,
+                delta=delta,
+            )
+            assert attn_bf16 is not None
+            if aux_out is not None and prev_aux_slot is not None:
+                h_dim = prefix_sum.shape[1]
+                aux_out[:, prev_aux_slot * h_dim : (prev_aux_slot + 1) * h_dim].copy_(prefix_sum)
+            self._arm_shared_weight_prefetch()
+            attn_out = attn(attn_bf16, positions, prequant_mxfp8=attn_mx)
+        else:
+            attn_in = self.self_attention_res(
+                prefix_sum,
+                bank,
+                self.input_layernorm.weight,
+                nvb=self.prev_valid_blocks,
+                write_prefix=self.is_block_write_layer,
+                delta=delta,
+            )
+            if aux_out is not None and prev_aux_slot is not None:
+                h_dim = prefix_sum.shape[1]
+                aux_out[:, prev_aux_slot * h_dim : (prev_aux_slot + 1) * h_dim].copy_(prefix_sum)
+            self._arm_shared_weight_prefetch()
+            attn_out = attn(attn_in, positions)
 
         if self.is_block_write_layer:
             prefix_sum = attn_out
-            mlp_in = self.mlp_res(
+            mlp_nvb = self.prev_valid_blocks + 1
+            mlp_delta: Optional[torch.Tensor] = None
+        else:
+            mlp_nvb = self.prev_valid_blocks
+            mlp_delta = attn_out
+
+        mlp = self.mlp
+        if isinstance(mlp, LatentMoE) and is_mxfp8_linear(mlp.routed_expert_down_proj):
+            needs_se_ag = (
+                mlp.shard_shared_over_ep
+                and mlp.shared_experts is not None
+                and is_mxfp8_linear(mlp.shared_experts.gate_up_proj)
+            )
+            mlp_mx, mlp_bf16 = self.mlp_res.forward_mxfp8(
                 prefix_sum,
                 bank,
                 self.post_attention_layernorm.weight,
-                nvb=self.prev_valid_blocks + 1,
+                nvb=mlp_nvb,
                 write_prefix=False,
+                swizzled=not needs_se_ag,
+                return_bf16=True,
+                delta=mlp_delta,
             )
+            assert mlp_bf16 is not None
+            mlp_out = mlp(mlp_bf16, prequant_mxfp8=mlp_mx)
+        elif isinstance(mlp, DenseMLP) and is_mxfp8_linear(mlp.gate_up_proj):
+            mlp_mx, _ = self.mlp_res.forward_mxfp8(
+                prefix_sum,
+                bank,
+                self.post_attention_layernorm.weight,
+                nvb=mlp_nvb,
+                write_prefix=False,
+                swizzled=True,
+                return_bf16=False,
+                delta=mlp_delta,
+            )
+            mlp_out = mlp(mlp_mx)
         else:
             mlp_in = self.mlp_res(
                 prefix_sum,
                 bank,
                 self.post_attention_layernorm.weight,
-                nvb=self.prev_valid_blocks,
+                nvb=mlp_nvb,
                 write_prefix=False,
-                delta=attn_out,
+                delta=mlp_delta,
             )
-        mlp_out = self.mlp(mlp_in)
+            mlp_out = mlp(mlp_in)
         return mlp_out, prefix_sum
 
     def forward_standard(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
@@ -259,6 +332,7 @@ class KimiLinearForCausalLM(nn.Module):
         cache_dtypes: Optional[CacheDtypeConfig] = None,
         *,
         load_vision: bool = True,
+        proj_fp8: str = "none",
     ) -> None:
         super().__init__()
         self.config = config
@@ -286,6 +360,7 @@ class KimiLinearForCausalLM(nn.Module):
                     mla_kv_format=mla_fmt,
                     index_kv_format=idx_fmt,
                     kda_ssm_dtype=kda_ssm_dt,
+                    separate_dsa_g_proj=(proj_fp8 == "mxfp8"),
                 )
                 for i in range(num_layers)
             ]
@@ -316,6 +391,38 @@ class KimiLinearForCausalLM(nn.Module):
 
     def set_aux_hidden_layer_ids(self, layer_ids: Sequence[int]) -> None:
         self._aux_layer_slot = {int(lid): slot for slot, lid in enumerate(layer_ids)}
+
+    def quantize_projections_mxfp8(self, *, quantize_shared_experts: bool = True) -> int:
+        """Convert high-ROI Kimi-K3.1 dense projections to SM100/SM103 MXFP8 in-place after weight load."""
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability(self.device)[0] < 10:
+            raise RuntimeError("proj_fp8='mxfp8' requires Blackwell SM100+ GPU")
+        freed_bytes = 0
+        k_dims: set[int] = {self.hidden_size}
+        for layer in self.layers:
+            assert isinstance(layer, KimiLinearDecoderLayer)
+            attn = layer.self_attn
+            if isinstance(attn, KdaAttention):
+                freed_bytes += quantize_linear_to_mxfp8(attn.in_proj)
+                freed_bytes += quantize_linear_to_mxfp8(attn.o_proj)
+                k_dims.add(attn.local_d_proj)
+            elif isinstance(attn, MlaDsaAttention):
+                if attn.g_proj is not None:
+                    freed_bytes += quantize_linear_to_mxfp8(attn.g_proj)
+                freed_bytes += quantize_linear_to_mxfp8(attn.o_proj)
+
+            mlp = layer.mlp
+            if isinstance(mlp, LatentMoE):
+                freed_bytes += quantize_linear_to_mxfp8(mlp.routed_expert_down_proj)
+                freed_bytes += quantize_linear_to_mxfp8(mlp.routed_expert_up_proj)
+                if quantize_shared_experts and mlp.shared_experts is not None:
+                    freed_bytes += quantize_linear_to_mxfp8(mlp.shared_experts.gate_up_proj)
+                    freed_bytes += quantize_linear_to_mxfp8(mlp.shared_experts.down_proj)
+            elif isinstance(mlp, DenseMLP):
+                freed_bytes += quantize_linear_to_mxfp8(mlp.gate_up_proj)
+                freed_bytes += quantize_linear_to_mxfp8(mlp.down_proj)
+        warmup_swizzle_mxfp8_scales(self.device, tuple(sorted(k_dims)))
+        torch.cuda.empty_cache()
+        return freed_bytes
 
     def should_load_weight(self, name: str) -> bool:
         """Skip vision weights on decode/text-only instances and non-local EP experts before reading shards."""
@@ -463,8 +570,11 @@ class KimiLinearForCausalLM(nn.Module):
         elif suffix == "kv_b_proj.weight":
             attn.load_kv_b_weight(tensor)
         elif suffix == "g_proj.weight":
-            assert attn.g_proj_idx is not None
-            attn.in_proj.load_sub_weight(attn.g_proj_idx, tensor)
+            if attn.g_proj is not None:
+                attn.g_proj.load_weight(tensor)
+            else:
+                assert attn.g_proj_idx is not None
+                attn.in_proj.load_sub_weight(attn.g_proj_idx, tensor)
         elif suffix == "o_proj.weight":
             attn.o_proj.load_weight(tensor)
         elif suffix == "indexer.wq_b.weight":

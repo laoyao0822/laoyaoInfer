@@ -12,6 +12,7 @@ import torch.nn as nn
 
 from laoyao_infer.ipc.wire_codec import CacheGroupSpec, FullSlotDelta, GroupSlotDelta, LinearStateDelta, SwaSlotDelta
 from laoyao_infer.kv_pool.pool_store import GroupPoolSpec, PhysicalKVPool
+from laoyao_infer.worker.async_h2d import PagedH2DStagingRing
 
 if TYPE_CHECKING:
     from laoyao_infer.worker.forward_context import StepBatch
@@ -175,6 +176,13 @@ class PagedBlockTable:
         self.table = torch.zeros((max_reqs + 1, self.max_blocks_per_req), dtype=torch.int32, device=device)
         self._req_base = [0] * (max_reqs + 1)
         self._req_num_blocks = [0] * (max_reqs + 1)
+        self._h2d = PagedH2DStagingRing(device)
+
+    def _scatter_entries(self, flat_indices: list[int], vals: list[int]) -> None:
+        if not vals:
+            return
+        idx_t, val_t = self._h2d.upload_idx_val(flat_indices, vals)
+        self.table.view(-1).scatter_(0, idx_t, val_t)
 
     def free_slots(self, freed_slots: list[int]) -> None:
         if not freed_slots:
@@ -182,15 +190,15 @@ class PagedBlockTable:
         for s in freed_slots:
             self._req_base[s] = 0
             self._req_num_blocks[s] = 0
-        idx = torch.tensor(freed_slots, dtype=torch.long, device=self.table.device)
+        idx = self._h2d.upload_1d(freed_slots, torch.long)
         self.table.index_fill_(0, idx, 0)
 
     def apply_full_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
         if not deltas:
             return
-        rows: list[int] = []
-        cols: list[int] = []
+        flat_indices: list[int] = []
         vals: list[int] = []
+        stride = self.max_blocks_per_req
         for req_slot, is_new, delta in deltas:
             if not isinstance(delta.payload, FullSlotDelta):
                 raise TypeError(f"expected FullSlotDelta, got {type(delta.payload).__name__}")
@@ -199,57 +207,47 @@ class PagedBlockTable:
                 self._req_num_blocks[req_slot] = 0
             start = self._req_num_blocks[req_slot]
             pages = delta.payload.appended_pages
-            if start + len(pages) > self.max_blocks_per_req:
-                raise ValueError(f"request slot {req_slot} exceeded max_blocks_per_req ({self.max_blocks_per_req})")
+            if start + len(pages) > stride:
+                raise ValueError(f"request slot {req_slot} exceeded max_blocks_per_req ({stride})")
+            row_base = req_slot * stride + start
             for offset, page_id in enumerate(pages):
-                rows.append(req_slot)
-                cols.append(start + offset)
+                flat_indices.append(row_base + offset)
                 vals.append(page_id + 1)  # 0 号物理块保留作 padding sink
             self._req_num_blocks[req_slot] = start + len(pages)
 
-        if vals:
-            dev = self.table.device
-            r_t = torch.tensor(rows, dtype=torch.long, device=dev)
-            c_t = torch.tensor(cols, dtype=torch.long, device=dev)
-            v_t = torch.tensor(vals, dtype=torch.int32, device=dev)
-            self.table[r_t, c_t] = v_t
+        self._scatter_entries(flat_indices, vals)
 
     def apply_swa_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
         if not deltas:
             return
-        rows: list[int] = []
-        cols: list[int] = []
+        flat_indices: list[int] = []
         vals: list[int] = []
+        stride = self.max_blocks_per_req
         for req_slot, is_new, delta in deltas:
             if not isinstance(delta.payload, SwaSlotDelta):
                 raise TypeError(f"expected SwaSlotDelta, got {type(delta.payload).__name__}")
             new_base = delta.payload.slot_base
             pages = delta.payload.appended_pages
+            row_off = req_slot * stride
             if is_new:
                 start = new_base
             else:
                 old_base = self._req_base[req_slot]
                 if new_base > old_base:
-                    for col in range(old_base, min(new_base, self.max_blocks_per_req)):
-                        rows.append(req_slot)
-                        cols.append(col)
+                    for col in range(old_base, min(new_base, stride)):
+                        flat_indices.append(row_off + col)
                         vals.append(0)
                 start = max(new_base, self._req_num_blocks[req_slot])
-            if start + len(pages) > self.max_blocks_per_req:
-                raise ValueError(f"request slot {req_slot} exceeded max_blocks_per_req ({self.max_blocks_per_req})")
+            if start + len(pages) > stride:
+                raise ValueError(f"request slot {req_slot} exceeded max_blocks_per_req ({stride})")
+            row_base = row_off + start
             for offset, page_id in enumerate(pages):
-                rows.append(req_slot)
-                cols.append(start + offset)
+                flat_indices.append(row_base + offset)
                 vals.append(page_id + 1)
             self._req_base[req_slot] = new_base
             self._req_num_blocks[req_slot] = start + len(pages)
 
-        if vals:
-            dev = self.table.device
-            r_t = torch.tensor(rows, dtype=torch.long, device=dev)
-            c_t = torch.tensor(cols, dtype=torch.long, device=dev)
-            v_t = torch.tensor(vals, dtype=torch.int32, device=dev)
-            self.table[r_t, c_t] = v_t
+        self._scatter_entries(flat_indices, vals)
 
     def compute_block_offsets(self, batch: StepBatch) -> tuple[torch.Tensor, torch.Tensor]:
         q_lens = batch.cu_seqlens_q[1:] - batch.cu_seqlens_q[:-1]
@@ -313,6 +311,7 @@ class LinearStateTableMixin:
         self._checkpoint_pos_cpu: list[int] = [0] * (max_reqs + 1)
         self._pending_restore_slots: set[int] = set()
         self._active_ckpt_slots: set[int] = set()
+        self._state_h2d = PagedH2DStagingRing(device, initial_cap_bytes=16384)
 
     def step_checkpoint_pos(self, req_slot: int, begin: int, end: int) -> int:
         """Return this step's in-chunk KDA checkpoint position `(begin, end]`, or 0 if none."""
@@ -326,7 +325,7 @@ class LinearStateTableMixin:
             self._checkpoint_pos_cpu[s] = 0
             self._pending_restore_slots.discard(s)
             self._active_ckpt_slots.discard(s)
-        idx = torch.tensor(freed_slots, dtype=torch.long, device=self.working_slot.device)
+        idx = self._state_h2d.upload_1d(freed_slots, torch.long)
         self.working_slot.index_fill_(0, idx, 0)
         self.restore_from.index_fill_(0, idx, 0)
         self.checkpoint_pos.index_fill_(0, idx, 0)
@@ -385,19 +384,16 @@ class LinearStateTableMixin:
                 rest_vals.append(0)
                 self._pending_restore_slots.discard(req_slot)
 
-        dev = self.working_slot.device
         if work_rows:
-            self.working_slot[torch.tensor(work_rows, dtype=torch.long, device=dev)] = torch.tensor(
-                work_vals, dtype=torch.int32, device=dev
-            )
+            r_t, v_t = self._state_h2d.upload_idx_val(work_rows, work_vals)
+            self.working_slot.scatter_(0, r_t, v_t)
         if rest_rows:
-            self.restore_from[torch.tensor(rest_rows, dtype=torch.long, device=dev)] = torch.tensor(
-                rest_vals, dtype=torch.int32, device=dev
-            )
+            r_t, v_t = self._state_h2d.upload_idx_val(rest_rows, rest_vals)
+            self.restore_from.scatter_(0, r_t, v_t)
         if ckpt_rows:
-            r_t = torch.tensor(ckpt_rows, dtype=torch.long, device=dev)
-            self.checkpoint_pos[r_t] = torch.tensor(ckpt_pos_vals, dtype=torch.int32, device=dev)
-            self.checkpoint_slot[r_t] = torch.tensor(ckpt_slots, dtype=torch.int32, device=dev)
+            r_t, pos_t, slot_t = self._state_h2d.upload_idx_val2(ckpt_rows, ckpt_pos_vals, ckpt_slots)
+            self.checkpoint_pos.scatter_(0, r_t, pos_t)
+            self.checkpoint_slot.scatter_(0, r_t, slot_t)
 
     def _prefill_step_checkpoints(
         self,

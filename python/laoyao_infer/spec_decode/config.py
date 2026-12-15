@@ -43,6 +43,7 @@ class DSparkConfig:
     rope_theta: float
     max_position_embeddings: int
     block_size: int
+    num_speculative_tokens: int
     mask_token_id: int
     markov_rank: int
     sample_from_anchor: bool
@@ -80,9 +81,14 @@ def load_dspark_config(
             )
 
     block_size = int(raw.get("block_size", num_speculative_tokens))
-    if num_speculative_tokens <= 0 or num_speculative_tokens != block_size:
+    causal = not bool(raw.get("sliding_window_non_causal", False))
+    if num_speculative_tokens <= 0 or num_speculative_tokens > block_size:
         raise ValueError(
-            f"DSpark requires num_speculative_tokens ({num_speculative_tokens}) == block_size ({block_size})"
+            f"DSpark requires 1 <= num_speculative_tokens ({num_speculative_tokens}) <= block_size ({block_size})"
+        )
+    if not causal and num_speculative_tokens != block_size:
+        raise ValueError(
+            f"non-causal DSpark requires num_speculative_tokens ({num_speculative_tokens}) == block_size ({block_size})"
         )
 
     sample_from_anchor = bool(raw.get("sample_from_anchor", True))
@@ -126,11 +132,12 @@ def load_dspark_config(
         vocab_size=vocab_size,
         draft_vocab_size=draft_vocab_size,
         sliding_window=sliding_window,
-        causal=not bool(raw.get("sliding_window_non_causal", False)),
+        causal=causal,
         rms_norm_eps=float(tlc.get("rms_norm_eps", 1e-5)),
         rope_theta=rope_theta,
         max_position_embeddings=int(tlc.get("max_position_embeddings", 131072)),
         block_size=block_size,
+        num_speculative_tokens=num_speculative_tokens,
         mask_token_id=int(raw["mask_token_id"]),
         markov_rank=markov_rank,
         sample_from_anchor=sample_from_anchor,

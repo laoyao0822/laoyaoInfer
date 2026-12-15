@@ -5,17 +5,21 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from typing import Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import laoyao_ops
 import torch
 import torch.distributed as dist
 
+if TYPE_CHECKING:
+    from laoyao_infer.layers.mxfp8_proj import Mxfp8Activation
+
 LAMPORT_DATA_STAGE_BYTES = 64 * 1024 * 1024
 LAMPORT_GEMM_RS_STAGE_BYTES = 32 * 1024 * 1024
 LAMPORT_META_STAGE_BYTES = 64 * 1024
 
-DP_KDA_GEMM_RS_MIN_M = 512
+DP_KDA_GEMM_RS_MIN_M = 256
+DP_KDA_MXFP8_GEMM_RS_MIN_M = 192
 PCP_KDA_GEMM_RS_MIN_M = 128
 DP_SHARED_GEMM_RS_MIN_M = 128
 DP_SHARED_GEMM_RS_MAX_CTAS = 112
@@ -75,6 +79,34 @@ class PingPongMcBuffer:
         self._idx = i ^ 1
         return self._slots[i][:nbytes].view(dtype).view(shape), self._mc_ptrs[i]
 
+    @staticmethod
+    def mxfp8_slot_layout(rows: int, k: int, *, swizzled: bool = True) -> tuple[int, int, tuple[int, int], int]:
+        """Return `(q_bytes, sf_off, sf_shape, total_bytes)` for a 256B-aligned packed MXFP8 MC slot."""
+        q_bytes = rows * k
+        sf_off = (q_bytes + 255) & ~255
+        if swizzled:
+            sf_shape = (((rows + 127) // 128) * 128, (((k // 32) + 3) // 4) * 4)
+        else:
+            sf_shape = (rows, k // 32)
+        return q_bytes, sf_off, sf_shape, sf_off + sf_shape[0] * sf_shape[1]
+
+    def next_mxfp8_slot(
+        self, rows: int, k: int, *, swizzled: bool = True
+    ) -> tuple[torch.Tensor, int, torch.Tensor, int]:
+        """Advance ping-pong slot and pack `(out_q, out_q_mc_ptr, out_sf, out_sf_mc_ptr)` with 256B alignment."""
+        q_bytes, sf_off, sf_shape, total_bytes = self.mxfp8_slot_layout(rows, k, swizzled=swizzled)
+        if total_bytes > self.slot_bytes:
+            raise ValueError(
+                f"PingPongMcBuffer MXFP8 slot needs {total_bytes}B > slot_bytes {self.slot_bytes}B"
+            )
+        i = self._idx
+        self._idx = i ^ 1
+        raw = self._slots[i]
+        mc = self._mc_ptrs[i]
+        out_q = raw[:q_bytes].view(torch.float8_e4m3fn).view(rows, k)
+        out_sf = raw[sf_off:total_bytes].view(sf_shape)
+        return out_q, mc, out_sf, mc + sf_off
+
 
 @dataclass(frozen=True)
 class LamportCommChannel:
@@ -122,6 +154,15 @@ def create_lamport_comm_channel(
         if (need_gemm_rs and data.use_multicast)
         else None
     )
+    if gemm_rs is not None:
+        # 预热 BF16 / MXFP8 GEMM-RS AOT 句柄与本卡状态，避免首次 CUDA Graph 捕获期间触发延迟初始化。
+        dev_idx = device.index if device.index is not None else 0
+        from laoyao_ops.api._gemm_rs import _get_aot_fn as _get_bf16_rs_aot, _get_local_state
+        from laoyao_ops.api._mxfp8_gemm_rs import _get_aot_fn as _get_mx_rs_aot
+
+        _get_local_state(gemm_rs)
+        _get_bf16_rs_aot(dev_idx)
+        _get_mx_rs_aot(dev_idx)
     meta = (
         laoyao_ops.create_lamport_comm_buffer(group, stage_bytes=meta_stage_bytes, device=device)
         if need_meta
@@ -320,11 +361,54 @@ class ParallelState:
             max_ctas=max_ctas,
         )
 
+    @staticmethod
+    def _lamport_ag_mxfp8(
+        x_q: torch.Tensor,
+        x_sf: torch.Tensor,
+        comm_buf: Any,
+        group_size: int,
+        name: str,
+        *,
+        swizzled: bool = True,
+        max_ctas: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if group_size == 1:
+            return x_q, x_sf
+        if comm_buf is None:
+            raise RuntimeError(f"{name} requires a bound LamportCommBuffer on ParallelState")
+        return laoyao_ops.lamport_all_gather_mxfp8(
+            x_q.contiguous(), x_sf.contiguous(), comm_buf, swizzled=swizzled, max_ctas=max_ctas
+        )
+
+    def ep_all_gather_mxfp8(
+        self,
+        x_q: torch.Tensor,
+        x_sf: torch.Tensor,
+        *,
+        swizzled: bool = True,
+        max_ctas: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._lamport_ag_mxfp8(
+            x_q, x_sf, self.ep_comm_buf, self.ep_size, "ep_all_gather_mxfp8", swizzled=swizzled, max_ctas=max_ctas
+        )
+
     def ep_reduce_scatter(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
         return self._lamport_op(laoyao_ops.lamport_reduce_scatter, tensor, self.ep_comm_buf, self.ep_size, "ep_reduce_scatter", out=out)
 
     def kda_all_gather(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
         return self._lamport_op(laoyao_ops.lamport_all_gather, tensor, self.kda_comm_buf, self.kda_tp_size, "kda_all_gather", out=out)
+
+    def kda_all_gather_mxfp8(
+        self,
+        x_q: torch.Tensor,
+        x_sf: torch.Tensor,
+        *,
+        swizzled: bool = True,
+        max_ctas: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._lamport_ag_mxfp8(
+            x_q, x_sf, self.kda_comm_buf, self.kda_tp_size, "kda_all_gather_mxfp8", swizzled=swizzled, max_ctas=max_ctas
+        )
 
     def kda_reduce_scatter(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
         return self._lamport_op(laoyao_ops.lamport_reduce_scatter, tensor, self.kda_comm_buf, self.kda_tp_size, "kda_reduce_scatter", out=out)
@@ -346,25 +430,31 @@ class ParallelState:
             return False
         rs_buf = channel.gemm_rs_buf
         w = proj.weight
-        return (
+        if not (
             group_size > 1
             and getattr(proj, "bias", None) is None
             and not getattr(proj, "reduce_results", False)
-            and dtype == torch.bfloat16
-            and w.dtype == torch.bfloat16
             and m_total >= min_m
             and (m_total % group_size) == 0
-            and k_dim >= 16
-            and (k_dim % 16) == 0
             and w.shape[0] >= 16
             and (w.shape[0] % 16) == 0
             and 2 * rs_buf.stage_bytes >= group_size * (((w.shape[0] * 2 + 255) // 256) * 256)
-        )
+        ):
+            return False
+        if dtype == torch.float8_e4m3fn:
+            return (
+                w.dtype == torch.float8_e4m3fn
+                and hasattr(proj, "weight_scale")
+                and getattr(proj, "_mxfp8_orig_n", w.shape[0]) == w.shape[0]
+                and k_dim >= 32
+                and (k_dim % 32) == 0
+            )
+        return dtype == torch.bfloat16 and w.dtype == torch.bfloat16 and k_dim >= 16 and (k_dim % 16) == 0
 
     @classmethod
     def _linear_reduce_scatter(
         cls,
-        a: torch.Tensor,
+        a: Union[torch.Tensor, Mxfp8Activation],
         proj: Any,
         channel: Optional[LamportCommChannel],
         group_size: int,
@@ -374,7 +464,15 @@ class ParallelState:
         max_ctas: Optional[int] = None,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Execute `proj(a)` followed by ReduceScatter(SUM); fuses via dedicated `gemm_reduce_scatter` when `M >= min_m`."""
+        """Execute `proj(a)` + ReduceScatter(SUM); fuses via BF16 or MXFP8 `gemm_reduce_scatter` when `M >= min_m`."""
+        if not isinstance(a, torch.Tensor):
+            a_q, a_sf = a.ensure_swizzled()
+            if cls._can_gemm_rs(a_q.shape[0], a_q.shape[1], a_q.dtype, proj, channel, group_size, min_m):
+                assert channel is not None
+                return laoyao_ops.mxfp8_gemm_reduce_scatter(
+                    a_q.contiguous(), a_sf, proj.weight, proj.weight_scale, channel.gemm_rs_buf, out=out, max_ctas=max_ctas
+                )
+            return rs_fn(proj(a), out=out)
         if a.ndim == 2 and cls._can_gemm_rs(a.shape[0], a.shape[1], a.dtype, proj, channel, group_size, min_m):
             assert channel is not None
             return laoyao_ops.gemm_reduce_scatter(
@@ -395,7 +493,7 @@ class ParallelState:
 
     def ep_linear_reduce_scatter(
         self,
-        a: torch.Tensor,
+        a: Union[torch.Tensor, Mxfp8Activation],
         proj: Any,
         *,
         min_m: int = DP_SHARED_GEMM_RS_MIN_M,
@@ -408,27 +506,32 @@ class ParallelState:
 
     def kda_linear_reduce_scatter(
         self,
-        a: torch.Tensor,
+        a: Union[torch.Tensor, Mxfp8Activation],
         proj: Any,
         *,
-        min_m: int = DP_KDA_GEMM_RS_MIN_M,
+        min_m: Optional[int] = None,
         max_ctas: Optional[int] = None,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        eff_min_m = (
+            min_m
+            if min_m is not None
+            else (DP_KDA_MXFP8_GEMM_RS_MIN_M if proj.weight.dtype == torch.float8_e4m3fn else DP_KDA_GEMM_RS_MIN_M)
+        )
         return self._linear_reduce_scatter(
             a,
             proj,
             self.kda_comm_channel,
             self.kda_tp_size,
             self.kda_reduce_scatter,
-            min_m=min_m,
+            min_m=eff_min_m,
             max_ctas=max_ctas,
             out=out,
         )
 
     def cp_linear_reduce_scatter(
         self,
-        a: torch.Tensor,
+        a: Union[torch.Tensor, Mxfp8Activation],
         proj: Any,
         *,
         min_m: int = PCP_KDA_GEMM_RS_MIN_M,
@@ -544,6 +647,44 @@ class ParallelState:
         out_buf = torch.empty(out_shape, dtype=src.dtype, device=src.device) if out is None else out
         dist.all_gather_single(out_buf, src, group=self.cp_group)
         return out_buf
+
+    def cp_all_gather_mxfp8(
+        self,
+        x_q: torch.Tensor,
+        x_sf: torch.Tensor,
+        *,
+        swizzled: bool = True,
+        dst_row_indices: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Joint MXFP8 AllGather across CP ranks: prefers 1-pass NVSwitch MC ping-pong, else Lamport AG."""
+        if self.cp_size == 1:
+            if dst_row_indices is not None:
+                raise ValueError("cp_all_gather_mxfp8 dst_row_indices requires cp_size > 1")
+            return x_q, x_sf
+        if self.cp_comm_buf is None:
+            raise RuntimeError("cp_all_gather_mxfp8 requires a bound LamportCommBuffer on ParallelState")
+        q_c = x_q.contiguous()
+        sf_c = x_sf.contiguous()
+        rows = self.cp_size * q_c.shape[0]
+        k = q_c.shape[1]
+        if self.cp_mc_buf is not None and self.cp_comm_buf.use_multicast:
+            _, _, _, total_bytes = PingPongMcBuffer.mxfp8_slot_layout(rows, k, swizzled=swizzled)
+            if total_bytes <= self.cp_mc_buf.slot_bytes:
+                out_q, q_mc, out_sf, sf_mc = self.cp_mc_buf.next_mxfp8_slot(rows, k, swizzled=swizzled)
+                return laoyao_ops.lamport_all_gather_mxfp8(
+                    q_c,
+                    sf_c,
+                    self.cp_comm_buf,
+                    swizzled=swizzled,
+                    out_q=out_q,
+                    out_sf=out_sf,
+                    dst_row_indices=dst_row_indices,
+                    out_q_mc_ptr=q_mc,
+                    out_sf_mc_ptr=sf_mc,
+                )
+        return laoyao_ops.lamport_all_gather_mxfp8(
+            q_c, sf_c, self.cp_comm_buf, swizzled=swizzled, dst_row_indices=dst_row_indices
+        )
 
     def cp_reduce_scatter(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
         """ReduceScatter(SUM) along dim 0 across CP ranks: Lamport when 16B-aligned float, NCCL otherwise."""

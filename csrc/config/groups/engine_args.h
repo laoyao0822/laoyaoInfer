@@ -41,6 +41,7 @@ struct EngineArgs {
     std::string indexer_kv_dtype = "auto";                    // auto / fp8_e4m3 / mxfp4（DSA Indexer KV）。
     std::string linear_state_dtype = "auto";                  // auto / bf16 / fp32（KDA 等线性状态 ssm_state）。
     std::string draft_kv_cache_dtype = "auto";                // auto / bf16 / fp8_e4m3（Draft/MTP SWA KV）。
+    std::string proj_fp8 = "none";                            // none / mxfp8（Blackwell SM100+ 稠密投影在线 MXFP8 量化）。
     std::string speculative_model_path = {};                  // 留空关闭 MTP/投机解码；非空时加载指定 Draft 权重。
     std::size_t num_speculative_tokens = 0;                   // 0 表示关闭；开启时单步最大验证宽度为 1 + K。
     std::string speculative_rejection_method = "strict";      // strict（Leviathan 2023）| block（Sun 2024 联合前缀块验证）。
@@ -112,6 +113,9 @@ inline void validate_engine_args(const EngineArgs& args) {
     }
     if (args.draft_kv_cache_dtype != "auto" && !args.model_path.empty() && args.speculative_model_path.empty()) {
         throw std::invalid_argument("engine.speculative_model_path must be set when draft_kv_cache_dtype is not auto");
+    }
+    if (args.proj_fp8 != "none" && args.proj_fp8 != "mxfp8") {
+        throw std::invalid_argument("engine.proj_fp8 must be none or mxfp8");
     }
     if (args.speculative_rejection_method != "strict" && args.speculative_rejection_method != "block") {
         throw std::invalid_argument("engine.speculative_rejection_method must be strict or block");

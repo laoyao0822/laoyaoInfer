@@ -44,6 +44,7 @@ void register_engine_args(Options& options, EngineArgs& args) {
     options.add_arg("engine", "indexer_kv_dtype", args.indexer_kv_dtype);
     options.add_arg("engine", "linear_state_dtype", args.linear_state_dtype);
     options.add_arg("engine", "draft_kv_cache_dtype", args.draft_kv_cache_dtype);
+    options.add_arg("engine", "proj_fp8", args.proj_fp8);
     options.add_arg("engine", "speculative_model_path", args.speculative_model_path);
     options.add_arg("engine", "num_speculative_tokens", args.num_speculative_tokens);
     options.add_arg("engine", "speculative_rejection_method", args.speculative_rejection_method);

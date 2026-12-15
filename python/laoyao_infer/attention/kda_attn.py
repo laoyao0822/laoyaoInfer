@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Sequence, Union
 
 import laoyao_ops
 import torch
@@ -17,6 +17,12 @@ from laoyao_infer.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+)
+from laoyao_infer.layers.mxfp8_proj import (
+    Mxfp8Activation,
+    is_mxfp8_linear,
+    pad_mxfp8_rows,
+    swizzle_mxfp8_scales,
 )
 from laoyao_infer.layers.norm import FusedRMSNormGated
 from laoyao_infer.weights.weight_loader import copy_sharded_weight
@@ -40,6 +46,7 @@ class KdaMetadata:
     # 跨 DP KDA-TP（kda_tp_size > tp_size）在 Layer 0 一次性同步并供全 69 层复用的字段。
     local_q_lens_cpu: Optional[list[int]] = None
     local_restore_from: Optional[torch.Tensor] = None        # int32 [B], MTP verify COW 源槽
+    local_pending: Optional[torch.Tensor] = None             # int32 [B], Eager 跨 DP 延迟提交长度
     cg_local_meta: Optional[torch.Tensor] = None             # int32 [t_ep|bs, 4], Full CG 静态本地打包槽
     cg_token_indx: Optional[torch.Tensor] = None             # int32 [T_total], Full CG TP>1 MTP 静态映射
     cg_cu_seqlens_q: Optional[torch.Tensor] = None           # int32 [W*bs+1], Full CG TP>1 MTP 静态边界
@@ -191,11 +198,13 @@ class KdaAttention(AttentionLayerBase):
 
     def _attend_before_out_proj(
         self,
-        x_in: torch.Tensor,
+        x_in: Union[torch.Tensor, Mxfp8Activation],
         ctx: ForwardContext,
         backend: KdaBackend,
         meta: KdaMetadata,
-    ) -> torch.Tensor:
+        *,
+        o_proj_mxfp8_swizzled: Optional[bool] = None,
+    ) -> Union[torch.Tensor, Mxfp8Activation]:
         in_out = self.in_proj(x_in)
         d3 = 3 * self.local_d_proj
         d4 = 4 * self.local_d_proj
@@ -204,20 +213,56 @@ class KdaAttention(AttentionLayerBase):
         f_a = in_out[:, d4 : d4 + self.head_dim]
         raw_beta = in_out[:, d4 + self.head_dim : d4 + self.head_dim + self.local_num_heads]
         ctx.wait_layer_ready(self.local_group_id, self.local_layer_idx)
-        return backend.forward(qkv, raw_beta, f_a, o_gate, self, meta)
+        return backend.forward(
+            qkv, raw_beta, f_a, o_gate, self, meta, o_proj_mxfp8_swizzled=o_proj_mxfp8_swizzled
+        )
 
     def _project_and_attend(
         self,
-        x_in: torch.Tensor,
+        x_in: Union[torch.Tensor, Mxfp8Activation],
         ctx: ForwardContext,
         backend: KdaBackend,
         meta: KdaMetadata,
     ) -> torch.Tensor:
-        return self.o_proj(self._attend_before_out_proj(x_in, ctx, backend, meta))
+        o_mx = is_mxfp8_linear(self.o_proj)
+        return self.o_proj(
+            self._attend_before_out_proj(x_in, ctx, backend, meta, o_proj_mxfp8_swizzled=True if o_mx else None)
+        )
 
-    def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def _prepare_cross_dp_mxfp8_pad(
+        self,
+        hidden_states: Union[torch.Tensor, Mxfp8Activation],
+        lo: int,
+        hi: int,
+        valid_len: int,
+        t_ep: int,
+        tp_size: int,
+        dev: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if valid_len == 0:
+            return (
+                torch.zeros((t_ep, self.hidden_size), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn),
+                torch.zeros((t_ep, self.hidden_size // 32), dtype=torch.uint8, device=dev),
+            )
+        if isinstance(hidden_states, Mxfp8Activation):
+            assert not hidden_states.swizzled, "cross-DP KDA MXFP8 AllGather requires linear input scales"
+            local_q = hidden_states.q[lo:hi] if tp_size > 1 else hidden_states.q
+            local_sf = hidden_states.sf[lo:hi] if tp_size > 1 else hidden_states.sf
+            return pad_mxfp8_rows(local_q[:valid_len], local_sf[:valid_len], t_ep)
+        local_x = (hidden_states[lo:hi] if tp_size > 1 else hidden_states)[:valid_len]
+        q_v, sf_v = laoyao_ops.mxfp8_quant(local_x.contiguous(), swizzled=False)
+        return pad_mxfp8_rows(q_v, sf_v, t_ep)
+
+    def forward(
+        self,
+        hidden_states: Union[torch.Tensor, Mxfp8Activation],
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
         del positions
         ctx = get_forward_context()
+        in_mx = is_mxfp8_linear(self.in_proj)
+        o_mx = is_mxfp8_linear(self.o_proj)
+
         if ctx.cp_meta is not None:
             ps = get_parallel_state()
             if ps.kda_tp_size != ps.cp_size:
@@ -225,26 +270,41 @@ class KdaAttention(AttentionLayerBase):
                     f"PCP KdaAttention requires kda_tp_size ({ps.kda_tp_size}) == cp_size ({ps.cp_size})"
                 )
             pcp_layout = ctx.cp_meta
-            global_x = pcp_layout.gather_to_global(hidden_states)
+            if isinstance(hidden_states, Mxfp8Activation):
+                global_x: Union[torch.Tensor, Mxfp8Activation] = pcp_layout.gather_mxfp8_to_global(
+                    hidden_states.q, hidden_states.sf
+                )
+            elif in_mx:
+                lq, lsf = laoyao_ops.mxfp8_quant(hidden_states.contiguous(), swizzled=False)
+                global_x = pcp_layout.gather_mxfp8_to_global(lq, lsf)
+            else:
+                global_x = pcp_layout.gather_to_global(hidden_states)
             ctx.start_aux_prefetch()
             backend: KdaBackend = ctx.attn_backends[self.local_group_id]
             meta: KdaMetadata = ctx.attn_metadata[self.local_group_id]
-            attn_out = self._attend_before_out_proj(global_x, ctx, backend, meta)
+            attn_out = self._attend_before_out_proj(
+                global_x, ctx, backend, meta, o_proj_mxfp8_swizzled=False if o_mx else None
+            )
             # o_proj 无 bias 且逐行线性：先在 local_d_proj (1536) 维重排到 CP 打包序再投影+归约散播（大载荷自动融合 GEMM-RS）。
-            packed_in = pcp_layout.pack_to_cp(attn_out)
+            if isinstance(attn_out, Mxfp8Activation):
+                packed_in: Union[torch.Tensor, Mxfp8Activation] = pcp_layout.pack_mxfp8_to_cp(attn_out.q, attn_out.sf)
+            else:
+                packed_bf16 = pcp_layout.pack_to_cp(attn_out)
+                if o_mx:
+                    pq, psf = laoyao_ops.mxfp8_quant(packed_bf16.contiguous(), swizzled=True)
+                    packed_in = Mxfp8Activation(pq, psf, swizzled=True)
+                else:
+                    packed_in = packed_bf16
             ctx.wait_aux_prefetch()
             return ps.cp_linear_reduce_scatter(packed_in, self.o_proj)
 
         if not self.cross_dp:
             if ctx.is_profile:
+                n_tok = hidden_states.q.shape[0] if isinstance(hidden_states, Mxfp8Activation) else hidden_states.shape[0]
+                dev = hidden_states.q.device if isinstance(hidden_states, Mxfp8Activation) else hidden_states.device
+                out_dt = torch.bfloat16 if isinstance(hidden_states, Mxfp8Activation) else hidden_states.dtype
                 _ = self.in_proj(hidden_states)
-                return self.o_proj(
-                    torch.empty(
-                        (hidden_states.shape[0], self.local_d_proj),
-                        dtype=hidden_states.dtype,
-                        device=hidden_states.device,
-                    )
-                )
+                return self.o_proj(torch.empty((n_tok, self.local_d_proj), dtype=out_dt, device=dev))
             ctx.start_aux_prefetch()
             backend = ctx.attn_backends[self.local_group_id]
             meta = ctx.attn_metadata[self.local_group_id]
@@ -253,28 +313,48 @@ class KdaAttention(AttentionLayerBase):
         if ctx.ep_meta is None:
             raise RuntimeError("KdaAttention with kda_tp_size > tp_size requires ForwardContext.ep_meta")
         ps = get_parallel_state()
-        dev = hidden_states.device
-        t_dp = hidden_states.shape[0]
+        is_mx_in = isinstance(hidden_states, Mxfp8Activation)
+        dev = hidden_states.q.device if is_mx_in else hidden_states.device
+        t_dp = hidden_states.q.shape[0] if is_mx_in else hidden_states.shape[0]
         t_ep = ctx.ep_meta.padded_tokens
         chunk_len, lo, hi, valid_len, _ = ps.ep_token_slice(t_dp, t_ep, ctx.is_dummy, ctx.is_padding, dev)
-        local_x = hidden_states[lo:hi] if ps.tp_size > 1 else hidden_states
-        if valid_len == t_ep:
-            x_pad = local_x.contiguous()
-        else:
-            x_pad = torch.zeros((t_ep, self.hidden_size), dtype=hidden_states.dtype, device=dev)
-            if valid_len > 0:
-                x_pad[:valid_len].copy_(local_x)
 
-        gathered_x = ps.kda_all_gather(x_pad)
+        if is_mx_in or in_mx:
+            q_pad, sf_pad = self._prepare_cross_dp_mxfp8_pad(hidden_states, lo, hi, valid_len, t_ep, ps.tp_size, dev)
+            ag_swizzled = ctx.ep_meta.is_decode or ctx.is_profile
+            g_q, g_sf = ps.kda_all_gather_mxfp8(q_pad, sf_pad, swizzled=ag_swizzled)
+            gathered_x: Union[torch.Tensor, Mxfp8Activation] = Mxfp8Activation(g_q, g_sf, swizzled=ag_swizzled)
+            gathered_rows = g_q.shape[0]
+        else:
+            assert isinstance(hidden_states, torch.Tensor)
+            local_x = hidden_states[lo:hi] if ps.tp_size > 1 else hidden_states
+            if valid_len == t_ep:
+                x_pad = local_x.contiguous()
+            else:
+                x_pad = torch.zeros((t_ep, self.hidden_size), dtype=hidden_states.dtype, device=dev)
+                if valid_len > 0:
+                    x_pad[:valid_len].copy_(local_x)
+            gathered_x = ps.kda_all_gather(x_pad)
+            gathered_rows = gathered_x.shape[0]
+
         if ctx.is_profile:
             _ = self.in_proj(gathered_x)
-            out_ep = ps.kda_linear_reduce_scatter(
-                torch.empty((gathered_x.shape[0], self.local_d_proj), dtype=gathered_x.dtype, device=dev),
-                self.o_proj,
-            )
+            if o_mx:
+                prof_q = torch.empty((gathered_rows, self.local_d_proj), dtype=torch.uint8, device=dev).view(
+                    torch.float8_e4m3fn
+                )
+                prof_sf = torch.empty(
+                    (((gathered_rows + 127) // 128) * 128, (((self.local_d_proj // 32) + 3) // 4) * 4),
+                    dtype=torch.uint8,
+                    device=dev,
+                )
+                prof_o: Union[torch.Tensor, Mxfp8Activation] = Mxfp8Activation(prof_q, prof_sf, swizzled=True)
+            else:
+                prof_o = torch.empty((gathered_rows, self.local_d_proj), dtype=torch.bfloat16, device=dev)
+            out_ep = ps.kda_linear_reduce_scatter(prof_o, self.o_proj)
         else:
-            backend: KdaBackend = ctx.attn_backends[self.local_group_id]
-            meta: KdaMetadata = ctx.attn_metadata[self.local_group_id]
+            backend = ctx.attn_backends[self.local_group_id]
+            meta = ctx.attn_metadata[self.local_group_id]
             if self.local_layer_idx == 0:
                 backend.sync_cross_dp_metadata(meta, ctx, t_dp)
             ctx.start_aux_prefetch()
@@ -282,16 +362,41 @@ class KdaAttention(AttentionLayerBase):
             valid_rows = meta.prefill_valid_rows
             if valid_rows is not None and valid_rows.numel() == 0:
                 ctx.wait_aux_prefetch()
-                out_ep = ps.kda_reduce_scatter(torch.zeros_like(gathered_x))
+                out_ep = ps.kda_reduce_scatter(
+                    torch.zeros((gathered_rows, self.hidden_size), dtype=torch.bfloat16, device=dev)
+                )
             else:
                 if valid_rows is not None:
-                    attn_valid = self._attend_before_out_proj(gathered_x.index_select(0, valid_rows), ctx, backend, meta)
-                    attn_out = torch.zeros(
-                        (gathered_x.shape[0], self.local_d_proj), dtype=attn_valid.dtype, device=dev
+                    if isinstance(gathered_x, Mxfp8Activation):
+                        sel_q = gathered_x.q.view(torch.uint8).index_select(0, valid_rows).view(torch.float8_e4m3fn)
+                        sel_sf = swizzle_mxfp8_scales(gathered_x.sf.index_select(0, valid_rows))
+                        sel_in: Union[torch.Tensor, Mxfp8Activation] = Mxfp8Activation(sel_q, sel_sf, swizzled=True)
+                    else:
+                        sel_in = gathered_x.index_select(0, valid_rows)
+                    attn_valid = self._attend_before_out_proj(
+                        sel_in, ctx, backend, meta, o_proj_mxfp8_swizzled=False if o_mx else None
                     )
-                    attn_out.index_copy_(0, valid_rows, attn_valid)
+                    if isinstance(attn_valid, Mxfp8Activation):
+                        full_q = torch.zeros((gathered_rows, self.local_d_proj), dtype=torch.uint8, device=dev)
+                        full_q.index_copy_(0, valid_rows, attn_valid.q.view(torch.uint8))
+                        full_sf = torch.zeros((gathered_rows, self.local_d_proj // 32), dtype=torch.uint8, device=dev)
+                        full_sf.index_copy_(0, valid_rows, attn_valid.sf)
+                        attn_out: Union[torch.Tensor, Mxfp8Activation] = Mxfp8Activation(
+                            full_q.view(torch.float8_e4m3fn), swizzle_mxfp8_scales(full_sf), swizzled=True
+                        )
+                    else:
+                        full_bf16 = torch.zeros((gathered_rows, self.local_d_proj), dtype=attn_valid.dtype, device=dev)
+                        full_bf16.index_copy_(0, valid_rows, attn_valid)
+                        attn_out = full_bf16
                 else:
-                    attn_out = self._attend_before_out_proj(gathered_x, ctx, backend, meta)
+                    if isinstance(gathered_x, Mxfp8Activation) and not gathered_x.swizzled:
+                        gathered_x = Mxfp8Activation(gathered_x.q, swizzle_mxfp8_scales(gathered_x.sf), swizzled=True)
+                    attn_out = self._attend_before_out_proj(
+                        gathered_x, ctx, backend, meta, o_proj_mxfp8_swizzled=True if o_mx else None
+                    )
+                if o_mx and isinstance(attn_out, torch.Tensor):
+                    oq, osf = laoyao_ops.mxfp8_quant(attn_out.contiguous(), swizzled=True)
+                    attn_out = Mxfp8Activation(oq, osf, swizzled=True)
                 ctx.wait_aux_prefetch()
                 out_ep = ps.kda_linear_reduce_scatter(attn_out, self.o_proj)
 
@@ -330,6 +435,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         self.ssm_dtype = ssm_dtype
 
         self.max_decode_q = 1
+        self._decode_checkpoints = True
         self._conv_state_len = _KDA_CONV_STATE_LEN
         self._ssm_bytes = local_num_heads * _KDA_HEAD_DIM * _KDA_HEAD_DIM * self.ssm_dtype.itemsize
         self._conv_bytes = self._conv_state_len * 3 * self.local_d_proj * 2
@@ -341,22 +447,29 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         self.key_gate_caches: list[torch.Tensor] = []
         self._commit_table: Optional[laoyao_ops.KdaRecoverSsmCommitTable] = None
         self._state_copy_table: Optional[laoyao_ops.KdaStateCopyTable] = None
-        self._commit_record_rows: Optional[torch.Tensor] = None
+        self._deferred_pending: Optional[torch.Tensor] = None
+        self._dp_global_pending: Optional[torch.Tensor] = None
+        self._window_base: int = 0
         self._last_verify_bs_ep: int = 0
         self._max_reqs: int = 0
         self._cg_token_indx_by_bs: dict[int, torch.Tensor] = {}
         self._cg_cu_seqlens_by_bs: dict[int, torch.Tensor] = {}
 
-    def configure_speculative(self, max_decode_q: int) -> None:
+    def configure_speculative(self, max_decode_q: int, *, decode_checkpoints: bool = True) -> None:
         """Expand conv_state length to `max_Q + 2` for RecoverSSM verify (call before probe_worker_spec)."""
         if max_decode_q < 1 or max_decode_q > 8:
             raise ValueError(f"KdaBackend max_decode_q must be in [1, 8], got {max_decode_q}")
         if self.ssm_states:
             raise RuntimeError("configure_speculative must be called before init_pool")
         self.max_decode_q = max_decode_q
+        self._decode_checkpoints = decode_checkpoints
         self._conv_state_len = max_decode_q + 2 if max_decode_q > 1 else _KDA_CONV_STATE_LEN
         self._conv_bytes = self._conv_state_len * 3 * self.local_d_proj * 2
         self._slot_bytes = self._ssm_bytes + self._conv_bytes
+
+    @property
+    def decode_checkpoints_enabled(self) -> bool:
+        return self._decode_checkpoints
 
     def cache_group_spec(self) -> CacheGroupSpec:
         return CacheGroupSpec(CacheGroupKind.LINEAR_STATE, window_tokens=0, checkpoint_interval=self.checkpoint_interval)
@@ -399,6 +512,8 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             self.conv_states.append(conv)
 
         if self.max_decode_q > 1:
+            ps = get_parallel_state()
+            self._window_base = (ps.kda_tp_rank // ps.tp_size) * max_reqs if self.cross_dp else 0
             cache_rows = self.dp_windows * max_reqs
             self.correction_caches = [
                 torch.empty(
@@ -426,12 +541,17 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
                 conv_layout="DS",
             )
             self._state_copy_table = laoyao_ops.pack_kda_state_copy_table(self.ssm_states + self.conv_states)
-            self._commit_record_rows = torch.arange(cache_rows, dtype=torch.int32, device=self.device)
+            # 槽 0 永为 0 哨兵；非跨 DP 下 `_deferred_pending[1:]` 直接按 `rec = req_slot - 1` 零拷贝索引。
+            self._deferred_pending = torch.zeros((max_reqs + 1,), dtype=torch.int32, device=self.device)
+            self._dp_global_pending = (
+                torch.zeros((cache_rows + 1,), dtype=torch.int32, device=self.device) if self.cross_dp else None
+            )
 
     def release_pool(self) -> None:
         self._commit_table = None
         self._state_copy_table = None
-        self._commit_record_rows = None
+        self._deferred_pending = None
+        self._dp_global_pending = None
         self.correction_caches = []
         self.key_gate_caches = []
         self.ssm_states = []
@@ -441,9 +561,34 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
 
     def free_slots(self, freed_slots: list[int]) -> None:
         self._free_state_slots(freed_slots)
+        if freed_slots and self._deferred_pending is not None:
+            self._deferred_pending.index_fill_(0, self._state_h2d.upload_1d(freed_slots, torch.long), 0)
 
     def apply_deltas(self, deltas: list[tuple[int, bool, GroupSlotDelta]]) -> None:
         self._apply_linear_deltas(deltas)
+        if deltas and self._deferred_pending is not None:
+            new_slots = [req_slot for req_slot, is_new, _ in deltas if is_new]
+            if new_slots:
+                self._deferred_pending.index_fill_(0, self._state_h2d.upload_1d(new_slots, torch.long), 0)
+
+    def _local_rec_plus_1(self, req_slots: torch.Tensor) -> torch.Tensor:
+        """Encode persistent RecoverSSM cache row as non-negative `rec + 1` (0 for padding, Lamport AG safe)."""
+        return torch.where(req_slots > 0, req_slots + self._window_base, 0).to(torch.int32)
+
+    def _local_record_rows(self, req_slots: torch.Tensor) -> torch.Tensor:
+        return (self._local_rec_plus_1(req_slots) - 1).contiguous()
+
+    def record_deferred_commit(
+        self,
+        req_slots: torch.Tensor,
+        active: Optional[torch.Tensor],
+        commit_lens: torch.Tensor,
+    ) -> None:
+        """Record accepted verify lengths for JIT fold inside next step's `kda_recoverssm_verify`."""
+        assert self._deferred_pending is not None
+        mask = active if active is not None else (req_slots > 0)
+        vals = torch.where(mask, commit_lens, 0).to(torch.int32)
+        self._deferred_pending.index_copy_(0, req_slots.long(), vals)
 
     def _ensure_decode_restored(self, req_slots_cpu: Sequence[int]) -> None:
         """Pure-Decode prefix-hit COW: copy shared restore_from -> working_slot once before in-place verify."""
@@ -476,21 +621,23 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
 
     def prepare_metadata(self, batch: StepBatch, *, is_pcp: bool = False) -> KdaMetadata:
         if batch.is_decode and self.max_decode_q > 1:
-            assert self._commit_record_rows is not None
+            assert self._deferred_pending is not None
             req_slots = batch.req_slots.long()
             out_idx = self.working_slot.index_select(0, req_slots).contiguous()
-            bs = req_slots.shape[0]
+            rec_rows = self._local_record_rows(batch.req_slots)
             if self.cross_dp:
                 restore = self._pop_restore_slots(req_slots, batch.req_slots_cpu)
+                local_pending = self._deferred_pending.index_select(0, req_slots).contiguous()
                 return KdaMetadata(
                     in_state_indices=out_idx,
                     out_state_indices=out_idx,
                     has_initial_state=out_idx > 0,
                     cu_seqlens_q=batch.cu_seqlens_q,
                     is_decode=True,
-                    record_rows=self._commit_record_rows[:bs],
+                    record_rows=rec_rows,
                     local_q_lens_cpu=batch.q_lens_cpu,
                     local_restore_from=restore,
+                    local_pending=local_pending,
                 )
             self._ensure_decode_restored(batch.req_slots_cpu)
             return KdaMetadata(
@@ -499,7 +646,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
                 has_initial_state=out_idx > 0,
                 cu_seqlens_q=batch.cu_seqlens_q,
                 is_decode=True,
-                record_rows=self._commit_record_rows[:bs],
+                record_rows=rec_rows,
             )
 
         in_idx, out_idx, has_init = self._gather_state_indices(batch)
@@ -527,12 +674,11 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             self._cg_in_state = torch.zeros((max_bs,), dtype=torch.int32, device=self.device)
             self._cg_out_state = torch.zeros((max_bs,), dtype=torch.int32, device=self.device)
             self._cg_has_init = torch.zeros((max_bs,), dtype=torch.bool, device=self.device)
-            self._cg_record_rows = torch.arange(max_bs, dtype=torch.int32, device=self.device)
+            self._cg_record_rows = torch.full((max_bs,), -1, dtype=torch.int32, device=self.device)
             return
         max_t_ep = (max_bs * q_per_req + ps.tp_size - 1) // ps.tp_size
         local_rows = max_bs if self.max_decode_q > 1 else max_t_ep
         self._cg_local_meta = torch.zeros((local_rows, 4), dtype=torch.int32, device=self.device)
-        self._cg_record_rows = torch.arange(self.dp_windows * max_bs, dtype=torch.int32, device=self.device)
         self._cg_token_indx_by_bs.clear()
         self._cg_cu_seqlens_by_bs.clear()
 
@@ -583,7 +729,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             has_initial_state=empty_i32.ne(0),
             cu_seqlens_q=static_batch.cu_seqlens_q,
             is_decode=True,
-            record_rows=self._cg_record_rows[: self.dp_windows * bs] if q > 1 else None,
+            record_rows=None,
             cg_local_meta=self._cg_local_meta[:local_rows],
             cg_token_indx=cg_token_indx,
             cg_cu_seqlens_q=cg_cu_seqlens_q,
@@ -608,6 +754,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         if not self.cross_dp:
             if self.max_decode_q > 1:
                 torch.index_select(self.working_slot, 0, req_slots_l, out=self._cg_out_state[:bs])
+                self._cg_record_rows[:bs].copy_(self._local_record_rows(static_batch.req_slots))
             else:
                 out_dst = self._cg_out_state[:bs]
                 torch.index_select(self.working_slot, 0, req_slots_l, out=out_dst)
@@ -620,9 +767,11 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
 
         ps = get_parallel_state()
         if self.max_decode_q > 1:
+            assert self._deferred_pending is not None
             self._cg_local_meta[:bs, 0].copy_(self.working_slot.index_select(0, req_slots_l))
             self._cg_local_meta[:bs, 1].copy_(self.restore_from.index_select(0, req_slots_l))
-            self._cg_local_meta[:bs, 2:].zero_()
+            self._cg_local_meta[:bs, 2].copy_(self._local_rec_plus_1(static_batch.req_slots))
+            self._cg_local_meta[:bs, 3].copy_(self._deferred_pending.index_select(0, req_slots_l))
             return
 
         t_ep = (bs + ps.tp_size - 1) // ps.tp_size
@@ -690,32 +839,40 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         if meta.cg_local_meta is not None:
             bs_ep = meta.cg_bs
             local_meta = meta.cg_local_meta
-            record_rows = meta.record_rows
+            cols = 4
         else:
             bs_ep = min((t_ep * tp_size) // q, self._max_reqs)
             self._last_verify_bs_ep = bs_ep
-            assert self._commit_record_rows is not None
-            record_rows = self._commit_record_rows[: w_cnt * bs_ep]
-            local_meta = torch.zeros((bs_ep, 4), dtype=torch.int32, device=self.device)
+            cols = 5 if tp_size > 1 else 4
+            local_meta = torch.zeros((bs_ep, cols), dtype=torch.int32, device=self.device)
             if not ctx.is_dummy and meta.out_state_indices.numel() > 0:
                 bs = meta.out_state_indices.shape[0]
-                chunk_len_w = (t_dp + tp_size - 1) // tp_size if tp_size > 1 else t_dp
                 local_meta[:bs, 0].copy_(meta.out_state_indices)
                 if meta.local_restore_from is not None:
                     local_meta[:bs, 1].copy_(meta.local_restore_from)
-                local_meta[0, 2] = chunk_len_w
-            else:
-                local_meta[0, 2] = t_ep
+                assert meta.record_rows is not None
+                local_meta[:bs, 2].copy_(meta.record_rows + 1)
+                if meta.local_pending is not None:
+                    local_meta[:bs, 3].copy_(meta.local_pending)
+                if cols == 5:
+                    local_meta[0, 4] = (t_dp + tp_size - 1) // tp_size
+            elif cols == 5:
+                local_meta[0, 4] = t_ep
 
         gathered = ps.kda_all_gather_int32(local_meta)
-        per_win = gathered.view(w_cnt, tp_size, bs_ep, 4)[:, 0].reshape(w_cnt * bs_ep, 4)
+        per_win = gathered.view(w_cnt, tp_size, bs_ep, cols)[:, 0].reshape(w_cnt * bs_ep, cols)
         g_work = per_win[:, 0].contiguous()
         g_restore = per_win[:, 1].contiguous()
-        assert self._state_copy_table is not None
+        g_rec_rows = (per_win[:, 2] - 1).contiguous()
+        g_pending = per_win[:, 3].contiguous()
+        assert self._state_copy_table is not None and self._dp_global_pending is not None
         laoyao_ops.kda_state_copy(g_restore, g_work, table=self._state_copy_table)
+        sink_idx = self.dp_windows * self._max_reqs
+        scatter_idx = torch.where(g_rec_rows >= 0, g_rec_rows, sink_idx).long()
+        self._dp_global_pending.index_copy_(0, scatter_idx, g_pending)
 
         meta.g_out_state = g_work
-        meta.g_record_rows = record_rows
+        meta.g_record_rows = g_rec_rows
         if tp_size == 1:
             meta.g_token_indx = None
             meta.g_cu_seqlens_q = None
@@ -730,7 +887,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         q_lens = torch.where(active, q, 0).to(torch.int32)
         cu_seqlens = torch.zeros((w_cnt * bs_ep + 1,), dtype=torch.int32, device=self.device)
         cu_seqlens[1:] = torch.cumsum(q_lens, dim=0)
-        cl_per_win = per_win.view(w_cnt, bs_ep, 4)[:, 0, 2].clamp(min=1)  # [W]
+        cl_per_win = per_win.view(w_cnt, bs_ep, cols)[:, 0, 4].clamp(min=1)  # [W]
         w_ids = torch.arange(w_cnt, dtype=torch.int32, device=self.device).unsqueeze(1)  # [W, 1]
         tok_ids = torch.arange(bs_ep * q, dtype=torch.int32, device=self.device).unsqueeze(0)  # [1, bs_ep*q]
         tp_owner = (tok_ids // cl_per_win.unsqueeze(1)).clamp(max=tp_size - 1)
@@ -799,20 +956,27 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         meta.g_cu_seqlens_q = torch.tensor(cu_seqlens_cpu, dtype=torch.int32, device=self.device)
 
     def _gather_cross_dp_commit(
-        self, local_commit: torch.Tensor, bs_ep: int
-    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]]:
-        assert self._commit_record_rows is not None
+        self,
+        local_commit: torch.Tensor,
+        bs_ep: int,
+        *,
+        boundary_only: bool = False,
+    ) -> Optional[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
+    ]:
         if bs_ep <= 0:
             return None
         ps = get_parallel_state()
         w_cnt = self.dp_windows
         gathered = ps.kda_all_gather_int32(local_commit)
-        per_win = gathered.view(w_cnt, ps.tp_size, bs_ep, 4)[:, 0].reshape(w_cnt * bs_ep, 4)
+        per_win = gathered.view(w_cnt, ps.tp_size, bs_ep, 5)[:, 0].reshape(w_cnt * bs_ep, 5)
         g_slots = per_win[:, 0].contiguous()
+        g_dst = torch.zeros_like(g_slots) if boundary_only else g_slots
         g_lens = per_win[:, 1].contiguous()
         g_bnd_slots = per_win[:, 2].contiguous()
         g_bnd_lens = per_win[:, 3].contiguous()
-        return (g_slots, self._commit_record_rows[: w_cnt * bs_ep], g_lens, g_bnd_slots, g_bnd_lens)
+        g_rec_rows = (per_win[:, 4] - 1).contiguous()
+        return (g_slots, g_dst, g_rec_rows, g_lens, g_bnd_slots, g_bnd_lens)
 
     def prepare_commit_verify(
         self,
@@ -822,12 +986,25 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         *,
         in_graph: bool = False,
         graph_bs: Optional[int] = None,
-    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]]:
-        """Prepare RecoverSSM commit inputs and run cross-DP 64 KiB int32 metadata AG on the caller's stream."""
-        assert self._commit_table is not None and self._commit_record_rows is not None
-        bs = req_slots.shape[0]
+        boundary_only: bool = False,
+    ) -> Optional[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
+    ]:
+        """Prepare RecoverSSM commit inputs and run cross-DP 64 KiB int32 metadata AG on the caller's stream.
+
+        When `boundary_only=True`, `final_state_indices` is zeroed so `kda_recoverssm_commit` skips working-slot
+        writeback (deferred to next step's `kda_recoverssm_verify`) and exports only boundary checkpoint slots.
+        """
+        assert self._commit_table is not None
         req_slots_l = req_slots.long()
+        if not boundary_only and self._deferred_pending is not None:
+            self._deferred_pending.index_fill_(0, req_slots_l, 0)
+        if boundary_only and not self.cross_dp and not in_graph and not self._active_ckpt_slots:
+            return None
+
+        bs = req_slots.shape[0]
         slots = self.working_slot.index_select(0, req_slots_l).contiguous()
+        rec_plus_1 = self._local_rec_plus_1(req_slots)
 
         if in_graph or self._active_ckpt_slots:
             ckpt_pos = self.checkpoint_pos.index_select(0, req_slots_l)
@@ -844,40 +1021,55 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             bs_ep = graph_bs if graph_bs is not None else self._last_verify_bs_ep
             if in_graph:
                 assert bs == bs_ep and bnd_slots is not None and bnd_lens is not None
-                local_commit = torch.stack((slots, commit_lens, bnd_slots, bnd_lens), dim=1).contiguous()
+                local_commit = torch.stack((slots, commit_lens, bnd_slots, bnd_lens, rec_plus_1), dim=1).contiguous()
             else:
-                local_commit = torch.zeros((bs_ep, 4), dtype=torch.int32, device=self.device)
+                local_commit = torch.zeros((bs_ep, 5), dtype=torch.int32, device=self.device)
                 if bs > 0:
                     local_commit[:bs, 0].copy_(slots)
                     local_commit[:bs, 1].copy_(commit_lens)
                     if bnd_slots is not None and bnd_lens is not None:
                         local_commit[:bs, 2].copy_(bnd_slots)
                         local_commit[:bs, 3].copy_(bnd_lens)
-            return self._gather_cross_dp_commit(local_commit, bs_ep)
+                    local_commit[:bs, 4].copy_(rec_plus_1)
+            return self._gather_cross_dp_commit(local_commit, bs_ep, boundary_only=boundary_only)
 
-        return (slots, self._commit_record_rows[:bs], commit_lens, bnd_slots, bnd_lens)
+        dst_slots = torch.zeros_like(slots) if boundary_only else slots
+        return (slots, dst_slots, (rec_plus_1 - 1).contiguous(), commit_lens, bnd_slots, bnd_lens)
 
     def prepare_commit_verify_dummy(
         self,
-    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]]:
+        *,
+        boundary_only: bool = False,
+    ) -> Optional[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
+    ]:
         """Dummy-rank lockstep participation in cross-DP 64 KiB metadata AG before forking `_kda_stream`."""
         if not self.cross_dp or self._last_verify_bs_ep <= 0:
             return None
-        local_commit = torch.zeros((self._last_verify_bs_ep, 4), dtype=torch.int32, device=self.device)
-        return self._gather_cross_dp_commit(local_commit, self._last_verify_bs_ep)
+        local_commit = torch.zeros((self._last_verify_bs_ep, 5), dtype=torch.int32, device=self.device)
+        return self._gather_cross_dp_commit(local_commit, self._last_verify_bs_ep, boundary_only=boundary_only)
 
     def launch_commit_verify(
         self,
-        prepared: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]],
+        prepared: Optional[
+            tuple[
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+            ]
+        ],
     ) -> None:
         """Execute purely local multi-layer RecoverSSM commit kernel (safe on low-priority `_kda_stream`)."""
         if prepared is None:
             return
         assert self._commit_table is not None
-        slots, record_rows, lens, bnd_slots, bnd_lens = prepared
+        src_slots, dst_slots, record_rows, lens, bnd_slots, bnd_lens = prepared
         laoyao_ops.kda_recoverssm_commit(
-            slots,
-            slots,
+            src_slots,
+            dst_slots,
             record_rows,
             lens,
             table=self._commit_table,
@@ -912,7 +1104,9 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         o_gate: torch.Tensor,
         layer: KdaAttention,
         meta: KdaMetadata,
-    ) -> torch.Tensor:
+        *,
+        o_proj_mxfp8_swizzled: Optional[bool] = None,
+    ) -> Union[torch.Tensor, Mxfp8Activation]:
         ssm_state = self.ssm_states[layer.local_layer_idx]
         conv_state = self.conv_states[layer.local_layer_idx]
         num_tokens = qkv.shape[0]
@@ -925,6 +1119,11 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
                 record_rows = meta.g_record_rows if use_cross_dp else meta.record_rows
                 qsl = meta.g_cu_seqlens_q if use_cross_dp else meta.cu_seqlens_q
                 tok_indx = meta.g_token_indx if use_cross_dp else None
+                pending_acc = (
+                    self._dp_global_pending
+                    if use_cross_dp
+                    else (self._deferred_pending[1:] if self._deferred_pending is not None else None)
+                )
                 assert out_indices is not None and record_rows is not None
                 out = laoyao_ops.kda_recoverssm_verify(
                     qkv,
@@ -943,7 +1142,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
                     f_b_weight=layer.f_b_proj.weight,
                     o_gate=o_gate,
                     norm_weight=layer.o_norm.weight,
-                    pending_accepted=None,
+                    pending_accepted=pending_acc,
                     token_indx=tok_indx,
                     lower_bound=layer.gate_lower_bound,
                     norm_eps=layer.rms_norm_eps,
@@ -1016,5 +1215,8 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             checkpoint_offsets=ckpt_offs,
             checkpoint_state_indices=ckpt_slots,
         )
-        gated = layer.o_norm(core_out, o_gate.unflatten(1, (layer.local_num_heads, _KDA_HEAD_DIM)), inplace=True)
+        o_gate_3d = o_gate.unflatten(1, (layer.local_num_heads, _KDA_HEAD_DIM))
+        if o_proj_mxfp8_swizzled is not None:
+            return layer.o_norm.forward_mxfp8(core_out, o_gate_3d, swizzled=o_proj_mxfp8_swizzled)
+        gated = layer.o_norm(core_out, o_gate_3d, inplace=True)
         return gated.reshape(num_tokens, layer.local_d_proj)

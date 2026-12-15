@@ -64,6 +64,7 @@ def build_model(
     cache_dtypes: Optional[CacheDtypeConfig] = None,
     *,
     load_vision: bool = True,
+    proj_fp8: str = "none",
 ) -> nn.Module:
     archs = config.get("architectures") or []
     for arch in archs:
@@ -71,6 +72,8 @@ def build_model(
             dtype = resolve_dtype(config, dtype_override)
             cls = _REGISTRY[arch]
             if cls is KimiLinearForCausalLM:
-                return cls(config, dtype, device, cache_dtypes, load_vision=load_vision)
+                return cls(config, dtype, device, cache_dtypes, load_vision=load_vision, proj_fp8=proj_fp8)
+            if proj_fp8 != "none":
+                raise ValueError(f"proj_fp8={proj_fp8!r} is not supported for architecture {arch!r}")
             return cls(config, dtype, device, cache_dtypes)
     raise ValueError(f"unsupported model architectures: {archs}")

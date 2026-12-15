@@ -17,6 +17,7 @@ from laoyao_infer.distributed.parallel_state import (
 from laoyao_infer.ipc.wire_codec import EpStepMeta
 from laoyao_infer.layers.activation import SiLUAndMul, SiTUAndMul
 from laoyao_infer.layers.linear import MergedColumnParallelLinear, ReplicatedLinear, RowParallelLinear
+from laoyao_infer.layers.mxfp8_proj import Mxfp8Activation, is_mxfp8_linear, pad_mxfp8_rows
 from laoyao_infer.layers.norm import RMSNorm
 from laoyao_infer.worker.forward_context import ForwardContext, get_forward_context
 
@@ -114,8 +115,15 @@ class DenseMLP(nn.Module):
         self.gate_up_proj.weight.data = w_packed[:gu_rows]
         self._w_packed = w_packed
 
-    def forward(self, x: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
-        return self.down_proj(self.act(self.gate_up_proj(x)), residual=residual)
+    def forward(
+        self,
+        x: Union[torch.Tensor, Mxfp8Activation],
+        residual: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        gu = self.gate_up_proj(x)
+        if is_mxfp8_linear(self.down_proj):
+            return self.down_proj(self.act.forward_mxfp8(gu, swizzled=True), residual=residual)
+        return self.down_proj(self.act(gu), residual=residual)
 
 
 class LatentMoE(nn.Module):
@@ -277,6 +285,8 @@ class LatentMoE(nn.Module):
         """Deterministic EP-wide rule selecting Weight-AG vs Token-AG (single source of truth for prefetch & MoE)."""
         if not self.shard_shared_over_ep or self.shared_experts is None or ctx.ep_meta is None:
             return False
+        if is_mxfp8_linear(self.shared_experts.gate_up_proj):
+            return False
         t_ep = ctx.ep_meta.padded_tokens
         i_local = self.shared_experts.local_intermediate_size
         # 仅当外部（KDA / PCP DSA 层）提供充裕的副流预取窗口时放宽至 t_ep >= I_local / 4；
@@ -435,12 +445,20 @@ class LatentMoE(nn.Module):
         self,
         x: torch.Tensor,
         is_padding: Optional[torch.Tensor],
+        prequant_mxfp8: Optional[Mxfp8Activation] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         topk_ids, topk_weights = self._run_router(x, is_padding)
-        return self.routed_expert_down_proj(x), topk_ids, topk_weights
+        down_in: Union[torch.Tensor, Mxfp8Activation] = (
+            prequant_mxfp8 if (prequant_mxfp8 is not None and is_mxfp8_linear(self.routed_expert_down_proj)) else x
+        )
+        return self.routed_expert_down_proj(down_in), topk_ids, topk_weights
 
     def _routed_up(self, routed_latent: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
         if self.routed_expert_norm is not None:
+            if is_mxfp8_linear(self.routed_expert_up_proj):
+                return self.routed_expert_up_proj(
+                    self.routed_expert_norm.forward_mxfp8(routed_latent, swizzled=True), residual=residual
+                )
             routed_latent = self.routed_expert_norm(routed_latent)
         return self.routed_expert_up_proj(routed_latent, residual=residual)
 
@@ -500,6 +518,7 @@ class LatentMoE(nn.Module):
         x: torch.Tensor,
         ep_meta: EpStepMeta,
         ctx: ForwardContext,
+        prequant_mxfp8: Optional[Mxfp8Activation] = None,
     ) -> torch.Tensor:
         """EP-sharded Shared Experts (ep_size > tp_size): auto-select Token-AG 3-stage vs Weight-AG 2-stage."""
         assert self.shared_experts is not None
@@ -529,14 +548,19 @@ class LatentMoE(nn.Module):
         # 全 EP 组 ep_meta 一致，has_aux_prefetch / should_use_weight_ag 确定性同分支零死锁。
         if ctx.has_aux_prefetch() or self.should_use_weight_ag(ctx):
             shared_in = x_pad[:chunk_len]
+            down_prequant = (
+                prequant_mxfp8
+                if (prequant_mxfp8 is not None and valid_len == t_ep and ps.tp_size == 1 and not ctx.is_dummy)
+                else None
+            )
 
             if ctx.has_aux_prefetch():
                 # 权重已在 Attention 期间经副流预取，直接消费即可。
-                latent_x, topk_ids, topk_weights = self._route_and_down(x_pad, is_padding)
+                latent_x, topk_ids, topk_weights = self._route_and_down(x_pad, is_padding, down_prequant)
                 w_gu, w_down_t = ctx.take_aux_prefetch()
             else:
                 (latent_x, topk_ids, topk_weights), (w_gu, w_down_t) = ctx.fork_join(
-                    lambda: self._route_and_down(x_pad, is_padding),
+                    lambda: self._route_and_down(x_pad, is_padding, down_prequant),
                     self.gather_shared_weights,
                 )
 
@@ -556,42 +580,94 @@ class LatentMoE(nn.Module):
             # Stage 1: 小/中批量（<=512）3 路并行 [ep_all_gather || router+topk || routed_down]，
             # T>=64 时 AG 走主流消除副流分叉偏斜，T<64 时 router 走主流；大批量退回 2 路。
             down_stream = ctx.down_proj_stream
+            se_mx = is_mxfp8_linear(shared.gate_up_proj)
+            down_mx = is_mxfp8_linear(shared.down_proj)
+            stage1_ag_max_ctas = 48 if t_ep <= 96 else (64 if t_ep <= 256 else None)
+
+            if se_mx:
+                if valid_len == 0:
+                    q_pad = torch.zeros((t_ep, self.hidden_size), dtype=torch.uint8, device=dev).view(
+                        torch.float8_e4m3fn
+                    )
+                    sf_pad = torch.zeros((t_ep, self.hidden_size // 32), dtype=torch.uint8, device=dev)
+                elif prequant_mxfp8 is not None and not prequant_mxfp8.swizzled:
+                    lq = prequant_mxfp8.q[lo:hi] if ps.tp_size > 1 else prequant_mxfp8.q
+                    lsf = prequant_mxfp8.sf[lo:hi] if ps.tp_size > 1 else prequant_mxfp8.sf
+                    q_pad, sf_pad = pad_mxfp8_rows(lq[:valid_len], lsf[:valid_len], t_ep)
+                else:
+                    q_pad, sf_pad = laoyao_ops.mxfp8_quant(x_pad, swizzled=False)
+                if aux_stream is not None:
+                    q_pad.record_stream(aux_stream)
+                    sf_pad.record_stream(aux_stream)
+                if down_stream is not None:
+                    q_pad.record_stream(down_stream)
+                    sf_pad.record_stream(down_stream)
+                down_act_pad = Mxfp8Activation(q_pad, sf_pad, swizzled=False)
+
+                def _gather_fn() -> Union[torch.Tensor, Mxfp8Activation]:
+                    g_q, g_sf = ps.ep_all_gather_mxfp8(q_pad, sf_pad, swizzled=True, max_ctas=stage1_ag_max_ctas)
+                    return Mxfp8Activation(g_q, g_sf, swizzled=True)
+
+                def _down_fn() -> torch.Tensor:
+                    return self.routed_expert_down_proj(down_act_pad)
+            else:
+                if down_stream is not None:
+                    x_pad.record_stream(down_stream)
+
+                def _gather_fn() -> Union[torch.Tensor, Mxfp8Activation]:
+                    return ps.ep_all_gather(x_pad, max_ctas=stage1_ag_max_ctas)
+
+                def _down_fn() -> torch.Tensor:
+                    return self.routed_expert_down_proj(x_pad)
+
             if aux_stream is not None and down_stream is not None and t_ep <= _DP_STAGE1_3WAY_MAX_TOKENS:
-                x_pad.record_stream(down_stream)
                 if t_ep >= _DP_STAGE1_AG_MAIN_MIN_TOKENS:
                     if is_padding is not None:
                         is_padding.record_stream(aux_stream)
                     gathered_x, (topk_ids, topk_weights), latent_x = ctx.fork_join_3way(
-                        lambda: ps.ep_all_gather(x_pad),
+                        _gather_fn,
                         lambda: self._run_router(x_pad, is_padding),
-                        lambda: self.routed_expert_down_proj(x_pad),
+                        _down_fn,
                     )
-                    gathered_x.record_stream(aux_stream)
+                    if isinstance(gathered_x, Mxfp8Activation):
+                        gathered_x.q.record_stream(aux_stream)
+                        gathered_x.sf.record_stream(aux_stream)
+                    else:
+                        gathered_x.record_stream(aux_stream)
                     topk_ids.record_stream(main_stream)
                     topk_weights.record_stream(main_stream)
                     latent_x.record_stream(main_stream)
                 else:
                     (topk_ids, topk_weights), gathered_x, latent_x = ctx.fork_join_3way(
                         lambda: self._run_router(x_pad, is_padding),
-                        lambda: ps.ep_all_gather(x_pad),
-                        lambda: self.routed_expert_down_proj(x_pad),
+                        _gather_fn,
+                        _down_fn,
                     )
                     latent_x.record_stream(main_stream)
             else:
                 (latent_x, topk_ids, topk_weights), gathered_x = ctx.fork_join(
-                    lambda: self._route_and_down(x_pad, is_padding),
-                    lambda: ps.ep_all_gather(x_pad),
+                    lambda: self._route_and_down(x_pad, is_padding, down_act_pad if se_mx else None),
+                    _gather_fn,
                 )
-            if ps.can_ep_linear_reduce_scatter(
-                gathered_x.shape[0], i_local, gathered_x.dtype, shared.down_proj
-            ):
-                # Stage 2: [mxfp4_mega_moe || shared gate_up + act]（零 [W*t_ep, H] 中间物化）
+
+            gathered_rows = gathered_x.q.shape[0] if isinstance(gathered_x, Mxfp8Activation) else gathered_x.shape[0]
+            rs_dtype = torch.float8_e4m3fn if down_mx else x.dtype
+            if ps.can_ep_linear_reduce_scatter(gathered_rows, i_local, rs_dtype, shared.down_proj):
+                # Stage 2: [mxfp4_mega_moe || shared gate_up + act(+MXFP8)]（零 [W*t_ep, H] 中间物化）
+                def _shared_stage2() -> Union[torch.Tensor, Mxfp8Activation]:
+                    gu = shared.gate_up_proj(gathered_x)
+                    return shared.act.forward_mxfp8(gu, swizzled=True) if down_mx else shared.act(gu)
+
                 routed_ep, shared_act = ctx.fork_join(
                     lambda: self._run_mega_moe(latent_x, topk_ids, topk_weights, is_padding),
-                    lambda: shared.act(shared.gate_up_proj(gathered_x)),
+                    _shared_stage2,
                 )
                 if aux_stream is not None:
-                    shared_act.record_stream(main_stream)
+                    if isinstance(shared_act, Mxfp8Activation):
+                        shared_act.q.record_stream(main_stream)
+                        shared_act.sf.record_stream(main_stream)
+                    else:
+                        shared_act.record_stream(main_stream)
                     routed_ep.record_stream(aux_stream)
                 # Stage 3: [CTA 限流融合 down_proj+RS (main) || routed_norm + routed_up (aux)]
                 shared_out, routed_up = ctx.fork_join(
@@ -658,14 +734,19 @@ class LatentMoE(nn.Module):
             return ps.tp_all_gather(routed_ep[:chunk_len].contiguous(), dim=0)[:t_dp]
         return routed_ep[:t_dp]
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        prequant_mxfp8: Optional[Mxfp8Activation] = None,
+    ) -> torch.Tensor:
         ctx = get_forward_context()
         if self.shard_shared_over_ep:
             if ctx.ep_meta is None:
                 raise RuntimeError("LatentMoE with ep_size > 1 requires ForwardContext.ep_meta")
-            return self._forward_ep_sharded_shared(x, ctx.ep_meta, ctx)
+            return self._forward_ep_sharded_shared(x, ctx.ep_meta, ctx, prequant_mxfp8=prequant_mxfp8)
 
-        latent_x, topk_ids, topk_weights = self._route_and_down(x, ctx.is_padding)
+        latent_x, topk_ids, topk_weights = self._route_and_down(x, ctx.is_padding, prequant_mxfp8)
 
         ps = get_parallel_state()
         if self.use_ep:
@@ -715,8 +796,11 @@ class LatentMoE(nn.Module):
 
         if self.shared_experts is None:
             return routed_up
+        shared_in: Union[torch.Tensor, Mxfp8Activation] = (
+            prequant_mxfp8 if (prequant_mxfp8 is not None and is_mxfp8_linear(self.shared_experts.gate_up_proj)) else x
+        )
         if ps.tp_size == 1:
-            return self.shared_experts(x, residual=routed_up)
+            return self.shared_experts(shared_in, residual=routed_up)
         # routed_up 已跨专家归约且跨 TP 一致：仅 tp_rank == 0 融合进 shared_experts，随后单次 AllReduce。
-        out = self.shared_experts(x, residual=routed_up if ps.tp_rank == 0 else None)
+        out = self.shared_experts(shared_in, residual=routed_up if ps.tp_rank == 0 else None)
         return ps.tp_all_reduce(out)

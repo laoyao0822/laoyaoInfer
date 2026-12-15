@@ -34,6 +34,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-blocks", type=int, default=None)
     parser.add_argument("--linear-state-slots", type=int, default=0)
     parser.add_argument("--linear-state-memory-fraction", type=float, default=0.25)
+    parser.add_argument("--no-kda-decode-checkpoints", action="store_true")
     parser.add_argument("--dram-kv-gb", type=float, default=0.0)
     parser.add_argument("--dram-kv-blocks", type=int, default=0)
     parser.add_argument("--enable-hisparse", action="store_true")
@@ -49,6 +50,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--indexer-kv-dtype", type=str, default="auto")
     parser.add_argument("--linear-state-dtype", type=str, default="auto")
     parser.add_argument("--draft-kv-cache-dtype", type=str, default="auto")
+    parser.add_argument("--proj-fp8", choices=("none", "mxfp8"), default="none")
     parser.add_argument("--role", choices=("hybrid", "prefill", "decode"), default="hybrid")
     parser.add_argument("--speculative-model-path", type=str, default="")
     parser.add_argument("--num-speculative-tokens", type=int, default=0)
@@ -106,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
             max_blocks=args.max_blocks,
             linear_state_slots=args.linear_state_slots,
             linear_state_memory_fraction=args.linear_state_memory_fraction,
+            kda_decode_checkpoints=not args.no_kda_decode_checkpoints,
             dram_kv_gb=args.dram_kv_gb,
             dram_kv_blocks=args.dram_kv_blocks,
             enable_hisparse=args.enable_hisparse,
@@ -121,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
             indexer_kv_dtype=args.indexer_kv_dtype,
             linear_state_dtype=args.linear_state_dtype,
             draft_kv_cache_dtype=args.draft_kv_cache_dtype,
+            proj_fp8=args.proj_fp8,
             role=args.role,
             speculative_model_path=args.speculative_model_path,
             num_speculative_tokens=args.num_speculative_tokens,

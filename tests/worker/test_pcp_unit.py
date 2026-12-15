@@ -216,7 +216,7 @@ def test_dspark_tail_window_selection() -> None:
 def test_weight_ag_rule_and_forward_context_prefetch() -> None:
     moe = object.__new__(LatentMoE)
     moe.shard_shared_over_ep = True
-    moe.shared_experts = SimpleNamespace(local_intermediate_size=768)
+    moe.shared_experts = SimpleNamespace(local_intermediate_size=768, gate_up_proj=None)
 
     # Prefill with KDA prefetch (4 * t_ep >= 768 -> t_ep >= 192) vs without prefetch (2 * t_ep > 2304 -> t_ep > 1152).
     ctx_1024 = ForwardContext(

@@ -58,7 +58,7 @@ class DSparkSpeculator(Speculator):
         self.output_rank = output_rank
         self._is_output_rank = ps.rank == output_rank
 
-        self._k = config.block_size
+        self._k = config.num_speculative_tokens
         self._q = 1 + self._k
         self._aux_hidden_size = len(config.aux_hidden_state_layer_ids) * config.target_hidden_size
 
@@ -397,15 +397,17 @@ class DSparkSpeculator(Speculator):
         packed_out[:, 1].copy_(commit_lens)
         packed_out[:, 2:].copy_(accepted_tokens)
 
-        # 3. 图内并行分叉：先在高优主流完成 64 KiB 元数据 AG（零跨卡优先级反转），再由低优 _kda_stream 本地提交 RecoverSSM。
-        kda_forked = (
-            self._fork_kda_commit(
-                self.kda_backend.prepare_commit_verify(cg_req_slots, base_len, commit_lens, in_graph=True, graph_bs=bs),
-                self._ev_kda_done_cg,
-            )
-            if (self.kda_backend is not None and self._ev_kda_done_cg is not None)
-            else False
-        )
+        # 3. 图内延迟提交 KDA 主槽（下步 verify JIT 折叠），仅在开启 Decode 前缀快照时在副流导出边界快照。
+        kda_forked = False
+        if self.kda_backend is not None:
+            self.kda_backend.record_deferred_commit(cg_req_slots, active, commit_lens)
+            if self.kda_backend.decode_checkpoints_enabled and self._ev_kda_done_cg is not None:
+                kda_forked = self._fork_kda_commit(
+                    self.kda_backend.prepare_commit_verify(
+                        cg_req_slots, base_len, commit_lens, in_graph=True, graph_bs=bs, boundary_only=True
+                    ),
+                    self._ev_kda_done_cg,
+                )
 
         forked_hs: list[Any] = []
         for hs in hisparse_executors:
@@ -715,13 +717,15 @@ class DSparkSpeculator(Speculator):
             bonus_tokens = packed[:, 1].contiguous()
             accepted_tokens = packed[:, 2:].contiguous()
 
-        # 2. 先在高优主流完成 64 KiB 元数据 AG，再由低优副流异步本地提交 KDA RecoverSSM，与主线 Draft 完全重叠。
-        if self.kda_backend is not None and self._ev_kda_done is not None:
-            if self._fork_kda_commit(
-                self.kda_backend.prepare_commit_verify(req_slots, seq_len_before, commit_lens),
-                self._ev_kda_done,
-            ):
-                self._kda_pending = True
+        # 2. 延迟提交 KDA 主槽（下步 verify JIT 折叠）；仅开启 Decode 前缀快照时在副流导出边界快照。
+        if self.kda_backend is not None:
+            self.kda_backend.record_deferred_commit(req_slots, None, commit_lens)
+            if self.kda_backend.decode_checkpoints_enabled and self._ev_kda_done is not None:
+                if self._fork_kda_commit(
+                    self.kda_backend.prepare_commit_verify(req_slots, seq_len_before, commit_lens, boundary_only=True),
+                    self._ev_kda_done,
+                ):
+                    self._kda_pending = True
 
         # 3. 原地推进 GPU 权威序列长度与锚点 token。
         new_seq_len = (seq_len_before + commit_lens).to(torch.int32)
@@ -743,8 +747,13 @@ class DSparkSpeculator(Speculator):
         )
 
     def on_dummy_decode_step(self) -> None:
-        if self.kda_backend is not None and self.kda_backend.cross_dp and self._ev_kda_done is not None:
-            if self._fork_kda_commit(self.kda_backend.prepare_commit_verify_dummy(), self._ev_kda_done):
+        if (
+            self.kda_backend is not None
+            and self.kda_backend.cross_dp
+            and self.kda_backend.decode_checkpoints_enabled
+            and self._ev_kda_done is not None
+        ):
+            if self._fork_kda_commit(self.kda_backend.prepare_commit_verify_dummy(boundary_only=True), self._ev_kda_done):
                 self._kda_pending = True
 
     def close(self) -> None:

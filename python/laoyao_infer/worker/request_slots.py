@@ -10,6 +10,7 @@ import torch
 
 from laoyao_infer.ipc.wire_codec import SamplingParams
 from laoyao_infer.layers.sampler import SamplingMetadata
+from laoyao_infer.worker.async_h2d import PagedH2DStagingRing
 
 
 def _default_seed_from_request_id(request_id: str) -> int:
@@ -44,6 +45,7 @@ class RequestSlots:
             raise ValueError("num_speculative_tokens must be non-negative")
         self.max_reqs = max_reqs
         self.device = device
+        self._h2d = PagedH2DStagingRing(device, initial_cap_bytes=16384)
         self.num_speculative_tokens = num_speculative_tokens
         self.max_model_len = max_model_len
         # Free-list 降序存放，pop() 优先复用低号槽位；0 号槽永久保留作 Dummy / Padding。
@@ -158,7 +160,7 @@ class RequestSlots:
             self._free_slots.append(slot)
             freed.append(slot)
         if freed:
-            idx = torch.tensor(freed, dtype=torch.long, device=self.device)
+            idx = self._h2d.upload_1d(freed, torch.long)
             self.last_sampled_token.index_fill_(0, idx, 0)
             self._temperatures.index_fill_(0, idx, 0.0)
             self._top_p.index_fill_(0, idx, 1.0)
@@ -207,9 +209,6 @@ class RequestSlots:
         top_p = self._top_p.index_select(0, req_slots_l).contiguous() if any_top_p else None
         return any_top_k, any_top_p, temps, top_k, top_p, seeds
 
-    def prompt_len(self, slot: int) -> int:
-        return self._prompt_lens[slot]
-
     def get_prompt_slice(self, slot: int, begin: int, end: int) -> list[int]:
         return self._prompts[slot][begin:end]
 
@@ -231,10 +230,9 @@ class RequestSlots:
         if all_greedy:
             return SamplingMetadata(all_greedy=True)
 
-        idx = torch.tensor(sampled_req_slots, dtype=torch.long, device=self.device)
+        idx, positions = self._h2d.upload_idx_val(sampled_req_slots, sampled_positions)
         temps = self._temperatures.index_select(0, idx)
         seeds = self._seeds.index_select(0, idx)
-        positions = torch.tensor(sampled_positions, dtype=torch.int32, device=self.device)
         top_p = self._top_p.index_select(0, idx) if (any_top_p or any_top_k) else None
         top_k = self._top_k.index_select(0, idx) if any_top_k else None
         return SamplingMetadata(
@@ -251,5 +249,5 @@ class RequestSlots:
     def update_sampled_tokens(self, req_slots: Sequence[int], sampled_tokens: torch.Tensor) -> None:
         if not req_slots:
             return
-        idx = torch.tensor(req_slots, dtype=torch.long, device=self.device)
+        idx = self._h2d.upload_1d(req_slots, torch.long)
         self.last_sampled_token.index_copy_(0, idx, sampled_tokens.to(dtype=torch.int32, device=self.device))

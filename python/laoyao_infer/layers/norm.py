@@ -8,6 +8,8 @@ import laoyao_ops
 import torch
 import torch.nn as nn
 
+from laoyao_infer.layers.mxfp8_proj import Mxfp8Activation
+
 
 class RMSNorm(nn.Module):
     def __init__(self, hidden_size: int, eps: float, dtype: torch.dtype, device: torch.device) -> None:
@@ -22,6 +24,11 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return laoyao_ops.rmsnorm(x, self.weight, eps=self.eps)
+
+    def forward_mxfp8(self, x: torch.Tensor, *, swizzled: bool = True) -> Mxfp8Activation:
+        x_c = x if (x.is_contiguous() and (x.data_ptr() & 15) == 0) else x.contiguous()
+        q, sf = laoyao_ops.rmsnorm_mxfp8_quant(x_c, self.weight, eps=self.eps, swizzled=swizzled)
+        return Mxfp8Activation(q, sf, swizzled=swizzled)
 
 
 class LayerNormFP32(nn.Module):
@@ -91,6 +98,14 @@ class FusedRMSNormGated(nn.Module):
             x, gate, self.weight, eps=self.eps, activation=self.activation, out=x if inplace else None
         )
 
+    def forward_mxfp8(
+        self, x: torch.Tensor, gate: torch.Tensor, *, swizzled: bool = True
+    ) -> Mxfp8Activation:
+        q, sf = laoyao_ops.fused_rmsnorm_gated_mxfp8_quant(
+            x, gate, self.weight, eps=self.eps, activation=self.activation, swizzled=swizzled
+        )
+        return Mxfp8Activation(q, sf, swizzled=swizzled)
+
 
 class AttnResidual(nn.Module):
     """Kimi-K3 Block Attention Residual with offline `cw = bf16(res_norm * res_proj)` folding."""
@@ -144,3 +159,29 @@ class AttnResidual(nn.Module):
             write_prefix=write_prefix,
             delta=delta,
         )
+
+    def forward_mxfp8(
+        self,
+        prefix: torch.Tensor,
+        bank: torch.Tensor,
+        out_norm_w: torch.Tensor,
+        nvb: int,
+        write_prefix: bool = False,
+        *,
+        swizzled: bool = True,
+        return_bf16: bool = False,
+        delta: Optional[torch.Tensor] = None,
+    ) -> tuple[Mxfp8Activation, Optional[torch.Tensor]]:
+        res = laoyao_ops.attn_residual_mxfp8_quant(
+            prefix,
+            bank,
+            self.cw,
+            out_norm_w,
+            nvb=nvb,
+            eps=self.eps,
+            write_prefix=write_prefix,
+            swizzled=swizzled,
+            return_bf16=return_bf16,
+            delta=delta,
+        )
+        return Mxfp8Activation(res[0], res[1], swizzled=swizzled), (res[2] if return_bf16 else None)

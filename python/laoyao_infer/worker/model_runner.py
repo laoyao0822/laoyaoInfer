@@ -38,6 +38,7 @@ from laoyao_infer.ipc.wire_codec import (
 )
 from laoyao_infer.kv_pool import GroupPoolSpec, KVPoolStore, detect_gpu_numa_node
 from laoyao_infer.layers.latent_moe import LatentMoE, build_shared_weight_ag_dst_idx
+from laoyao_infer.layers.mxfp8_proj import is_mxfp8_linear
 from laoyao_infer.layers.sampler import Sampler
 from laoyao_infer.models.registry import build_model, load_model_config, resolve_dtype
 from laoyao_infer.spec_decode import Speculator, create_speculator
@@ -65,6 +66,7 @@ class WorkerConfig:
     max_blocks: Optional[int] = None
     linear_state_slots: int = 0
     linear_state_memory_fraction: float = 0.25
+    kda_decode_checkpoints: bool = True
     dram_kv_gb: float = 0.0
     dram_kv_blocks: int = 0
     enable_hisparse: bool = False
@@ -81,6 +83,7 @@ class WorkerConfig:
     indexer_kv_dtype: str = "auto"
     linear_state_dtype: str = "auto"
     draft_kv_cache_dtype: str = "auto"
+    proj_fp8: str = "none"
     role: str = "hybrid"
     speculative_model_path: str = ""
     num_speculative_tokens: int = 0
@@ -113,6 +116,8 @@ class ModelRunner:
             raise ValueError(f"role must be 'hybrid', 'prefill', or 'decode', got {config.role!r}")
         if config.load_format not in ("auto", "dummy"):
             raise ValueError(f"load_format must be 'auto' or 'dummy', got {config.load_format!r}")
+        if config.proj_fp8 not in ("none", "mxfp8"):
+            raise ValueError(f"proj_fp8 must be 'none' or 'mxfp8', got {config.proj_fp8!r}")
         if bool(config.speculative_model_path) != (config.num_speculative_tokens > 0):
             raise ValueError(
                 "speculative_model_path and num_speculative_tokens > 0 must both be set or both unset"
@@ -177,6 +182,7 @@ class ModelRunner:
             config.dtype,
             cache_dtypes,
             load_vision=(config.role != "decode"),
+            proj_fp8=config.proj_fp8,
         )
         self.model.eval()
         if config.load_format == "dummy":
@@ -188,6 +194,12 @@ class ModelRunner:
                     config.model_path, key_filter=key_filter, rank=ps.rank, world_size=ps.world_size
                 )
             )
+        if config.proj_fp8 == "mxfp8":
+            quant_fn = getattr(self.model, "quantize_projections_mxfp8", None)
+            if quant_fn is None:
+                raise RuntimeError(f"model {type(self.model).__name__} does not support proj_fp8='mxfp8'")
+            # PCP 模式下 shared_experts 走 BF16 权重预取 AG，保持 BF16；DP/非 PCP 下全量量化为 MXFP8。
+            quant_fn(quantize_shared_experts=(ps.cp_size == 1))
         self.multimodal = MultimodalRuntime(
             vision_tower=getattr(self.model, "vision_tower", None),
             media_placeholder_token_id=getattr(self.model, "media_placeholder_token_id", None),
@@ -207,7 +219,10 @@ class ModelRunner:
             self.decode_tokens_per_req = 1 + config.num_speculative_tokens
             for backend in self.target_attn_backends:
                 if isinstance(backend, KdaBackend):
-                    backend.configure_speculative(self.decode_tokens_per_req)
+                    backend.configure_speculative(
+                        self.decode_tokens_per_req,
+                        decode_checkpoints=config.kda_decode_checkpoints,
+                    )
             self.speculator = create_speculator(
                 speculative_model_path=config.speculative_model_path,
                 num_speculative_tokens=config.num_speculative_tokens,
@@ -405,7 +420,11 @@ class ModelRunner:
                 tuple[int, int, torch.dtype], tuple[Union[PingPongMcBuffer, torch.Tensor], torch.Tensor]
             ] = {}
             for moe in moe_layers:
-                if not moe.shard_shared_over_ep or moe.shared_experts is None:
+                if (
+                    not moe.shard_shared_over_ep
+                    or moe.shared_experts is None
+                    or is_mxfp8_linear(moe.shared_experts.gate_up_proj)
+                ):
                     continue
                 sh = moe.shared_experts
                 skey = (sh.local_intermediate_size, moe.hidden_size, sh.gate_up_proj.weight.dtype)
@@ -443,7 +462,14 @@ class ModelRunner:
                     if self.config.ep_max_tokens is not None
                     else min(4096, max(1, (self.max_model_len + ps.cp_size - 1) // ps.cp_size))
                 )
-                kda_bytes = ps.cp_size * cp_max_local * int(self.model_config["hidden_size"]) * self.dtype.itemsize
+                kda_rows = ps.cp_size * cp_max_local
+                hidden_size = int(self.model_config["hidden_size"])
+                if self.config.proj_fp8 == "mxfp8":
+                    q_bytes = (kda_rows * hidden_size + 255) & ~255
+                    sf_bytes = (((kda_rows + 127) // 128) * 128) * ((((hidden_size // 32) + 3) // 4) * 4)
+                    kda_bytes = q_bytes + sf_bytes
+                else:
+                    kda_bytes = kda_rows * hidden_size * self.dtype.itemsize
                 dsa_bytes = 0
                 for b in self.target_attn_backends:
                     if isinstance(b, MlaDsaBackend):

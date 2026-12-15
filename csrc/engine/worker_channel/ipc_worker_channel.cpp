@@ -599,6 +599,10 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
         cfg.command.push_back("--linear-state-memory-fraction");
         cfg.command.push_back(lin_frac.str());
     }
+    if (args.kv_manager.kda_checkpoint_interval == 0 ||
+        args.kv_manager.kda_decode_snapshot_mode == DecodeSnapshotMode::Off) {
+        cfg.command.push_back("--no-kda-decode-checkpoints");
+    }
     if (e.dram_kv_gb > 0.0) {
         std::ostringstream dram_gb;
         dram_gb << std::fixed << std::setprecision(4) << e.dram_kv_gb;
@@ -654,6 +658,10 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
     if (e.draft_kv_cache_dtype != "auto") {
         cfg.command.push_back("--draft-kv-cache-dtype");
         cfg.command.push_back(e.draft_kv_cache_dtype);
+    }
+    if (e.proj_fp8 != "none") {
+        cfg.command.push_back("--proj-fp8");
+        cfg.command.push_back(e.proj_fp8);
     }
     if (args.kv_transfer.backend == "nixl") {
         cfg.enable_transfer_channel = true;

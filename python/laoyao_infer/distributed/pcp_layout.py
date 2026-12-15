@@ -10,6 +10,7 @@ import torch.distributed as dist
 
 from laoyao_infer.distributed.parallel_state import get_parallel_state
 from laoyao_infer.ipc.wire_codec import CpStepMeta
+from laoyao_infer.layers.mxfp8_proj import Mxfp8Activation, swizzle_mxfp8_scales
 from laoyao_infer.worker.forward_context import StepBatch
 
 
@@ -72,6 +73,17 @@ class PcpStepLayout:
             return gathered if self.total_global_tokens == gathered.shape[0] else gathered[: self.total_global_tokens]
         gathered = ps.cp_all_gather(local_x)
         return gathered.index_select(0, self.restore_idx)
+
+    def gather_mxfp8_to_global(self, local_q: torch.Tensor, local_sf: torch.Tensor) -> Mxfp8Activation:
+        """Joint MXFP8 AllGather + Zigzag direct scatter + SWIZZLE_32_4_4 into canonical `[T_global, K]`."""
+        ps = get_parallel_state()
+        out_q, out_sf = ps.cp_all_gather_mxfp8(local_q, local_sf, swizzled=True, dst_row_indices=self.scatter_dst_idx)
+        t_g = self.total_global_tokens
+        if t_g < out_q.shape[0]:
+            out_q = out_q[:t_g]
+            pad_t = ((t_g + 127) // 128) * 128
+            out_sf = out_sf[:pad_t]
+        return Mxfp8Activation(out_q, out_sf, swizzled=True)
 
     def gather_to_global_on_root(
         self, local_x: torch.Tensor, *, root_global_rank: int
@@ -194,6 +206,12 @@ class PcpStepLayout:
         )
         packed.index_copy_(0, self.restore_idx, global_x)
         return packed
+
+    def pack_mxfp8_to_cp(self, global_q: torch.Tensor, global_sf_lin: torch.Tensor) -> Mxfp8Activation:
+        """Reorder canonical linear MXFP8 `[T_global, K]` into padded CP slots `[CP * P, K]` with swizzled scales."""
+        packed_q = self.pack_to_cp(global_q.view(torch.uint8)).view(torch.float8_e4m3fn)
+        packed_sf = swizzle_mxfp8_scales(self.pack_to_cp(global_sf_lin))
+        return Mxfp8Activation(packed_q, packed_sf, swizzled=True)
 
     def gather_selected_global(self, local_x: torch.Tensor, global_indices: torch.Tensor) -> torch.Tensor:
         """Collect small set of global token rows `[K, ...]` across CP ranks without any D2H sync."""

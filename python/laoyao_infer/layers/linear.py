@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Union
 
 import laoyao_ops
 import torch
@@ -10,6 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from laoyao_infer.distributed.parallel_state import get_parallel_state
+from laoyao_infer.layers.mxfp8_proj import Mxfp8Activation, mxfp8_linear
 from laoyao_infer.weights.weight_loader import copy_sharded_weight
 
 
@@ -86,7 +87,10 @@ class ColumnParallelLinear(nn.Module):
         assert self.bias is not None
         copy_sharded_weight(self.bias, loaded, shard_dim=0, tp_rank=self.tp_rank, tp_size=self.tp_size)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: Union[torch.Tensor, Mxfp8Activation]) -> torch.Tensor:
+        if self.weight.dtype == torch.float8_e4m3fn:
+            return mxfp8_linear(self, x)
+        assert isinstance(x, torch.Tensor)
         out = _dense_bf16_linear(x, self.weight, self.bias)
         if self.gather_output and self.tp_size > 1:
             out = get_parallel_state().tp_all_gather(out, dim=-1)
@@ -140,7 +144,10 @@ class MergedColumnParallelLinear(nn.Module):
         else:
             copy_sharded_weight(dst, loaded, shard_dim=0, tp_rank=self.tp_rank, tp_size=self.tp_size)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: Union[torch.Tensor, Mxfp8Activation]) -> torch.Tensor:
+        if self.weight.dtype == torch.float8_e4m3fn:
+            return mxfp8_linear(self, x)
+        assert isinstance(x, torch.Tensor)
         return _dense_bf16_linear(x, self.weight)
 
 
@@ -243,7 +250,12 @@ class ReplicatedLinear(nn.Module):
         assert self.bias is not None
         copy_sharded_weight(self.bias, loaded, shard_dim=None, tp_rank=0, tp_size=1)
 
-    def forward(self, x: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self, x: Union[torch.Tensor, Mxfp8Activation], residual: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        if self.weight.dtype == torch.float8_e4m3fn:
+            return mxfp8_linear(self, x, residual=residual)
+        assert isinstance(x, torch.Tensor)
         return _dense_bf16_linear(x, self.weight, self.bias, residual=residual)
 
 
@@ -284,7 +296,12 @@ class RowParallelLinear(nn.Module):
         assert self.bias is not None
         copy_sharded_weight(self.bias, loaded, shard_dim=None, tp_rank=self.tp_rank, tp_size=self.tp_size)
 
-    def forward(self, x: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self, x: Union[torch.Tensor, Mxfp8Activation], residual: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        if self.weight.dtype == torch.float8_e4m3fn:
+            return mxfp8_linear(self, x, residual=residual)
+        assert isinstance(x, torch.Tensor)
         out = _dense_bf16_linear(x, self.weight, residual=residual)
         if self.reduce_results:
             out = get_parallel_state().tp_all_reduce(out)

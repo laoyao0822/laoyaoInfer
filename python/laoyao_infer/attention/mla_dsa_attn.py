@@ -17,7 +17,8 @@ from laoyao_infer.distributed.parallel_state import get_parallel_state
 from laoyao_infer.distributed.pcp_layout import PcpStepLayout
 from laoyao_infer.ipc.wire_codec import CacheGroupKind, CacheGroupSpec, GroupSlotDelta, PoolTier
 from laoyao_infer.kv_pool.pool_store import GroupPoolSpec, PhysicalKVPool
-from laoyao_infer.layers.linear import MergedColumnParallelLinear, RowParallelLinear
+from laoyao_infer.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
+from laoyao_infer.layers.mxfp8_proj import Mxfp8Activation
 from laoyao_infer.layers.norm import LayerNormFP32, RMSNorm
 from laoyao_infer.worker.forward_context import ForwardContext, StepBatch, get_forward_context
 
@@ -96,6 +97,7 @@ class MlaDsaAttention(AttentionLayerBase):
         dsa_config: Optional[dict[str, Any]] = None,
         mla_kv_format: KVCacheFormat = KVCacheFormat.BF16,
         index_kv_format: KVCacheFormat = KVCacheFormat.FP8_E4M3,
+        separate_g_proj: bool = False,
     ) -> None:
         super().__init__(layer_id)
         if not mla_use_nope:
@@ -159,12 +161,17 @@ class MlaDsaAttention(AttentionLayerBase):
         self._index_q_dim = self.index_num_heads * self.index_head_dim
 
         # 合并全部 hidden_states 输入投影 [q_a(repl) | kv_a(repl) (| g_proj) (| indexer.wk(repl) | indexer.weights_proj(repl))]（16 对齐）。
+        # 开启 MXFP8 时拆分 g_proj 为独立 ColumnParallelLinear 以单独量化，保持敏感的 q_a / kv_a / indexer 为 BF16。
         in_sizes: list[int] = [q_lora_rank, self.kv_latent_dim]
         in_repl: list[int] = [0, 1]
         self.g_proj_idx: Optional[int] = None
+        self.g_proj: Optional[ColumnParallelLinear] = None
         if mla_use_output_gate:
-            self.g_proj_idx = len(in_sizes)
-            in_sizes.append(num_heads * v_head_dim)
+            if separate_g_proj:
+                self.g_proj = ColumnParallelLinear(hidden_size, num_heads * v_head_dim, dtype, device, bias=False)
+            else:
+                self.g_proj_idx = len(in_sizes)
+                in_sizes.append(num_heads * v_head_dim)
         self.idx_wk_idx: Optional[int] = None
         self.idx_wp_idx: Optional[int] = None
         if self.has_dsa:
@@ -234,7 +241,13 @@ class MlaDsaAttention(AttentionLayerBase):
         q_nope_abs = torch.bmm(q_nope.transpose(0, 1), self.w_uk).transpose(0, 1)
         return laoyao_ops.mla_q_concat_quant(q_nope_abs, q_pe, q_scale=backend.mla_q_scale)
 
-    def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        prequant_mxfp8: Optional[Mxfp8Activation] = None,
+    ) -> torch.Tensor:
         del positions
         num_tokens = hidden_states.shape[0]
         in_out = self.in_proj(hidden_states)
@@ -243,7 +256,9 @@ class MlaDsaAttention(AttentionLayerBase):
         c_kv_raw = in_out[:, self.q_lora_rank : self.q_lora_rank + self.kv_lora_rank]
         k_pe = in_out[:, self.q_lora_rank + self.kv_lora_rank : kv_end]
         gate: Optional[torch.Tensor] = None
-        if self.g_proj_idx is not None:
+        if self.g_proj is not None:
+            gate = self.g_proj(prequant_mxfp8 if prequant_mxfp8 is not None else hidden_states)
+        elif self.g_proj_idx is not None:
             g_off = self.in_proj.offsets[self.g_proj_idx]
             gate = in_out[:, g_off : g_off + self.in_proj.shard_sizes[self.g_proj_idx]]
 

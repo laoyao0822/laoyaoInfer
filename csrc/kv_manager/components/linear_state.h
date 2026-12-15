@@ -203,9 +203,9 @@ public:
             ready.push_back({restore_end_, restore_from_, replace_prev, false});
         }
 
-        // 恰好在对齐边界结束且未派发下一步轮转时，直接原地发布当前工作槽（无后续覆写风险）。
-        if (is_terminal && decode_mode_ != DecodeSnapshotMode::Off && !slot_.empty() && confirmed_tokens > 0 &&
-            confirmed_tokens % checkpoint_interval_ == 0 && confirmed_tokens % page_size == 0 &&
+        // 恰好在对齐边界结束且未派发下一步轮转时，直接原地发布当前工作槽（MTP Deferred 模式下工作槽延迟折叠，仅通过显式 DecodeExport 发布）。
+        if (is_terminal && !use_mtp_decode_ && decode_mode_ != DecodeSnapshotMode::Off && !slot_.empty() &&
+            confirmed_tokens > 0 && confirmed_tokens % checkpoint_interval_ == 0 && confirmed_tokens % page_size == 0 &&
             confirmed_tokens > last_published_end_ && confirmed_tokens > restore_end_) {
             last_published_end_ = confirmed_tokens;
             ready.push_back({confirmed_tokens, slot_, replace_prev, false});

@@ -8,12 +8,18 @@ import laoyao_ops
 import torch
 import torch.nn as nn
 
+from laoyao_infer.layers.mxfp8_proj import Mxfp8Activation
+
 
 class SiLUAndMul(nn.Module):
     """SwiGLU activation (`silu(gate) * up`) over `[..., 2 * D]` BF16 tensors."""
 
     def forward(self, gate_up: torch.Tensor) -> torch.Tensor:
         return laoyao_ops.silu_and_mul(gate_up)
+
+    def forward_mxfp8(self, gate_up: torch.Tensor, *, swizzled: bool = True) -> Mxfp8Activation:
+        q, sf = laoyao_ops.silu_and_mul_mxfp8_quant(gate_up, swizzled=swizzled, group_size=32)
+        return Mxfp8Activation(q, sf, swizzled=swizzled)
 
 
 class SiTUAndMul(nn.Module):
@@ -26,3 +32,9 @@ class SiTUAndMul(nn.Module):
 
     def forward(self, gate_up: torch.Tensor) -> torch.Tensor:
         return laoyao_ops.situ_and_mul(gate_up, beta=self.beta, linear_beta=self.linear_beta)
+
+    def forward_mxfp8(self, gate_up: torch.Tensor, *, swizzled: bool = True) -> Mxfp8Activation:
+        q, sf = laoyao_ops.situ_and_mul_mxfp8_quant(
+            gate_up, beta=self.beta, linear_beta=self.linear_beta, swizzled=swizzled, group_size=32
+        )
+        return Mxfp8Activation(q, sf, swizzled=swizzled)
