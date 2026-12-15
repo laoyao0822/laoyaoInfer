@@ -162,30 +162,30 @@ flowchart TD
    - 计算 `last_page = (prompt_len - 1) // page_size`、`tail_lo = max(0, last_page - 1)`；
    - 经现有 `copy_kv_pages`（`cuMemcpyBatchAsync_v2`）在 `_h2d_stream` 上仅 H2D 恢复末 `<= 2` 页 `[tail_lo, last_page]` 至 `tail_gpu_blocks[s, p % 3]`（`<= 1.7 MB/req`，`< 20 µs`），并在前向开始前等待该事件。
 2. **图内元数据派生（100% CUDA Graph 内部，零 Host Sync）**：
-   - `derive_graph_metadata` 在图内直接按静态 `req_slots` 与 `positions` 刷新 `_cg_idx_slot_mapping` / `_cg_idx_block_table`（HBM `INDEXER_K`）、`_cg_block_table`（HostDRAM `MLA_KV`）、`tail_min_page`、`tail_slot_mapping` 与 `_cg_tok_req_slots`（padding 行填 `-1`，`valid_tokens = None` 核内按 `tok_req_slots < 0` 自动跳过）。
+   - `derive_graph_metadata` 在图内直接按静态 `req_slots` 与 `positions` 刷新 `_cg_idx_slot_mapping` / `_cg_idx_block_table`（HBM `INDEXER_K`）、`tail_min_page`、`tail_slot_mapping` 与 `_cg_tok_req_slots`（padding 行填 `-1`，`valid_tokens = None` 核内按 `tok_req_slots < 0` 自动跳过）；`hisparse_resolve_residency` 直接按 `req_slot` 索引 `backend.block_table`，跳过冗余的 `_cg_block_table` 分配与每步 `index_select` 拷贝。
 3. **Full Decode CUDA Graph 主体（24 层 MLA+DSA）**：
    - `dsa_fused_prologue`：新 MLA 写入 `gpu_mla_slab[l]`（落入 Active Tail），新 Indexer K 写入 HBM `idx_cache[l]`；
-   - `q_proj` + `W_UK` 吸收 + `mla_q_concat_quant` → `q_mla`；
-   - 统一执行 Indexer 打分 + `dsa_topk_select` → `logical_topk [T, K]`（**不再为 `seq_len <= index_topk` 分叉到 `dense_mla_fwd`**，短序列自然经同一路径载入 Hot Cache 并在后续步 100% 命中，保证单一 CUDA Graph 零分支）；
-   - `laoyao_ops.hisparse_resolve_residency(...)` → 产出 `phys_topk`、`valid_counts` 与紧凑 miss 列表 `(miss_host_rows, miss_gpu_rows, miss_counts)`；
-   - `laoyao_ops.hisparse_gather_compact(...)` → 零拷贝 UVA 将缺失行从 `host_mla_cache[l]` 拉入 `gpu_mla_slab[l]`；
+   - `q_proj` 后通过 `ctx.fork_join` 双流重叠：
+     - 主流顺序执行 Indexer 打分 + `dsa_topk_select` → `laoyao_ops.hisparse_resolve_residency` → `laoyao_ops.hisparse_gather_compact`（统一路径，不再为 `seq_len <= index_topk` 分叉到 `dense_mla_fwd`）；
+     - 副流 `_aux_stream` 并行执行 `W_UK` 吸收 `bmm` + `mla_q_concat_quant` → `q_mla`，完全隐藏查询制备延迟（常规 HBM DSA Decode 同享该双流重叠）；
    - `laoyao_ops.sparse_mla_fwd(q_mla, gpu_mla_slab[l], phys_topk, valid_counts=valid_counts, ...)` → `mla_value_gate` → `o_proj`。
 4. **GPU 驱动单核 UVA 异步镜像（`kernels/hisparse_mirror.py`，零 `.tolist()`、零 Host Sync）**：
    - 紧接 `dspark_rejection_sample` 之后，直接读取设备侧 `req_slots`、`seq_len_before` 与 `commit_lens`，在 `_d2h_stream` 上发射**单次**跨全部 24 层的 GPU UVA 写入核 `mirror_decode_rows_uva`（仅 `tp_rank == 0` 写入共享 `memfd`，核内自动跳过 `q_i >= commit_len` 的被拒草稿行与槽 0 padding）；
    - 在统一单图 Decode 下直接作为图内分叉流与 Draft 并行并在图尾汇回主流（关键路径零新增延迟，且保证在 `AsyncOutputSender` 发送 `WorkerOutput` / `KVManager::confirm()` 发布新满页前 100% 落盘 HostDRAM）；Eager 路径在 `_d2h_stream` 上异步执行，由 `AsyncOutputSender` 凭 `_ev_d2h` 事件收口并在下步开头做 GPU 侧 `wait_event` 隔离。
 5. **Eager Prefill 兼容路径（`role == hybrid`）**：
-   - Prefill 步不占用常驻 Resident 池：24 层共享 1 层临时 GPU 工作区 `ws_mla`，每层由 `_h2d_stream` 拉入历史前缀行 → Prologue 写入本 chunk 新行并经 `_d2h_stream` 与本层 MLA/MoE 计算重叠异步回写 HostDRAM → 同步复制末 2 页至 GPU Active Tail 以无缝转入 Decode → 直接在 `ws_mla` 上调用 `sparse_mla_fwd`。
+   - Prefill 步不占用常驻 Resident 池：步初一次性构建跨 24 层复用的历史行映射表 `(hist_host_rows, hist_dst_rows, hist_mask)`；每层通过单核 `laoyao_ops.hisparse_gather_plan` 零拷贝 UVA 拉入历史前缀行（PDL 直连 `dsa_fused_prologue`，消除逐层 CPU DMA 描述符拼装与双流事件切换）→ Prologue 写入本 chunk 新行并经 `_d2h_stream` 与本层 MLA/MoE 计算重叠异步回写 HostDRAM → 同步复制末 2 页至 GPU Active Tail 以无缝转入 Decode → 直接在 `ws_mla` 上调用 `sparse_mla_fwd`。
 
 ---
 
 ## `laoyaoOps` 算子边界与接口契约
 
-HiSparse Decode + MTP + Full CUDA Graph 闭环直接接入 `laoyaoOps` 2 个 Blackwell SM100/SM103 离线 AOT 算子（TVM-FFI + PDL，零 `.item()`、零运行时 JIT、零片外 scratch、全量通过 `torch.cuda.set_sync_debug_mode("error")`）：
+HiSparse Decode + MTP + Full CUDA Graph 与 Hybrid Prefill 闭环直接接入 `laoyaoOps` 3 个 Blackwell SM100/SM103 离线 AOT 算子（TVM-FFI + PDL，零 `.item()`、零运行时 JIT、零片外 scratch、全量通过 `torch.cuda.set_sync_debug_mode("error")`）：
 
 | 算子 | 职责与核心机制 | 关键输入 / 输出与约束 |
 | --- | --- | --- |
 | **`hisparse_resolve_residency`** | 1 CTA / 请求，跨 MTP 连续请求行在 Shared Memory 内联合去重；快路径直通 3 页环形 Active Tail；未命中走合并访存探测 `dgi` + warp-scan LRU 压紧 + 确定性淘汰分配（支持 PDL） | **In**：`logical_topk [T, K] i32`、`req_slots [T] i32`（`-1` 跳过）、`host_block_table`、`hot_block_table`、`tail_min_page`、`tail_gpu_blocks`、`valid_tokens [1] i32`、`host_num_rows`、`max_union_rows`；<br>**In/Out**：`device_global_indices [R, hot_size] i32`、`lru_slots [R, hot_size] i16`；<br>**Out**（支持预分配静态缓冲）：`out_physical_topk [T, K]`、`out_valid_counts [T]`、`out_miss_host_rows [T, K]`、`out_miss_gpu_rows [T, K]`、`out_miss_counts [T]`；<br>**约束**：`hot_size <= 32768`，动态 smem 覆盖 `q=8, K=2048, hot_size=18432`（< SM103 228 KiB）。 |
 | **`hisparse_gather_compact`** | 1 Warp / 缺失行，固定 grid 读设备侧 `miss_counts[t]`，以 4 路流水线 128-bit `ld.global.cg.v4.u32` / `st.global.cg.v4.u32` 零拷贝 UVA 从 `cudaHostRegisterMapped` HostDRAM 搬运至 `gpu_mla_slab`；OOB 置零防脏读（支持 PDL） | **In**：`host_cache [H_rows, row_bytes] u8`（mapped pinned CPU）、`miss_host_rows [T, K]`、`miss_gpu_rows [T, K]`、`miss_counts [T]`、`block_size`、`gpu_block_stride_bytes`；<br>**Out**：原地写入 `gpu_cache [B, BS, row_bytes] u8`；<br>**约束**：纯字节搬运，`row_bytes % 16 == 0`（兼容 `576B / 656B / 1152B`），C++ 侧校验 `cudaPointerGetAttributes`。 |
+| **`hisparse_gather_plan`** | 1 Warp / 计划行，最高 256 CTA × 32 warps 4 路流水线 128-bit `.cg` 零拷贝 UVA 将 Hybrid Prefill 历史前缀行按步级共享计划拉入单层临时 GPU 工作区 `ws_mla`（支持 PDL） | **In**：`host_cache [H_rows, row_bytes] u8`、`miss_mask [1, N_hist] u8`、`host_rows [1, N_hist] i32`、`dst_rows [1, N_hist] i32`、`block_size`、`gpu_block_stride_bytes`；<br>**Out**：原地写入 `staged_gpu_cache [B_ws, BS, row_bytes] u8`；<br>**约束**：步初构造一次计划跨 24 层零拷贝复用，零逐层 host 描述符分配。 |
 
 ---
 

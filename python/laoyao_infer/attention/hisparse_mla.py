@@ -12,6 +12,7 @@ import math
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import laoyao_ops
+import numpy as np
 import torch
 
 from laoyao_infer.distributed.parallel_state import get_parallel_state
@@ -19,7 +20,7 @@ from laoyao_infer.ipc.wire_codec import FullSlotDelta, GroupSlotDelta, PoolTier
 from laoyao_infer.kernels.hisparse_mirror import mirror_decode_rows_uva
 from laoyao_infer.kernels.kv_copy import copy_kv_pages, copy_kv_row_spans
 from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
-from laoyao_infer.worker.forward_context import StepBatch
+from laoyao_infer.worker.forward_context import ForwardContext, StepBatch
 
 if TYPE_CHECKING:
     from laoyao_infer.attention.mla_dsa_attn import MlaDsaAttention, MlaDsaBackend, MlaDsaMetadata
@@ -56,7 +57,9 @@ class HiSparsePrefillMeta:
 
     total_ws_pages: int
     ws_bt: torch.Tensor                                       # int32 [B, max_tot_pages]
-    hist_h2d_spans: list[tuple[int, int, int, int, int]]      # (host_slot, 0, ws_slot, 0, cnt)
+    hist_host_rows: Optional[torch.Tensor]                    # int32 [1, N_hist] UVA gather plan
+    hist_dst_rows: Optional[torch.Tensor]                     # int32 [1, N_hist] UVA gather plan
+    hist_mask: Optional[torch.Tensor]                         # uint8 [1, N_hist] all-1s mask
     new_d2h_spans: list[tuple[int, int, int, int, int]]       # (ws_slot, off, host_slot, off, cnt)
     tail_src_ws: torch.Tensor                                 # int64 [n_tail]
     tail_dst_gpu: torch.Tensor                                # int64 [n_tail]
@@ -384,7 +387,8 @@ class HiSparseMlaExecutor:
         max_tot_pages = max(1, math.ceil(max_seq_len / self.page_size))
         ws_bt_cpu = torch.zeros((bs, max_tot_pages), dtype=torch.int32)
         ws_cursor = 1
-        hist_h2d_spans: list[tuple[int, int, int, int, int]] = []
+        hist_host_parts: list[np.ndarray] = []
+        hist_dst_parts: list[np.ndarray] = []
         new_d2h_spans: list[tuple[int, int, int, int, int]] = []
         new_slot_map_cpu: list[int] = []
         tail_src_ws_list: list[int] = []
@@ -400,9 +404,12 @@ class HiSparseMlaExecutor:
             if tot_pages > 0:
                 ws_bt_cpu[req_i, :tot_pages] = torch.arange(ws_base, ws_base + tot_pages, dtype=torch.int32)
 
-            # History rows [0, begin) already in HostDRAM -> H2D into ws_mla_raw.
+            # History rows [0, begin) already in HostDRAM -> single-kernel UVA hisparse_gather_plan into ws_mla_raw.
             for p_idx, off, cnt in _iter_page_spans(0, begin, self.page_size):
-                hist_h2d_spans.append((host_pages[p_idx] + 1, off, ws_base + p_idx, off, cnt))
+                h_row = (host_pages[p_idx] + 1) * self.page_size + off
+                d_row = (ws_base + p_idx) * self.page_size + off
+                hist_host_parts.append(np.arange(h_row, h_row + cnt, dtype=np.int32))
+                hist_dst_parts.append(np.arange(d_row, d_row + cnt, dtype=np.int32))
 
             # New chunk rows [begin, sl) written by prologue into ws_mla_raw -> D2H persist to HostDRAM.
             for pos in range(begin, sl):
@@ -424,10 +431,21 @@ class HiSparseMlaExecutor:
         slot_map = torch.tensor(new_slot_map_cpu, dtype=torch.int32, device=dev)
         if batch.slot_valid_mask is not None:
             slot_map = torch.where(batch.slot_valid_mask, slot_map, -1).contiguous()
+        hist_host_rows: Optional[torch.Tensor] = None
+        hist_dst_rows: Optional[torch.Tensor] = None
+        hist_mask: Optional[torch.Tensor] = None
+        if hist_host_parts:
+            h_np = hist_host_parts[0] if len(hist_host_parts) == 1 else np.concatenate(hist_host_parts)
+            d_np = hist_dst_parts[0] if len(hist_dst_parts) == 1 else np.concatenate(hist_dst_parts)
+            hist_host_rows = torch.from_numpy(h_np).unsqueeze(0).to(dev, non_blocking=True)
+            hist_dst_rows = torch.from_numpy(d_np).unsqueeze(0).to(dev, non_blocking=True)
+            hist_mask = torch.ones((1, int(h_np.shape[0])), dtype=torch.uint8, device=dev)
         meta_pf = HiSparsePrefillMeta(
             total_ws_pages=ws_cursor - 1,
             ws_bt=ws_bt_cpu.to(dev, non_blocking=True),
-            hist_h2d_spans=hist_h2d_spans,
+            hist_host_rows=hist_host_rows,
+            hist_dst_rows=hist_dst_rows,
+            hist_mask=hist_mask,
             new_d2h_spans=new_d2h_spans,
             tail_src_ws=torch.tensor(tail_src_ws_list, dtype=torch.long, device=dev),
             tail_dst_gpu=torch.tensor(tail_dst_gpu_list, dtype=torch.long, device=dev),
@@ -446,10 +464,7 @@ class HiSparseMlaExecutor:
         self._cg_miss_gpu = torch.zeros((max_tok, top_k), dtype=torch.int32, device=dev)
         self._cg_miss_counts = torch.zeros((max_tok,), dtype=torch.int32, device=dev)
 
-    def prepare_metadata_for_capture(
-        self, bs: int, static_batch: StepBatch, cg_block_table: torch.Tensor
-    ) -> HiSparseDecodeMeta:
-        del static_batch, cg_block_table
+    def prepare_metadata_for_capture(self, bs: int) -> HiSparseDecodeMeta:
         assert (
             self._cg_tok_req_slots is not None
             and self._cg_phys_topk is not None
@@ -482,15 +497,13 @@ class HiSparseMlaExecutor:
         tok_slots = req_slots_l if q == 1 else req_slots_l.repeat_interleave(q)
         self._cg_tok_req_slots[:n_tok].copy_(torch.where(tok_slots > 0, tok_slots, -1).to(torch.int32))
 
-    def forward_mla(
+    def _resolve_and_gather_decode(
         self,
-        q_mla: torch.Tensor,
-        idx_q: Optional[torch.Tensor],
-        idx_weights: Optional[torch.Tensor],
+        idx_q: torch.Tensor,
+        idx_weights: torch.Tensor,
         layer: MlaDsaAttention,
         meta: MlaDsaMetadata,
-    ) -> torch.Tensor:
-        """Unified Decode HiSparse path (100% Full CUDA Graph safe, zero dense/sparse branching)."""
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         assert isinstance(meta.hisparse_meta, HiSparseDecodeMeta)
         assert (
             self.hot_block_table is not None
@@ -506,7 +519,6 @@ class HiSparseMlaExecutor:
         l_idx = layer.local_layer_idx
         hs_meta = meta.hisparse_meta
         # 1. HBM Indexer 打分 + Top-K（复用 MlaDsaBackend 统一打分路径，短序列零开销跳过）。
-        assert idx_q is not None and idx_weights is not None
         logical_topk, _ = backend._score_decode_topk(idx_q, idx_weights, layer, meta, meta.idx_block_table_active)
 
         # 2. SM103 AOT 驻留解析：Active Tail 快路径 + 片上 SMEM 哈希与 LRU Hot Cache 探测/淘汰（带 PDL）。
@@ -540,6 +552,31 @@ class HiSparseMlaExecutor:
             block_size=self.page_size,
             gpu_block_stride_bytes=self._gpu_slab_pool.page_bytes_per_layer,
         )
+        return phys_topk, valid_counts
+
+    def forward_mla(
+        self,
+        q_full: torch.Tensor,
+        idx_q: Optional[torch.Tensor],
+        idx_weights: Optional[torch.Tensor],
+        layer: MlaDsaAttention,
+        meta: MlaDsaMetadata,
+        ctx: ForwardContext,
+    ) -> torch.Tensor:
+        """Unified Decode HiSparse path (100% Full CUDA Graph safe, 2-stream W_UK+q_quant || Indexer+UVA gather)."""
+        assert idx_q is not None and idx_weights is not None
+        backend = self.backend
+        l_idx = layer.local_layer_idx
+        aux_stream = ctx.aux_stream
+        main_stream = torch.cuda.current_stream(backend.device)
+        if aux_stream is not None:
+            q_full.record_stream(aux_stream)
+        (phys_topk, valid_counts), q_mla = ctx.fork_join(
+            lambda: self._resolve_and_gather_decode(idx_q, idx_weights, layer, meta),
+            lambda: layer._prepare_q_mla(q_full, backend),
+        )
+        if aux_stream is not None:
+            q_mla.record_stream(main_stream)
 
         # 4. 单次 sparse_mla_fwd 通读 Active Tail + Hot Cache（零 merge_attn_states）。
         return laoyao_ops.sparse_mla_fwd(
@@ -591,9 +628,7 @@ class HiSparseMlaExecutor:
         ws_ptr = int(ws_raw.data_ptr())
         compute_stream = torch.cuda.current_stream(dev)
         assert (
-            self._h2d_stream is not None
-            and self._d2h_stream is not None
-            and self._ev_h2d is not None
+            self._d2h_stream is not None
             and self._ev_before_d2h is not None
             and self._ev_d2h is not None
         )
@@ -601,31 +636,20 @@ class HiSparseMlaExecutor:
         # 若前一层异步 D2H 仍在读取共享 ws_raw，先等其读完再覆写。
         if l_idx > 0 and pf_meta.new_d2h_spans and get_parallel_state().tp_rank == 0:
             compute_stream.wait_event(self._ev_d2h)
-            if pf_meta.hist_h2d_spans:
-                self._h2d_stream.wait_event(self._ev_d2h)
 
-        # 1. 拉取历史前缀页到单层临时 GPU 工作区。
-        if pf_meta.hist_h2d_spans:
-            self._ev_before_d2h.record(compute_stream)
-            self._h2d_stream.wait_event(self._ev_before_d2h)
-            copy_kv_row_spans(
-                src_base=host_layer_ptr,
-                src_layer_stride=0,
-                src_page_bytes=page_bytes,
-                src_is_host=True,
-                src_device_id=0,
-                dst_base=ws_ptr,
-                dst_layer_stride=0,
-                dst_page_bytes=page_bytes,
-                dst_is_host=False,
-                dst_device_id=dev_id,
-                row_spans=pf_meta.hist_h2d_spans,
-                row_bytes=backend._mla_row_bytes,
-                num_layers=1,
-                stream=self._h2d_stream,
+        # 1. SM103 AOT 零拷贝 UVA 单核拉取历史前缀行到单层临时 GPU 工作区（PDL 直连 prologue）。
+        if pf_meta.hist_host_rows is not None:
+            assert pf_meta.hist_dst_rows is not None and pf_meta.hist_mask is not None
+            ws_u8 = ws_raw.view(-1, self.page_size, backend._mla_row_bytes)
+            laoyao_ops.hisparse_gather_plan(
+                self._host_layer_views[l_idx],
+                ws_u8,
+                pf_meta.hist_mask,
+                pf_meta.hist_host_rows,
+                pf_meta.hist_dst_rows,
+                block_size=self.page_size,
+                gpu_block_stride_bytes=page_bytes,
             )
-            self._ev_h2d.record(self._h2d_stream)
-            compute_stream.wait_event(self._ev_h2d)
 
         # 2. Fused prologue：新 MLA 写入临时工作区 ws_mla，新 Indexer K 直接写入 HBM idx_cache。
         idx_cache = backend.idx_caches[l_idx]
@@ -653,9 +677,7 @@ class HiSparseMlaExecutor:
         idx_q = q_out[:, layer._local_q_dim : layer._local_q_dim + layer._index_q_dim].unflatten(
             1, (layer.index_num_heads, layer.index_head_dim)
         )
-        q_nope, q_pe = q_full.split((layer.qk_nope_head_dim, layer.qk_rope_head_dim), dim=-1)
-        q_nope_abs = torch.bmm(q_nope.transpose(0, 1), layer.w_uk).transpose(0, 1)
-        q_mla = laoyao_ops.mla_q_concat_quant(q_nope_abs, q_pe, q_scale=backend.mla_q_scale)
+        q_mla = layer._prepare_q_mla(q_full, backend)
 
         # 3. 副流异步持久化本步新行到 HostDRAM（仅 tp_rank == 0 写共享 memfd，与本层 MLA+MoE 重叠）并填充 GPU Active Tail 末 2 页。
         if pf_meta.new_d2h_spans and get_parallel_state().tp_rank == 0:

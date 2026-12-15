@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 from typing import Callable
+from unittest.mock import patch
 
+import laoyao_ops
 import numpy as np
 from PIL import Image
 import torch
@@ -17,7 +19,7 @@ if str(PYTHON_ROOT) not in sys.path:
 
 from laoyao_infer.distributed.pcp_layout import PcpStepLayout, zigzag_segment
 from laoyao_infer.ipc.wire_codec import CachedRequestExec, MultimodalItem, NewRequestExec
-from laoyao_infer.models.kimi_k3_vision import KimiK3VisionTower
+from laoyao_infer.models.kimi_k3_vision import KimiK3VisionTower, _1d_sincos_pos_embed
 from laoyao_infer.multimodal.kimi_k3_processor import KimiK3VisionProcessor, navit_resize_image
 from laoyao_infer.multimodal.payload import (
     PrecomputedEmbedsPayload,
@@ -270,16 +272,18 @@ def _reference_moonvit_forward(
     x = x.reshape(pixel_values.shape[0], -1)
 
     pos_w = weights["vision_tower.patch_embed.pos_emb.weight"].float()
+    max_t = max(t for t, _, _ in grid_thws)
+    time_w = _1d_sincos_pos_embed(pos_w.shape[-1], max(4, max_t)).to(device=x.device)
     pos_parts = []
     for t, h, w in grid_thws:
-        assert t == 1
         p2 = (
             F.interpolate(pos_w.permute(2, 0, 1).unsqueeze(0), size=(h, w), mode="bilinear")
             .squeeze(0)
             .permute(1, 2, 0)
             .reshape(h * w, -1)
         )
-        pos_parts.append(p2)
+        p3 = p2 if t == 1 else (p2.unsqueeze(0).repeat(t, 1, 1) + time_w[:t]).reshape(-1, pos_w.shape[-1])
+        pos_parts.append(p3)
     x = x + torch.cat(pos_parts, dim=0)
 
     # Complex 2D RoPE matching Rope2DPosEmbRepeated.
@@ -294,7 +298,7 @@ def _reference_moonvit_forward(
     x_cis = torch.polar(torch.ones((n, head_dim // 4), device=x.device), torch.outer(x_pos, freqs))
     y_cis = torch.polar(torch.ones((n, head_dim // 4), device=x.device), torch.outer(y_pos, freqs))
     table = torch.cat([x_cis.unsqueeze(-1), y_cis.unsqueeze(-1)], dim=-1).reshape(max_h, max_w, -1)
-    freqs_cis = torch.cat([table[:h, :w].reshape(-1, head_dim // 2) for _, h, w in grid_thws], dim=0)
+    freqs_cis = torch.cat([table[:h, :w].reshape(-1, head_dim // 2).repeat(t, 1) for t, h, w in grid_thws], dim=0)
 
     eps_vit = float(torch.finfo(torch.float32).eps)
     lengths = [t * h * w for t, h, w in grid_thws]
@@ -330,9 +334,11 @@ def _reference_moonvit_forward(
 
     x = F.rms_norm(x, (x.shape[-1],), weights["vision_tower.encoder.final_layernorm.weight"].float(), eps=eps_vit)
     results = []
-    for seq, (_, h, w) in zip(x.split(lengths, dim=0), grid_thws):
+    for seq, (t, h, w) in zip(x.split(lengths, dim=0), grid_thws):
         nh, nw = h // 2, w // 2
-        merged = seq.view(nh, 2, nw, 2, -1).permute(0, 2, 1, 3, 4).reshape(nh * nw, -1)
+        v = seq.view(t, nh, 2, nw, 2, -1)
+        v = v.mean(dim=0) if t > 1 else v.squeeze(0)
+        merged = v.permute(0, 2, 1, 3, 4).reshape(nh * nw, -1)
         proj = F.linear(
             F.gelu(F.linear(merged, weights["mm_projector.proj.0.weight"].float())),
             weights["mm_projector.proj.2.weight"].float(),
@@ -398,22 +404,36 @@ def test_kimi_k3_vision_tower_numerical_parity_gpu() -> None:
         tower.load_weight(k, v)
     tower.verify_loaded()
 
-    # Mixed-resolution 2-image batch: (1, 4, 6) and (1, 6, 4) -> 24 + 24 patches -> 6 + 6 tokens.
-    grid_thws = [(1, 4, 6), (1, 6, 4)]
-    pix = torch.randn((48, 3, 14, 14), generator=gen, dtype=torch.bfloat16).to(device)
     gpu_weights = {k: v.to(device) for k, v in weights.items()}
 
-    actual = tower(pix, grid_thws)
-    ref = _reference_moonvit_forward(gpu_weights, pix, grid_thws, num_heads=4, qkv_hidden=256, proj_eps=1e-5)
+    # Test both image-only (2D vision_patch_merge) and mixed image+video (3D temporal mean-pool + counts).
+    for label, grid_thws in (
+        ("images", [(1, 4, 6), (1, 6, 4)]),
+        ("image+video", [(1, 4, 6), (3, 6, 4)]),
+    ):
+        total_patches = sum(t * h * w for t, h, w in grid_thws)
+        pix = torch.randn((total_patches, 3, 14, 14), generator=gen, dtype=torch.bfloat16).to(device)
+        with (
+            patch("laoyao_ops.varlen_mha_fwd", wraps=laoyao_ops.varlen_mha_fwd) as mha_spy,
+            patch("laoyao_ops.fused_add_rmsnorm", wraps=laoyao_ops.fused_add_rmsnorm) as norm_spy,
+            patch("laoyao_ops.gelu", wraps=laoyao_ops.gelu) as gelu_spy,
+            patch("laoyao_ops.vision_patch_merge", wraps=laoyao_ops.vision_patch_merge) as merge_spy,
+        ):
+            actual = tower(pix, grid_thws)
+            assert mha_spy.call_count == 2
+            assert norm_spy.call_count == 4
+            assert gelu_spy.call_count == 3
+            assert merge_spy.call_count == 1
+        ref = _reference_moonvit_forward(gpu_weights, pix, grid_thws, num_heads=4, qkv_hidden=256, proj_eps=1e-5)
 
-    assert len(actual) == 2
-    for out_a, out_r in zip(actual, ref):
-        assert out_a.shape == out_r.shape
-        cos = F.cosine_similarity(out_a.float().flatten(), out_r.float().flatten(), dim=0).item()
-        max_diff = (out_a.float() - out_r.float()).abs().max().item()
-        assert cos > 0.9999, f"cosine similarity too low: {cos}"
-        assert max_diff < 0.03, f"max_diff too high: {max_diff}"
-    print(f"MoonViT3d parity OK: cos={cos:.6f}, max_diff={max_diff:.5f}")
+        assert len(actual) == len(grid_thws)
+        for out_a, out_r in zip(actual, ref):
+            assert out_a.shape == out_r.shape
+            cos = F.cosine_similarity(out_a.float().flatten(), out_r.float().flatten(), dim=0).item()
+            max_diff = (out_a.float() - out_r.float()).abs().max().item()
+            assert cos > 0.9999, f"{label} cosine similarity too low: {cos}"
+            assert max_diff < 0.03, f"{label} max_diff too high: {max_diff}"
+        print(f"MoonViT3d ({label}) laoyaoOps parity OK: cos={cos:.6f}, max_diff={max_diff:.5f}")
 
 
 def main() -> None:

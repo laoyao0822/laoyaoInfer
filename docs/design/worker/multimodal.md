@@ -154,15 +154,16 @@ void extend(std::span<const std::int32_t> tokens,
 | --- | --- | --- |
 | **Patch Embed** | `vision_tower.patch_embed.proj.weight` (`[1024, 3, 14, 14]`) | 非重叠 14×14 patch 线性投影（无 bias，等价 `[N_patches, 588] @ W^T` 单次 GEMM） |
 | **2D 插值位置编码** | `vision_tower.patch_embed.pos_emb.weight` (`[64, 64, 1024]`) | `divided_fixed`：按每张图 `(h, w)` 对 `[1, 1024, 64, 64]` 做 `bilinear`（`align_corners=False`）双线性插值并加到 patch 隐态 |
-| **27 层 ViT Encoder** | `vision_tower.encoder.blocks.{0..26}.{norm0,norm1,wqkv,wo,mlp.fc0,mlp.fc1}.weight` | `hidden=1024`, `qkv=1536`（12 heads × 128, `wqkv=[4608, 1024]`, `wo=[1024, 1536]`）, `mlp=4096`（`gelu_pytorch_tanh`）, 全 RMSNorm（直调 `laoyao_ops.rmsnorm`）, 无 bias；应用 `Rope2DPosEmbRepeated`（`theta=10000`）与**双向非因果**按图隔离 Self-Attention（B300 上直走 PyTorch Flash/cuDNN SDPA，零新 CUDA 核） |
-| **Final Norm & Spatial Merge** | `vision_tower.encoder.final_layernorm.weight` (`[1024]`) | `laoyao_ops.rmsnorm` 后按 `sd2_tpool`（`merge_kernel_size=[2, 2]`）把每张图 `[t, h, w, 1024]` 空间 2×2 拼接并时序均值池化为 `[(h/2)*(w/2), 4096]` |
-| **PatchMergerV2 Projector** | `mm_projector.{proj.0,proj.2,post_norm}.weight` | `Linear(4096→4096, no bias) → GELU → Linear(4096→7168, no bias) → RMSNorm(7168, eps=1e-5)` |
+| **27 层 ViT Encoder** | `vision_tower.encoder.blocks.{0..26}.{norm0,norm1,wqkv,wo,mlp.fc0,mlp.fc1}.weight` | `hidden=1024`, `qkv=1536`（12 heads × 128, `wqkv=[4608, 1024]`, `wo=[1024, 1536]`）, `mlp=4096`（原地 `laoyao_ops.gelu(..., approximate="tanh")`）, 无 bias；全 27 层残差加与 RMSNorm 合并为 `laoyao_ops.fused_add_rmsnorm`（`H=1024` 静态特化）；`rotary_embedding` 2D RoPE + 单核 `laoyao_ops.varlen_mha_fwd(is_causal=False)` 零拷贝消费 strided `q/k/v` |
+| **Final Norm & Spatial Merge** | `vision_tower.encoder.final_layernorm.weight` (`[1024]`) | 与末层 MLP 残差融合进 `fused_add_rmsnorm` 后，由单核 `laoyao_ops.vision_patch_merge` 完成 `sd2_tpool`（`merge_kernel_size=[2, 2]`）空间 2×2 拼接与时序均值池化（2D 图像/3D 视频统一输出 `[N_merged, 4096]`） |
+| **PatchMergerV2 Projector** | `mm_projector.{proj.0,proj.2,post_norm}.weight` | `Linear(4096→4096, no bias) → 原地 laoyao_ops.gelu → Linear(4096→7168, no bias) → 原地 laoyao_ops.rmsnorm(7168, eps=1e-5)` |
 
-- **现有 `laoyaoOps` 算子复用**：
-  - `rmsnorm`：直接覆盖全部 27 层 `norm0`/`norm1`、`final_layernorm` 与 `mm_projector.post_norm`；
-  - `rotary_embedding(..., is_neox_style=False)`：将 2D 网格预计算为扁平 FP32 `cos_sin_cache [max_h * max_w, 128]`，以 `flat_pos = y * max_w + x` 单次原地旋转 packed `q`/`k` 零拷贝视图，**无需单独的 2D RoPE 核**；
-  - `skinny_bf16_gemm` / cuBLASLt：覆盖 `patch_embed`（重排为单次 GEMM）、`wqkv`、`wo`（可融合残差）、`mlp.fc0`/`fc1` 与 `mm_projector`；
-  - 双向变长 Self-Attention：在 `laoyaoOps` 提供 `varlen_mha_fwd(is_causal=False)` 前直调 PyTorch 2.x cuDNN/Flash SDPA（按图隔离），后续可无感切换为单次 varlen AOT 核消除多图循环启动开销。
+- **SM103 `laoyaoOps` AOT 全栈加速**：
+  - `rmsnorm` / `fused_add_rmsnorm`（`H=1024` 静态特化）：首层 `rmsnorm` 起步，27 层内 54 处 `residual += delta` + `RMSNorm` 全部原地融合并复用 `attn_out`/`mlp_out` 输出缓冲，末层直融 `final_layernorm`，`mm_projector.post_norm` 原地执行；
+  - `rotary_embedding(..., is_neox_style=False)`：将 2D 网格预计算为扁平 FP32 `cos_sin_cache`，单次原地旋转 packed `q`/`k` 零拷贝视图；
+  - `varlen_mha_fwd(..., is_causal=False)`：SM103 tcgen05 双向变长 FlashAttention，单核零拷贝直吃 strided `xqkv[:, 0/1/2]`，彻底消除逐图 Python 循环与 `transpose/copy_` 开销；
+  - `gelu(..., out=...)`：27 层 ViT MLP（`approximate="tanh"`）与 `mm_projector` 全部原地 BF16 激活，零额外中间缓冲；
+  - `vision_patch_merge`：单核融合 `sd2_tpool` 2×2 空间聚拢拼接（`max_t == 1` 走 2D 位精确快路径）与时序均值池化（`max_t > 1` 走 3D FP32 累加）。
 
 ### 2. LLM 主干接入与 `PCP8` 并行编码
 

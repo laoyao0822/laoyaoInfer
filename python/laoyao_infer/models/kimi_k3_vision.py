@@ -1,13 +1,14 @@
 """Kimi K3.1 Pro vision encoder (`MoonViT3d` + `PatchMergerV2`) backed by laoyaoOps SM103 AOT kernels.
 
 Matches the 168 BF16 weights (`vision_tower.*` and `mm_projector.*`, ~0.84 GiB) in
-`/mnt/beegfs/models/Kimi-K3.1-Pro` with exact 2D RoPE (`laoyao_ops.rotary_embedding(..., is_neox_style=False)`),
-RMSNorm (`laoyao_ops.rmsnorm`), and per-image bidirectional Flash/cuDNN SDPA.
+`/mnt/beegfs/models/Kimi-K3.1-Pro` using SM103 AOT `rotary_embedding` (2D RoPE),
+`varlen_mha_fwd`, `rmsnorm` / `fused_add_rmsnorm` (H=1024 specialized), in-place `gelu`,
+and fused `vision_patch_merge` (`sd2_tpool` spatial gather-concat + temporal mean-pool).
 """
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 
 import laoyao_ops
 import numpy as np
@@ -78,6 +79,7 @@ class _MoonVision3dPatchEmbed(nn.Module):
             torch.empty((pos_emb_height, pos_emb_width, out_dim), dtype=dtype, device=device),
             requires_grad=False,
         )
+        self._pos_emb_nchw: Optional[torch.Tensor] = None
         self.register_buffer(
             "time_weight",
             _1d_sincos_pos_embed(out_dim, pos_emb_time).to(device=device),
@@ -97,26 +99,32 @@ class _MoonVision3dPatchEmbed(nn.Module):
                 f"patch_embed.pos_emb.weight shape mismatch: expected {tuple(self.pos_emb_weight.shape)}, got {tuple(tensor.shape)}"
             )
         self.pos_emb_weight.data.copy_(tensor.to(dtype=self.pos_emb_weight.dtype, device=self.pos_emb_weight.device))
+        self._pos_emb_nchw = self.pos_emb_weight.permute(2, 0, 1).unsqueeze(0).contiguous()
 
     def _get_pos_embeds(self, grid_thws: Sequence[tuple[int, int, int]]) -> torch.Tensor:
         out_parts: list[torch.Tensor] = []
         base_hw = (self.pos_emb_height, self.pos_emb_width)
+        interp_cache: dict[tuple[int, int], torch.Tensor] = {}
         for t, h, w in grid_thws:
             if t > self.pos_emb_time:
                 raise ValueError(f"grid time {t} exceeds init_pos_emb_time {self.pos_emb_time}")
             if (h, w) == base_hw:
                 pos_2d = self.pos_emb_weight.flatten(end_dim=1)
             else:
-                pos_2d = (
-                    F.interpolate(
-                        self.pos_emb_weight.permute(2, 0, 1).unsqueeze(0),
-                        size=(h, w),
-                        mode=self.interpolation_mode,
+                pos_2d = interp_cache.get((h, w))
+                if pos_2d is None:
+                    nchw = (
+                        self._pos_emb_nchw
+                        if self._pos_emb_nchw is not None
+                        else self.pos_emb_weight.permute(2, 0, 1).unsqueeze(0).contiguous()
                     )
-                    .squeeze(0)
-                    .permute(1, 2, 0)
-                    .flatten(end_dim=1)
-                )
+                    pos_2d = (
+                        F.interpolate(nchw, size=(h, w), mode=self.interpolation_mode)
+                        .squeeze(0)
+                        .permute(1, 2, 0)
+                        .reshape(h * w, self.out_dim)
+                    )
+                    interp_cache[(h, w)] = pos_2d
             if t == 1:
                 pos_3d = pos_2d
             else:
@@ -169,6 +177,41 @@ class _Rope2DCache(nn.Module):
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
 
+def _build_tpool_merge_indices(
+    grid_thws: Sequence[tuple[int, int, int]],
+    merge_kernel_size: tuple[int, int],
+) -> tuple[np.ndarray, Optional[np.ndarray], list[int]]:
+    """Build packed int32 gather indices (+ optional frame counts) for `laoyao_ops.vision_patch_merge`."""
+    kh, kw = merge_kernel_size
+    s = kh * kw
+    token_counts = [(h // kh) * (w // kw) for _, h, w in grid_thws]
+    max_t = max(t for t, _, _ in grid_thws)
+    idx_parts: list[np.ndarray] = []
+    offset = 0
+    if max_t == 1:
+        for _, h, w in grid_thws:
+            nh, nw = h // kh, w // kw
+            grid = np.arange(h * w, dtype=np.int32).reshape(nh, kh, nw, kw)
+            idx_parts.append(grid.transpose(0, 2, 1, 3).reshape(nh * nw, s) + offset)
+            offset += h * w
+        idx = idx_parts[0] if len(idx_parts) == 1 else np.concatenate(idx_parts, axis=0)
+        return np.ascontiguousarray(idx), None, token_counts
+
+    cnt_parts: list[np.ndarray] = []
+    for t, h, w in grid_thws:
+        nh, nw = h // kh, w // kw
+        grid = np.arange(t * h * w, dtype=np.int32).reshape(t, nh, kh, nw, kw)
+        grid = grid.transpose(1, 3, 2, 4, 0).reshape(nh * nw, s, t) + offset
+        if t < max_t:
+            grid = np.concatenate((grid, np.zeros((nh * nw, s, max_t - t), dtype=np.int32)), axis=2)
+        idx_parts.append(grid)
+        cnt_parts.append(np.full((nh * nw,), t, dtype=np.int32))
+        offset += t * h * w
+    idx = idx_parts[0] if len(idx_parts) == 1 else np.concatenate(idx_parts, axis=0)
+    cnt = cnt_parts[0] if len(cnt_parts) == 1 else np.concatenate(cnt_parts, axis=0)
+    return np.ascontiguousarray(idx), np.ascontiguousarray(cnt), token_counts
+
+
 class _MoonViTEncoderBlock(nn.Module):
     def __init__(
         self,
@@ -192,55 +235,33 @@ class _MoonViTEncoderBlock(nn.Module):
         self.fc0 = _LinearWeight(hidden_dim, mlp_dim, dtype, device)
         self.fc1 = _LinearWeight(mlp_dim, hidden_dim, dtype, device)
 
-    def _attention(
+    def attention(
         self,
         x: torch.Tensor,
-        lengths: Sequence[int],
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
         positions: torch.Tensor,
         cos_sin: torch.Tensor,
     ) -> torch.Tensor:
         total_tokens = x.shape[0]
         xqkv = self.wqkv(x).view(total_tokens, 3, self.num_heads, self.head_dim)
-        q = xqkv[:, 0]
-        k = xqkv[:, 1]
-        v = xqkv[:, 2]
+        q, k, v = xqkv[:, 0], xqkv[:, 1], xqkv[:, 2]
         laoyao_ops.rotary_embedding(positions, q, k, cos_sin, is_neox_style=False)
+        attn_out = laoyao_ops.varlen_mha_fwd(
+            q,
+            k,
+            v,
+            cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            sm_scale=self.scale,
+            is_causal=False,
+        )
+        return self.wo(attn_out.reshape(total_tokens, self.qkv_hidden_size))
 
-        if len(lengths) == 1:
-            attn_out = F.scaled_dot_product_attention(
-                q.transpose(0, 1).unsqueeze(0),
-                k.transpose(0, 1).unsqueeze(0),
-                v.transpose(0, 1).unsqueeze(0),
-                is_causal=False,
-                scale=self.scale,
-            )
-            attn_flat = attn_out.squeeze(0).transpose(0, 1).reshape(total_tokens, self.qkv_hidden_size)
-        else:
-            attn_flat = torch.empty((total_tokens, self.qkv_hidden_size), dtype=x.dtype, device=x.device)
-            offset = 0
-            for seq_len in lengths:
-                end = offset + seq_len
-                out_i = F.scaled_dot_product_attention(
-                    q[offset:end].transpose(0, 1).unsqueeze(0),
-                    k[offset:end].transpose(0, 1).unsqueeze(0),
-                    v[offset:end].transpose(0, 1).unsqueeze(0),
-                    is_causal=False,
-                    scale=self.scale,
-                )
-                attn_flat[offset:end].copy_(out_i.squeeze(0).transpose(0, 1).reshape(seq_len, self.qkv_hidden_size))
-                offset = end
-        return self.wo(attn_flat)
-
-    def forward(
-        self,
-        hidden: torch.Tensor,
-        lengths: Sequence[int],
-        positions: torch.Tensor,
-        cos_sin: torch.Tensor,
-    ) -> torch.Tensor:
-        hidden = hidden + self._attention(self.norm0(hidden), lengths, positions, cos_sin)
-        mlp_out = self.fc1(F.gelu(self.fc0(self.norm1(hidden)), approximate="tanh"))
-        return hidden + mlp_out
+    def mlp(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.fc0(x)
+        laoyao_ops.gelu(y, approximate="tanh", out=y)
+        return self.fc1(y)
 
 
 class KimiK3VisionTower(nn.Module):
@@ -278,6 +299,18 @@ class KimiK3VisionTower(nn.Module):
         self.projector_act = str(vision_config.get("projector_hidden_act", "gelu"))
         if self.projector_act not in ("gelu", "gelu_pytorch_tanh"):
             raise ValueError(f"unsupported projector_hidden_act: {self.projector_act!r}")
+        if dtype != torch.bfloat16:
+            raise ValueError(f"KimiK3VisionTower requires torch.bfloat16 for SM103 AOT kernels, got {dtype}")
+        if self.num_layers <= 0 or (self.hidden_size % 8) != 0 or (self.text_hidden_size % 8) != 0:
+            raise ValueError(
+                f"KimiK3VisionTower requires num_layers > 0 and 8-aligned hidden/text dims, "
+                f"got layers={self.num_layers}, hidden={self.hidden_size}, text_hidden={self.text_hidden_size}"
+            )
+        if (self.qkv_hidden_size % self.num_heads) != 0 or (self.qkv_hidden_size // self.num_heads) not in (64, 128):
+            raise ValueError(
+                f"KimiK3VisionTower requires head_dim in {{64, 128}} for varlen_mha_fwd, "
+                f"got qkv_hidden_size={self.qkv_hidden_size}, num_heads={self.num_heads}"
+            )
 
         self.patch_embed = _MoonVision3dPatchEmbed(
             out_dim=self.hidden_size,
@@ -373,25 +406,15 @@ class KimiK3VisionTower(nn.Module):
         hidden: torch.Tensor,
         grid_thws: Sequence[tuple[int, int, int]],
     ) -> list[torch.Tensor]:
-        kh, kw = self.merge_kernel_size
-        lengths = [t * h * w for t, h, w in grid_thws]
-        seqs = hidden.split(lengths, dim=0)
-        merged_list: list[torch.Tensor] = []
-        token_counts: list[int] = []
-        for seq, (t, h, w) in zip(seqs, grid_thws):
-            nh, nw = h // kh, w // kw
-            v = seq.view(t, nh, kh, nw, kw, self.hidden_size)
-            if t > 1:
-                v = v.mean(dim=0)
-            else:
-                v = v.squeeze(0)
-            merged = v.permute(0, 2, 1, 3, 4).reshape(nh * nw, kh * kw * self.hidden_size)
-            merged_list.append(merged)
-            token_counts.append(nh * nw)
-
-        batched = merged_list[0] if len(merged_list) == 1 else torch.cat(merged_list, dim=0)
+        idx_np, cnt_np, token_counts = _build_tpool_merge_indices(grid_thws, self.merge_kernel_size)
+        merge_idx = torch.from_numpy(idx_np).to(device=hidden.device, non_blocking=True)
+        counts = None if cnt_np is None else torch.from_numpy(cnt_np).to(device=hidden.device, non_blocking=True)
+        batched = laoyao_ops.vision_patch_merge(hidden, merge_idx, counts)
         approx = "tanh" if self.projector_act == "gelu_pytorch_tanh" else "none"
-        proj = self.post_norm(self.proj_2(F.gelu(self.proj_0(batched), approximate=approx)))
+        p0 = self.proj_0(batched)
+        laoyao_ops.gelu(p0, approximate=approx, out=p0)
+        proj = self.proj_2(p0)
+        laoyao_ops.rmsnorm(proj, self.post_norm.weight, self.projector_ln_eps, out=proj)
         if len(token_counts) == 1:
             return [proj]
         return list(proj.split(token_counts, dim=0))
@@ -412,8 +435,26 @@ class KimiK3VisionTower(nn.Module):
         hidden = self.patch_embed(pixel_values, grid_thws)
         cos_sin = self.rope_2d.build_cos_sin(grid_thws)
         positions = torch.arange(total_patches, dtype=torch.int32, device=hidden.device)
-        for block in self.blocks:
+        cu_list = [0]
+        for length in lengths:
+            cu_list.append(cu_list[-1] + length)
+        cu_seqlens = torch.tensor(cu_list, dtype=torch.int32, device=hidden.device)
+        max_seqlen = max(lengths)
+
+        residual = hidden
+        first_block = self.blocks[0]
+        assert isinstance(first_block, _MoonViTEncoderBlock)
+        h = laoyao_ops.rmsnorm(residual, first_block.norm0.weight, _VIT_RMS_EPS)
+        num_blocks = len(self.blocks)
+        for idx, block in enumerate(self.blocks):
             assert isinstance(block, _MoonViTEncoderBlock)
-            hidden = block(hidden, lengths, positions, cos_sin)
-        hidden = self.final_layernorm(hidden)
-        return self._merge_and_project(hidden, grid_thws)
+            attn_out = block.attention(h, cu_seqlens, max_seqlen, positions, cos_sin)
+            h, residual = laoyao_ops.fused_add_rmsnorm(
+                attn_out, residual, block.norm1.weight, _VIT_RMS_EPS, out=attn_out
+            )
+            mlp_out = block.mlp(h)
+            next_norm = self.blocks[idx + 1].norm0 if idx + 1 < num_blocks else self.final_layernorm
+            h, residual = laoyao_ops.fused_add_rmsnorm(
+                mlp_out, residual, next_norm.weight, _VIT_RMS_EPS, out=mlp_out
+            )
+        return self._merge_and_project(h, grid_thws)

@@ -262,6 +262,11 @@ class ModelRunner:
         self._aux_stream: Optional[torch.cuda.Stream] = None
         self._aux_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
         self._init_ep_buffers()
+        if self._aux_stream is None and any(
+            isinstance(b, MlaDsaBackend) and b.index_topk > 0 for b in self.target_attn_backends
+        ):
+            self._aux_stream = torch.cuda.Stream(device=self.device)
+            self._aux_events = (torch.cuda.Event(), torch.cuda.Event())
 
         self.sampler = Sampler()
         self.request_slots = RequestSlots(

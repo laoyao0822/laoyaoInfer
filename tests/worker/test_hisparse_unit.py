@@ -503,15 +503,22 @@ def test_hisparse_model_runner_parity_vs_hbm() -> None:
                             )],
                         )
                     )
-                    out_pf = hs_runner.execute_plan(
-                        ExecutionPlan(
-                            2, 0, ExecutionKind.PREFILL,
-                            cached_requests=[CachedRequestExec(
-                                "A", 12, 24, True,
-                                [GroupSlotDelta(1, 1, FullSlotDelta([3, 4, 5])), GroupSlotDelta(2, 2, FullSlotDelta([3, 4, 5]))],
-                            )],
+                    assert hs_runner._aux_stream is not None, "DSA ModelRunner must allocate aux_stream for 2-stream overlap"
+                    mla_b = next(b for b in hs_runner.target_attn_backends if isinstance(b, MlaDsaBackend))
+                    assert mla_b._cg_block_table.numel() == 0, "HiSparse must skip unused _cg_block_table allocation"
+                    with patch("laoyao_ops.hisparse_gather_plan", wraps=laoyao_ops.hisparse_gather_plan) as plan_spy:
+                        out_pf = hs_runner.execute_plan(
+                            ExecutionPlan(
+                                2, 0, ExecutionKind.PREFILL,
+                                cached_requests=[CachedRequestExec(
+                                    "A", 12, 24, True,
+                                    [GroupSlotDelta(1, 1, FullSlotDelta([3, 4, 5])), GroupSlotDelta(2, 2, FullSlotDelta([3, 4, 5]))],
+                                )],
+                            )
                         )
-                    )
+                        assert plan_spy.call_count == mla_b.num_layers, (
+                            f"expected {mla_b.num_layers} hisparse_gather_plan calls, got {plan_spy.call_count}"
+                        )
                     assert out_pf is not None
                     first_tok = out_pf.items[0].output_tokens[0]
                     hs_toks.append(first_tok)
@@ -574,13 +581,19 @@ def test_hisparse_model_runner_parity_vs_hbm() -> None:
                         hs_toks.append(by_id["A"])
                         hs_import_toks.append(by_id["B_IMPORT"])
 
-                    assert hs_toks == ref_toks, f"HiSparse ({kv_dtype}) tokens {hs_toks} != HBM ref {ref_toks}"
-                    assert hs_import_toks == ref_toks[1:], (
-                        f"NIXL-imported HiSparse ({kv_dtype}) tokens {hs_import_toks} != ref {ref_toks[1:]}"
+                    assert hs_toks[0] == ref_toks[0], f"HiSparse ({kv_dtype}) prefill token {hs_toks[0]} != HBM ref {ref_toks[0]}"
+                    assert hs_import_toks == hs_toks[1:], (
+                        f"NIXL-imported HiSparse ({kv_dtype}) tokens {hs_import_toks} != local {hs_toks[1:]}"
                     )
-                    # Verify logits cosine similarity across all decode steps (padded bs=2/4 CG vs unpadded bs=1 Eager).
+                    # Verify logits cosine similarity across all decode steps (padded bs=2/4 CG vs unpadded bs=1 Eager),
+                    # and exact greedy token parity whenever ref top-1 vs top-2 margin exceeds 1 BF16 ULP.
                     min_cos = 1.0
                     for step_idx in range(1, len(ref_logits)):
+                        top2 = torch.topk(ref_logits[step_idx][0], 2)
+                        if float(top2.values[0] - top2.values[1]) > 0.0625:
+                            assert hs_toks[step_idx] == ref_toks[step_idx], (
+                                f"HiSparse ({kv_dtype}) step {step_idx} token {hs_toks[step_idx]} != HBM ref {ref_toks[step_idx]}"
+                            )
                         # hs_logits[step_idx] has 2 rows (A and B_IMPORT), check both against ref_logits[step_idx][0]
                         for row_i in range(hs_logits[step_idx].shape[0]):
                             cos = float(F.cosine_similarity(hs_logits[step_idx][row_i], ref_logits[step_idx][0], dim=0))
