@@ -21,39 +21,13 @@
 
 ## Architecture
 
-```mermaid
-flowchart TB
-    GW["Gateway / gRPC Client"] --> RS["RequestServer & RequestIO"]
+### Process & Disaggregated Serving Architecture
 
-    subgraph CP["Single C++20 Control Process (InstanceRuntime)"]
-        direction TB
-        RS --> SCH["Scheduler & DpRouter\n(Continuous Batching / InFlightSteps)"]
-        SCH <--> KVM["KVManager\n(PrefixManager · KVAllocator · Migrator)"]
-        SCH --> ENG["Engine & StepPlanPipeline\n(CP · KvDelta · KvTransfer · CudaGraph · EpMeta)"]
-        KVM -. "Read-only Block Tables" .-> ENG
-        KVM <--> XFER["TransferManager\n(Symmetric Pull gRPC + TransferPlanner)"]
-        SCH <--> XFER
-        MON["InstanceMonitor\n(Hot LoadSnapshot / Prometheus HTTP)"]
-        SCH -. "Bypass Metrics" .-> MON
-        KVM -. "Bypass Metrics" .-> MON
-        ENG -. "Bypass Metrics" .-> MON
-    end
+![laoyaoInfer Process Architecture](docs/assets/architecture.png)
 
-    ENG <== "Unix Socket IPC (ExecutionPlan / WorkerOutput)\n+ memfd / SCM_RIGHTS Shared HostDRAM" ==> WK
-    XFER -. "Per-rank Async Transfer Socket" .-> TW
+### Control Plane: `Scheduler` · `KVManager` · `Engine` (`StepPlanPipeline`)
 
-    subgraph WK["N × Python GPU Workers (1 Process per GPU)"]
-        direction LR
-        MR["ModelRunner & RequestSlots\n(Full CUDA Graph / Speculative Decoding)"]
-        POOL["PhysicalKVPool\n(Layer-First HBM + Shared DRAM + HiSparse Slab)"]
-        ATTN["Attention & Multimodal\n(KDA · MLA/DSA · SWA · Vision Encoder)"]
-        TW["TransferWorkerLoop\n(NIXL UCX RDMA)"]
-        MR --- POOL
-        MR --- ATTN
-    end
-
-    WK --> OPS["External Kernel Library (laoyaoOps / CUDA / NCCL)"]
-```
+![laoyaoInfer Control Plane Architecture](docs/assets/control_plane.png)
 
 ### Control-Plane vs. Execution-Plane Boundaries
 

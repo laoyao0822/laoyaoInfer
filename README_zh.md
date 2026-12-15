@@ -21,39 +21,13 @@
 
 ## 系统架构
 
-```mermaid
-flowchart TB
-    GW["Gateway / gRPC 客户端"] --> RS["RequestServer 与 RequestIO"]
+### 推理服务进程架构
 
-    subgraph CP["单实例 C++20 控制进程 (InstanceRuntime)"]
-        direction TB
-        RS --> SCH["Scheduler 与 DpRouter\n(Continuous Batching / InFlightSteps)"]
-        SCH <--> KVM["KVManager\n(PrefixManager · KVAllocator · Migrator)"]
-        SCH --> ENG["Engine 与 StepPlanPipeline\n(CP · KvDelta · KvTransfer · CudaGraph · EpMeta)"]
-        KVM -. "只读块表" .-> ENG
-        KVM <--> XFER["TransferManager\n(对称 Pull gRPC + TransferPlanner)"]
-        SCH <--> XFER
-        MON["InstanceMonitor\n(热负载 LoadSnapshot / Prometheus HTTP)"]
-        SCH -. "旁路采集" .-> MON
-        KVM -. "旁路采集" .-> MON
-        ENG -. "旁路采集" .-> MON
-    end
+![laoyaoInfer 推理服务进程架构](docs/assets/architecture.png)
 
-    ENG <== "Unix Socket IPC (ExecutionPlan / WorkerOutput)\n+ memfd / SCM_RIGHTS 整机共享 HostDRAM" ==> WK
-    XFER -. "每 Rank 独立异步传输通道" .-> TW
+### 控制面内部架构：`Scheduler` · `KVManager` · `Engine`（`StepPlanPipeline`）
 
-    subgraph WK["N × Python GPU Worker (每卡 1 进程)"]
-        direction LR
-        MR["ModelRunner 与 RequestSlots\n(Full CUDA Graph / 投机解码)"]
-        POOL["PhysicalKVPool\n(Layer-First HBM + 共享 DRAM + HiSparse Slab)"]
-        ATTN["Attention 与多模态\n(KDA · MLA/DSA · SWA · Vision Encoder)"]
-        TW["TransferWorkerLoop\n(NIXL UCX RDMA)"]
-        MR --- POOL
-        MR --- ATTN
-    end
-
-    WK --> OPS["独立算子库 (laoyaoOps / CUDA / NCCL)"]
-```
+![laoyaoInfer 控制面架构](docs/assets/control_plane.png)
 
 ### 控制面与执行面职责边界
 
