@@ -628,6 +628,9 @@ class IpcSocket:
     def __init__(self, fd: int) -> None:
         self._sock = socket.socket(fileno=fd)
 
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
     def send_frame(self, frame: bytes) -> None:
         self._sock.sendall(frame)
 

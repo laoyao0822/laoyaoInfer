@@ -16,6 +16,8 @@ _DEFAULT_REGISTER_CHUNK_BYTES = 64 << 30  # 64 GiB per cudaHostRegister chunk
 _CUDA_HOST_REGISTER_MAPPED = 0x02
 _CU_POINTER_ATTRIBUTE_MEMORY_TYPE = 2
 _CU_MEMORYTYPE_HOST = 1
+_MADV_DONTFORK = 10
+_MADV_DONTDUMP = 16
 
 
 @functools.cache
@@ -25,6 +27,8 @@ def _libc() -> ctypes.CDLL:
     lib.mlock.restype = ctypes.c_int
     lib.munlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     lib.munlock.restype = ctypes.c_int
+    lib.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    lib.madvise.restype = ctypes.c_int
     return lib
 
 
@@ -156,6 +160,14 @@ class SharedPinnedBuffer:
             probe = ctypes.c_char.from_buffer(self._mm)
             self._base_ptr = ctypes.addressof(probe)
             del probe
+
+            if sys.platform == "linux":
+                # 禁止百 GB 级 HostDRAM KV 池进入 core dump 或被子进程 COW 继承（避免 fork 页表爆炸与崩溃卡死）。
+                libc = _libc()
+                for advice, name in ((_MADV_DONTDUMP, "MADV_DONTDUMP"), (_MADV_DONTFORK, "MADV_DONTFORK")):
+                    if libc.madvise(self._base_ptr, self._mapped_bytes, advice) != 0:
+                        err_no = ctypes.get_errno()
+                        raise OSError(err_no, f"madvise({name}, {self._mapped_bytes} bytes) failed: {os.strerror(err_no)}")
 
             if register_cuda:
                 cudart = torch.cuda.cudart()

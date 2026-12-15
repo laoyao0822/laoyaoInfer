@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import time
+from dataclasses import dataclass
+import os
 from typing import Any, Sequence
 
-from nixl._api import nixl_agent, nixl_agent_config
+from nixl._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
 
 from laoyao_infer.ipc.wire_codec import PoolTier, RegisteredPoolInfo
 from laoyao_infer.kv_pool.pool_store import PhysicalKVPool
 from laoyao_infer.kv_transfer.base import TransferOp, WorkerTransferBackend
 
-_POLL_SLEEP_SECONDS = 0.00005
+_DEFAULT_NIXL_NUM_THREADS = 4
 _MAX_DRAM_MR_CHUNK_BYTES = 64 << 30  # 64 GiB per NIXL DRAM MR chunk (matches cudaHostRegister chunking)
 
 
@@ -23,17 +24,41 @@ def _tier_to_nixl_mem(tier: PoolTier) -> str:
     raise ValueError(f"unsupported PoolTier for NIXL: {tier}")
 
 
+def _resolve_num_threads() -> int:
+    raw = os.environ.get("LAOYAO_NIXL_NUM_THREADS")
+    if raw is None:
+        return _DEFAULT_NIXL_NUM_THREADS
+    num_threads = int(raw)
+    if num_threads < 0:
+        raise ValueError(f"LAOYAO_NIXL_NUM_THREADS must be >= 0, got {num_threads}")
+    return num_threads
+
+
+@dataclass
+class _NixlBatchToken:
+    op_str: str
+    remote_agent: str
+    all_handles: list[Any]
+    pending: list[Any]
+
+
 class NixlTransferBackend(WorkerTransferBackend):
-    """Per-rank NIXL UCX transfer backend with progress thread enabled."""
+    """Per-rank NIXL UCX transfer backend with concurrent multi-peer posting and RW thread sync."""
 
     def __init__(self, agent_name: str) -> None:
         if not agent_name:
             raise ValueError("NixlTransferBackend requires non-empty agent_name")
         self._agent_name = agent_name
-        cfg = nixl_agent_config(enable_prog_thread=True, backends=["UCX"])
+        # 默认限制 UCX num_threads=4 避免与 NVSHMEM/DeepEP 争抢 mlx5 NIC UAR 门铃页，并启用 RW 并发锁。
+        cfg = nixl_agent_config(
+            enable_prog_thread=True,
+            num_threads=_resolve_num_threads(),
+            backends=["UCX"],
+            sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_RW,
+        )
         self._agent: Any = nixl_agent(agent_name, cfg)
         self._reg_handles: list[Any] = []
-        self._loaded_peers: set[str] = set()
+        self._loaded_peers: dict[str, bytes] = {}
 
     @property
     def agent_name(self) -> str:
@@ -91,31 +116,40 @@ class NixlTransferBackend(WorkerTransferBackend):
             raise RuntimeError("NixlTransferBackend has been closed")
         return bytes(self._agent.get_agent_metadata())
 
+    def _invalidate_peer(self, agent_name: str) -> None:
+        if self._agent is None or agent_name not in self._loaded_peers:
+            return
+        self._loaded_peers.pop(agent_name, None)
+        self._agent.remove_remote_agent(agent_name)
+
     def load_remote_agent(self, agent_name: str, metadata: bytes) -> None:
         if self._agent is None:
             raise RuntimeError("NixlTransferBackend has been closed")
-        if agent_name in self._loaded_peers:
+        prev = self._loaded_peers.get(agent_name)
+        if prev == metadata:
             return
+        if prev is not None:
+            self._invalidate_peer(agent_name)
         loaded = self._agent.add_remote_agent(metadata)
         loaded_name = loaded.decode("utf-8") if isinstance(loaded, bytes) else str(loaded)
         if loaded_name != agent_name:
             raise RuntimeError(
                 f"NIXL add_remote_agent name mismatch: expected {agent_name!r}, got {loaded_name!r}"
             )
-        self._loaded_peers.add(agent_name)
+        self._loaded_peers[agent_name] = metadata
 
-    def execute_batch(self, is_write: bool, remote_agent: str, ops: Sequence[TransferOp]) -> None:
+    def submit_batch(self, is_write: bool, remote_agent: str, ops: Sequence[TransferOp]) -> _NixlBatchToken:
         if self._agent is None:
             raise RuntimeError("NixlTransferBackend has been closed")
+        op_str = "WRITE" if is_write else "READ"
         if not ops:
-            return
+            return _NixlBatchToken(op_str=op_str, remote_agent=remote_agent, all_handles=[], pending=[])
 
         # NIXL get_xfer_descs 按单个 mem_type 组织描述符，因此按 (local_tier, remote_tier) 分组并发提交。
         grouped: dict[tuple[PoolTier, PoolTier], list[TransferOp]] = {}
         for op in ops:
             grouped.setdefault((op.local_tier, op.remote_tier), []).append(op)
 
-        op_str = "WRITE" if is_write else "READ"
         handles: list[Any] = []
         pending: list[Any] = []
         try:
@@ -137,22 +171,41 @@ class NixlTransferBackend(WorkerTransferBackend):
                     raise RuntimeError(f"NIXL transfer returned ERR immediately (op={op_str}, peer={remote_agent})")
                 if state != "DONE":
                     pending.append(handle)
-
-            while pending:
-                # 轮询间隙短睡释放 GIL，避免阻塞主推理线程的 forward / IPC。
-                time.sleep(_POLL_SLEEP_SECONDS)
-                next_pending: list[Any] = []
-                for handle in pending:
-                    state = self._agent.check_xfer_state(handle)
-                    if state == "DONE":
-                        continue
-                    if state == "ERR":
-                        raise RuntimeError(f"NIXL transfer failed (op={op_str}, peer={remote_agent})")
-                    next_pending.append(handle)
-                pending = next_pending
-        finally:
+        except Exception:
             for handle in handles:
                 self._agent.release_xfer_handle(handle)
+            self._invalidate_peer(remote_agent)
+            raise
+        return _NixlBatchToken(op_str=op_str, remote_agent=remote_agent, all_handles=handles, pending=pending)
+
+    def poll_batch(self, token: _NixlBatchToken) -> bool:
+        if not token.pending:
+            return True
+        if self._agent is None:
+            raise RuntimeError("NixlTransferBackend has been closed")
+        next_pending: list[Any] = []
+        for handle in token.pending:
+            try:
+                state = self._agent.check_xfer_state(handle)
+            except Exception:
+                self._invalidate_peer(token.remote_agent)
+                raise
+            if state == "DONE":
+                continue
+            if state == "ERR":
+                self._invalidate_peer(token.remote_agent)
+                raise RuntimeError(f"NIXL transfer failed (op={token.op_str}, peer={token.remote_agent})")
+            next_pending.append(handle)
+        token.pending = next_pending
+        return not next_pending
+
+    def release_batch(self, token: _NixlBatchToken) -> None:
+        if self._agent is None or not token.all_handles:
+            return
+        for handle in token.all_handles:
+            self._agent.release_xfer_handle(handle)
+        token.all_handles.clear()
+        token.pending.clear()
 
     def close(self) -> None:
         if self._agent is None:

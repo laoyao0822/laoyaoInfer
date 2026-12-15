@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import laoyao_ops
 import torch
 import torch.nn as nn
@@ -129,6 +131,8 @@ class AttnResidual(nn.Module):
         out_norm_w: torch.Tensor,
         nvb: int,
         write_prefix: bool = False,
+        *,
+        delta: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return laoyao_ops.attn_residual(
             prefix,
@@ -138,4 +142,5 @@ class AttnResidual(nn.Module):
             nvb=nvb,
             eps=self.eps,
             write_prefix=write_prefix,
+            delta=delta,
         )

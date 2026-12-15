@@ -68,6 +68,20 @@ class Sampler(nn.Module):
         assert meta.top_k is not None
         return laoyao_ops.top_k_top_p_sample(logits, meta.temperatures, meta.top_p, meta.top_k, u)
 
+    def warmup(self, dtype: torch.dtype, device: torch.device) -> None:
+        """Pre-load all 4 sampling AOT CUDA modules at startup to prevent lazy cuKernelSetAttribute/NCCL deadlocks."""
+        logits = torch.zeros((1, 8), dtype=dtype, device=device)
+        temp = torch.ones((1,), dtype=torch.float32, device=device)
+        top_p = torch.ones((1,), dtype=torch.float32, device=device)
+        top_k = torch.full((1,), 4, dtype=torch.int32, device=device)
+        seed = torch.zeros((1,), dtype=torch.int64, device=device)
+        pos = torch.zeros((1,), dtype=torch.int32, device=device)
+        u = torch.full((1,), 0.5, dtype=torch.float32, device=device)
+        laoyao_ops.argmax_sample(logits)
+        laoyao_ops.gumbel_noised_argmax(logits, temp, seed, pos)
+        laoyao_ops.top_p_sample(logits, temp, top_p, u)
+        laoyao_ops.top_k_top_p_sample(logits, temp, top_p, top_k, u)
+
     def forward(
         self,
         logits: torch.Tensor,

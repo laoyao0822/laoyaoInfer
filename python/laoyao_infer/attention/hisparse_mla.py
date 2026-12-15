@@ -113,14 +113,16 @@ class HiSparseMlaExecutor:
         self._h2d_stream: Optional[torch.cuda.Stream] = None
         self._d2h_stream: Optional[torch.cuda.Stream] = None
         self._ev_h2d: Optional[torch.cuda.Event] = None
+        self._ev_tail_h2d_layers: list[torch.cuda.Event] = []
         self._ev_before_d2h: Optional[torch.cuda.Event] = None
         self._ev_d2h: Optional[torch.cuda.Event] = None
+        self._ev_prefill_d2h: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
         self._ev_before_d2h_cg: Optional[torch.cuda.Event] = None
         self._ev_d2h_cg: Optional[torch.cuda.Event] = None
         self._d2h_pending = False
         self._ones_commit: Optional[torch.Tensor] = None
 
-        self._prefill_ws_raw: Optional[torch.Tensor] = None
+        self._prefill_ws_raws: list[Optional[torch.Tensor]] = [None, None]
 
         # Static Full CUDA Graph state (populated in init_cuda_graph_state).
         self._cg_q_per_req = 1
@@ -231,8 +233,10 @@ class HiSparseMlaExecutor:
         self._h2d_stream = torch.cuda.Stream(device=dev, priority=compute_prio)
         self._d2h_stream = torch.cuda.Stream(device=dev, priority=bg_prio)
         self._ev_h2d = torch.cuda.Event()
+        self._ev_tail_h2d_layers = [torch.cuda.Event() for _ in range(num_layers)]
         self._ev_before_d2h = torch.cuda.Event()
         self._ev_d2h = torch.cuda.Event(blocking=True)
+        self._ev_prefill_d2h = (torch.cuda.Event(), torch.cuda.Event())
         self._ev_before_d2h_cg = torch.cuda.Event()
         self._ev_d2h_cg = torch.cuda.Event()
         self._d2h_pending = False
@@ -270,8 +274,10 @@ class HiSparseMlaExecutor:
             self._d2h_stream.synchronize()
             self._d2h_stream = None
         self._ev_h2d = None
+        self._ev_tail_h2d_layers = []
         self._ev_before_d2h = None
         self._ev_d2h = None
+        self._ev_prefill_d2h = None
         self._ev_before_d2h_cg = None
         self._ev_d2h_cg = None
         self._d2h_pending = False
@@ -289,7 +295,7 @@ class HiSparseMlaExecutor:
         self.dgi = None
         self.lru_slots = None
         self._lru_init_row = None
-        self._prefill_ws_raw = None
+        self._prefill_ws_raws = [None, None]
         self._cg_tok_req_slots = None
         self._cg_phys_topk = None
         self._cg_valid_counts = None
@@ -320,10 +326,18 @@ class HiSparseMlaExecutor:
         self.lru_slots[:, idx, :] = self._lru_init_row.view(1, 1, self.hot_size)
         self.tail_min_page.index_fill_(0, idx, 0)
 
-    def prepare_step_tail_restore(self, items: Sequence[tuple[Any, int]], *, is_decode: bool) -> None:
+    def prepare_step_tail_restore(
+        self,
+        items: Sequence[tuple[Any, int]],
+        *,
+        is_decode: bool,
+        per_layer: bool = False,
+        backend_idx: int = 0,
+        layer_ready_events: Optional[dict[tuple[int, int], torch.cuda.Event]] = None,
+    ) -> Optional[dict[tuple[int, int], torch.cuda.Event]]:
         """H2D-restore only the trailing <= 2 pages into Active Tail for newly imported/prefix-hit Decode reqs."""
         if not is_decode or self._host_mla_pool is None or self._gpu_slab_pool is None:
-            return
+            return layer_ready_events
         pairs: list[tuple[int, int]] = []
         for req, slot in items:
             if req.begin <= 0 or self._tail_restored[slot]:
@@ -337,11 +351,29 @@ class HiSparseMlaExecutor:
                 pairs.append((host_pages[p], tail_gpu[p % 3] - 1))
             self._tail_restored[slot] = True
 
-        if pairs:
-            assert self._h2d_stream is not None and self._ev_h2d is not None
+        if not pairs:
+            return layer_ready_events
+        assert self._h2d_stream is not None and self._ev_h2d is not None
+        if not per_layer:
             copy_kv_pages([(self._host_mla_pool, self._gpu_slab_pool, pairs)], stream=self._h2d_stream)
             self._ev_h2d.record(self._h2d_stream)
             torch.cuda.current_stream(self.backend.device).wait_event(self._ev_h2d)
+            return layer_ready_events
+
+        out_events = dict(layer_ready_events) if layer_ready_events is not None else {}
+        for l_idx in range(self.backend.num_layers):
+            prev_ev = out_events.get((backend_idx, l_idx))
+            if prev_ev is not None:
+                self._h2d_stream.wait_event(prev_ev)
+            copy_kv_pages(
+                [(self._host_mla_pool, self._gpu_slab_pool, pairs)],
+                stream=self._h2d_stream,
+                layer_idx=l_idx,
+            )
+            ev = self._ev_tail_h2d_layers[l_idx]
+            ev.record(self._h2d_stream)
+            out_events[(backend_idx, l_idx)] = ev
+        return out_events
 
     def compute_tail_slot_mapping(
         self,
@@ -592,16 +624,14 @@ class HiSparseMlaExecutor:
             block_size=self.page_size,
         )
 
-    def _get_prefill_ws(self, total_ws_pages: int, page_bytes: int) -> torch.Tensor:
+    def _get_prefill_ws(self, slot: int, total_ws_pages: int, page_bytes: int) -> torch.Tensor:
         need = total_ws_pages + 1
-        if (
-            self._prefill_ws_raw is None
-            or self._prefill_ws_raw.shape[0] < need
-            or self._prefill_ws_raw.shape[1] != page_bytes
-        ):
-            self._prefill_ws_raw = torch.empty((need, page_bytes), dtype=torch.uint8, device=self.backend.device)
-            self._prefill_ws_raw[0].zero_()
-        return self._prefill_ws_raw[:need]
+        buf = self._prefill_ws_raws[slot]
+        if buf is None or buf.shape[0] < need or buf.shape[1] != page_bytes:
+            buf = torch.empty((need, page_bytes), dtype=torch.uint8, device=self.backend.device)
+            buf[0].zero_()
+            self._prefill_ws_raws[slot] = buf
+        return buf[:need]
 
     def forward_prefill_layer(
         self,
@@ -620,10 +650,11 @@ class HiSparseMlaExecutor:
         dev = backend.device
         dev_id = 0 if dev.index is None else int(dev.index)
         l_idx = layer.local_layer_idx
+        ws_slot = l_idx & 1
         pf_meta = meta.hisparse_meta
         page_bytes = self._host_mla_pool.page_bytes_per_layer
 
-        ws_raw = self._get_prefill_ws(pf_meta.total_ws_pages, page_bytes)
+        ws_raw = self._get_prefill_ws(ws_slot, pf_meta.total_ws_pages, page_bytes)
         ws_mla = backend._build_mla_views([ws_raw], self.page_size)[0]
         host_layer_ptr = int(self._host_mla_pool.layer_tensor(l_idx).data_ptr())
         ws_ptr = int(ws_raw.data_ptr())
@@ -632,11 +663,12 @@ class HiSparseMlaExecutor:
             self._d2h_stream is not None
             and self._ev_before_d2h is not None
             and self._ev_d2h is not None
+            and self._ev_prefill_d2h is not None
         )
 
-        # 若前一层异步 D2H 仍在读取共享 ws_raw，先等其读完再覆写。
-        if l_idx > 0 and pf_meta.new_d2h_spans and get_parallel_state().tp_rank == 0:
-            compute_stream.wait_event(self._ev_d2h)
+        # 双槽 ping-pong 工作区：仅需等前两层同槽异步 D2H 完成即可覆写，全量重叠跨层 D2H 与 MLA+MoE。
+        if l_idx >= 2 and pf_meta.new_d2h_spans and get_parallel_state().tp_rank == 0:
+            compute_stream.wait_event(self._ev_prefill_d2h[ws_slot])
 
         # 1. SM103 AOT 零拷贝 UVA 单核拉取历史前缀行到单层临时 GPU 工作区（PDL 直连 prologue）。
         if pf_meta.hist_host_rows is not None:
@@ -700,6 +732,7 @@ class HiSparseMlaExecutor:
                 num_layers=1,
                 stream=self._d2h_stream,
             )
+            self._ev_prefill_d2h[ws_slot].record(self._d2h_stream)
             self._ev_d2h.record(self._d2h_stream)
         if pf_meta.tail_dst_gpu.numel() > 0:
             self.gpu_slab_layers[l_idx].index_copy_(0, pf_meta.tail_dst_gpu, ws_raw.index_select(0, pf_meta.tail_src_ws))

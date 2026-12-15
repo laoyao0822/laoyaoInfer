@@ -7,7 +7,6 @@ from typing import Any, Optional, Sequence
 
 import laoyao_ops
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 
 from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase, LinearStateTableMixin
@@ -394,7 +393,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             raw = hbm_pool.layer_tensor(l_idx)  # [B+1, _slot_bytes] uint8
             ssm = raw[:, :ssm_end].view(self.ssm_dtype).unflatten(1, (self.local_num_heads, _KDA_HEAD_DIM, _KDA_HEAD_DIM))
             conv = raw[:, ssm_end:conv_end].view(torch.bfloat16).unflatten(
-                1, (self._conv_state_len, 3 * self.local_d_proj)
+                1, (3 * self.local_d_proj, self._conv_state_len)
             )
             self.ssm_states.append(ssm)
             self.conv_states.append(conv)
@@ -424,7 +423,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
                 self.key_gate_caches,
                 [layer.a_log for layer in self._layers],
                 [layer.dt_bias for layer in self._layers],
-                conv_layout="SD",
+                conv_layout="DS",
             )
             self._state_copy_table = laoyao_ops.pack_kda_state_copy_table(self.ssm_states + self.conv_states)
             self._commit_record_rows = torch.arange(cache_rows, dtype=torch.int32, device=self.device)
@@ -746,18 +745,33 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         w_cnt = self.dp_windows
         tp_size = ps.tp_size
         local_q_lens: list[int] = [] if ctx.is_dummy else list(meta.local_q_lens_cpu or ())
-        gathered_q_lens: list[Optional[list[int]]] = [None] * self.shard_size
-        dist.all_gather_object(gathered_q_lens, local_q_lens, group=ps.kda_tp_group)
-        win_q_lens = [gathered_q_lens[w * tp_size] or [] for w in range(w_cnt)]
-        max_b = max((len(ql) for ql in win_q_lens), default=0)
+        b_local = len(local_q_lens)
+        counts_g = ps.kda_all_gather_int32(torch.tensor([b_local], dtype=torch.int32, device=self.device))
+        win_counts = counts_g.view(w_cnt, tp_size)[:, 0].tolist()
+        max_b = max(win_counts, default=0)
         if max_b == 0:
             meta.prefill_valid_rows = torch.empty((0,), dtype=torch.long, device=self.device)
             return
 
+        local_pack = torch.zeros((max_b, 8), dtype=torch.int32, device=self.device)
+        if b_local > 0:
+            local_pack[:b_local, 0].copy_(meta.in_state_indices)
+            local_pack[:b_local, 1].copy_(meta.out_state_indices)
+            local_pack[:b_local, 2].copy_(meta.has_initial_state.to(torch.int32))
+            if meta.checkpoint_offsets is not None and meta.checkpoint_state_indices is not None:
+                local_pack[:b_local, 3].copy_(meta.checkpoint_offsets)
+                local_pack[:b_local, 4].copy_(meta.checkpoint_state_indices)
+            local_pack[:b_local, 5].copy_(torch.tensor(local_q_lens, dtype=torch.int32, device=self.device))
+
+        gathered = ps.kda_all_gather_int32(local_pack)
+        per_win = gathered.view(w_cnt, tp_size, max_b, 8)[:, 0]  # [W, max_b, 8]
+        q_lens_all = per_win[:, :, 5].tolist()
+
         cu_seqlens_cpu: list[int] = [0]
         valid_rows_cpu: list[int] = []
         active_req_idx: list[int] = []
-        for w, ql_w in enumerate(win_q_lens):
+        for w, b_w in enumerate(win_counts):
+            ql_w = q_lens_all[w][:b_w]
             t_dp_w = sum(ql_w)
             chunk_len_w = (t_dp_w + tp_size - 1) // tp_size if tp_size > 1 else t_dp_w
             for r_i, ql in enumerate(ql_w):
@@ -774,19 +788,9 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         else:
             meta.prefill_valid_rows = torch.tensor(valid_rows_cpu, dtype=torch.long, device=self.device)
 
-        local_pack = torch.zeros((max_b, 8), dtype=torch.int32, device=self.device)
-        b_local = len(local_q_lens)
-        if b_local > 0:
-            local_pack[:b_local, 0].copy_(meta.in_state_indices)
-            local_pack[:b_local, 1].copy_(meta.out_state_indices)
-            local_pack[:b_local, 2].copy_(meta.has_initial_state.to(torch.int32))
-            if meta.checkpoint_offsets is not None and meta.checkpoint_state_indices is not None:
-                local_pack[:b_local, 3].copy_(meta.checkpoint_offsets)
-                local_pack[:b_local, 4].copy_(meta.checkpoint_state_indices)
-
-        gathered = ps.kda_all_gather_int32(local_pack)
-        per_win = gathered.view(w_cnt, tp_size, max_b, 8)[:, 0].reshape(w_cnt * max_b, 8)
-        act = per_win.index_select(0, torch.tensor(active_req_idx, dtype=torch.long, device=self.device))
+        act = per_win.reshape(w_cnt * max_b, 8).index_select(
+            0, torch.tensor(active_req_idx, dtype=torch.long, device=self.device)
+        )
         meta.g_in_state = act[:, 0].contiguous()
         meta.g_out_state = act[:, 1].contiguous()
         meta.g_has_init = act[:, 2].ne(0).contiguous()
@@ -880,7 +884,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             boundary_state_indices=bnd_slots,
             boundary_recovery_lens=bnd_lens,
             lower_bound=self.gate_lower_bound,
-            conv_layout="SD",
+            conv_layout="DS",
         )
 
     def commit_verify_dummy(self) -> None:
@@ -943,7 +947,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
                     token_indx=tok_indx,
                     lower_bound=layer.gate_lower_bound,
                     norm_eps=layer.rms_norm_eps,
-                    conv_layout="SD",
+                    conv_layout="DS",
                 )
                 return out.reshape(num_tokens, layer.local_d_proj)
 
@@ -968,7 +972,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
                 has_initial_state=has_init,
                 lower_bound=layer.gate_lower_bound,
                 norm_eps=layer.rms_norm_eps,
-                conv_layout="SD",
+                conv_layout="DS",
             )
             return out.reshape(num_tokens, layer.local_d_proj)
 
@@ -989,7 +993,7 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             in_state_indices=in_indices,
             has_initial_state=has_init,
             activation="silu",
-            conv_layout="SD",
+            conv_layout="DS",
             checkpoint_offsets=ckpt_offs,
             checkpoint_state_indices=ckpt_slots,
         )

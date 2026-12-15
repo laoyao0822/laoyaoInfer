@@ -97,6 +97,12 @@ int main(int argc, char** argv) {
         signals.start();
 #endif
         runtime->run();
+        if (runtime->engine()) {
+            if (const auto err = runtime->engine()->error()) {
+                std::cerr << "laoyao-infer: " << *err << '\n';
+                return EXIT_FAILURE;
+            }
+        }
     } catch (const std::exception& error) {
         std::cerr << "laoyao-infer: " << error.what() << '\n';
         return EXIT_FAILURE;

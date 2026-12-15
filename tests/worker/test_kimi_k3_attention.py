@@ -273,7 +273,7 @@ def test_kda_prefill_chunked_decode_and_cow() -> None:
             )
         )
         assert bnd_cos > 0.9999 and torch.allclose(
-            v_backend.conv_states[0][2][:3].float(), v_backend.conv_states[0][3][:3].float(), atol=1e-2
+            v_backend.conv_states[0][2][:, :3].float(), v_backend.conv_states[0][3][:, :3].float(), atol=1e-2
         ), f"KDA boundary ckpt ({ssm_dtype}) mismatch: ssm_cos={bnd_cos}"
         v_backend.release_pool()
         v_store.close()

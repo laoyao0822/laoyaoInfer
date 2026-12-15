@@ -19,6 +19,7 @@ from laoyao_infer.layers.linear import (
 )
 from laoyao_infer.layers.norm import RMSNorm
 from laoyao_infer.layers.rotary import RotaryEmbedding
+from laoyao_infer.worker.forward_context import get_forward_context
 
 
 class LlamaAttention(nn.Module):
@@ -115,6 +116,12 @@ class LlamaForCausalLM(nn.Module):
         hidden = self.embed_tokens(input_ids)
         for layer in self.layers:
             hidden = layer(hidden, positions)
+        out_rows = get_forward_context().output_row_indices
+        if out_rows is not None:
+            if out_rows.numel() == 0:
+                return hidden[:0]
+            if out_rows.numel() < hidden.shape[0]:
+                hidden = hidden.index_select(0, out_rows)
         return self.norm(hidden)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:

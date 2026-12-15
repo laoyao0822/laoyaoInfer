@@ -31,6 +31,16 @@ constexpr int kMadvPopulateWrite = MADV_POPULATE_WRITE;
 #else
 constexpr int kMadvPopulateWrite = 23;
 #endif
+#ifdef MADV_DONTFORK
+constexpr int kMadvDontFork = MADV_DONTFORK;
+#else
+constexpr int kMadvDontFork = 10;
+#endif
+#ifdef MADV_DONTDUMP
+constexpr int kMadvDontDump = MADV_DONTDUMP;
+#else
+constexpr int kMadvDontDump = 16;
+#endif
 constexpr std::size_t kMinBytesPerPrefaultThread = std::size_t{64} << 20;  // 64 MiB
 constexpr std::size_t kMaxPrefaultThreads = 16;
 constexpr unsigned long kMpolBind = 2UL;
@@ -53,6 +63,13 @@ void prefault_region(int fd, std::size_t alloc_bytes, std::size_t page_size, boo
         std::size_t len;
         ~UnmapGuard() { (void)::munmap(addr, len); }
     } guard{base, alloc_bytes};
+
+    if (::madvise(base, alloc_bytes, kMadvDontDump) != 0) {
+        throw std::runtime_error(std::string("madvise(MADV_DONTDUMP) failed: ") + std::strerror(errno));
+    }
+    if (::madvise(base, alloc_bytes, kMadvDontFork) != 0) {
+        throw std::runtime_error(std::string("madvise(MADV_DONTFORK) failed: ") + std::strerror(errno));
+    }
 
     if (numa_node >= 0) {
         const std::size_t bits_per_word = sizeof(unsigned long) * 8;

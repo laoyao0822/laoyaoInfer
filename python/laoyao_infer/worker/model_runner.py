@@ -267,6 +267,16 @@ class ModelRunner:
             for b in self.target_attn_backends
             if isinstance(b, MlaDsaBackend) and b.hisparse_executor is not None
         ]
+        self._hisparse_backend_indices: list[int] = [
+            b_idx
+            for b_idx, b in enumerate(self.target_attn_backends)
+            if isinstance(b, MlaDsaBackend) and b.hisparse_executor is not None
+        ]
+        model_layers = getattr(self.model, "layers", None)
+        self._last_layer_has_ep: bool = bool(
+            model_layers and isinstance(getattr(model_layers[-1], "mlp", None), LatentMoE)
+        )
+        self._empty_long = torch.empty((0,), dtype=torch.long, device=self.device)
 
         self._group_map: list[tuple[AttentionBackend, int]] = []
         self._backend_group_ids: list[tuple[int, ...]] = []
@@ -519,6 +529,7 @@ class ModelRunner:
         with set_forward_context(ctx):
             hidden = self.model(dummy_ids, dummy_pos)
             _ = self.model.compute_logits(hidden[:1])
+        self.sampler.warmup(self.dtype, self.device)
         torch.cuda.synchronize(self.device)
 
         peak = max(0, torch.cuda.max_memory_allocated(self.device) - before_alloc)
@@ -692,6 +703,7 @@ class ModelRunner:
         ep_meta: Optional[EpStepMeta] = None,
         is_dummy: bool = False,
         aux_hidden_out: Optional[torch.Tensor] = None,
+        output_row_indices: Optional[torch.Tensor] = None,
         layer_ready_events: Optional[dict[tuple[int, int], torch.cuda.Event]] = None,
         inputs_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -720,6 +732,7 @@ class ModelRunner:
             ep_meta=ep_meta if ps.lockstep_group_size > 1 else None,
             cp_meta=pcp_layout,
             aux_hidden_out=aux_hidden_out,
+            output_row_indices=output_row_indices,
             layer_ready_events=layer_ready_events,
             aux_stream=self._aux_stream,
             aux_events=self._aux_events,
@@ -981,12 +994,17 @@ class ModelRunner:
         if not items:
             return self._emit_immediate(plan, [], self._transfer_executor.poll_completed(), async_sender)
 
+        layer_ready_events = xfer_handles.layer_ready_events if xfer_handles is not None else None
         if self._hisparse_executors:
             is_dec_plan = plan.kind == ExecutionKind.DECODE
-            for hs in self._hisparse_executors:
-                hs.prepare_step_tail_restore(items, is_decode=is_dec_plan)
-
-        layer_ready_events = xfer_handles.layer_ready_events if xfer_handles is not None else None
+            for b_idx, hs in zip(self._hisparse_backend_indices, self._hisparse_executors):
+                layer_ready_events = hs.prepare_step_tail_restore(
+                    items,
+                    is_decode=is_dec_plan,
+                    per_layer=not use_graph,
+                    backend_idx=b_idx,
+                    layer_ready_events=layer_ready_events,
+                )
 
         # 4a. 启用 MTP 的 Decode 步：Full Graph 下单次统一图回放覆盖全部 4 阶段（0 步内微算子间隙）；Eager 走常规分段路径。
         if self.speculator is not None and plan.kind == ExecutionKind.DECODE:
@@ -1099,6 +1117,9 @@ class ModelRunner:
 
         aux_hidden_prefill: Optional[torch.Tensor] = None
         spec_ctx_sel: Optional[torch.Tensor] = None
+        spec_ctx_sel_cpu: Optional[torch.Tensor] = None
+        pcp_out_dst: Optional[torch.Tensor] = None
+        pcp_final_item_indices: list[int] = []
         if use_graph:
             assert plan.graph_meta is not None and self.cuda_graph_runner is not None
             if not batch.is_decode:
@@ -1110,9 +1131,15 @@ class ModelRunner:
         else:
             exec_tokens = local_batch.input_ids.shape[0] if local_batch is not None else batch.input_ids.shape[0]
             if self.speculator is not None:
-                spec_ctx_sel = self.speculator.select_prefill_context_indices(batch, self.request_slots)
+                spec_ctx_sel_cpu = self.speculator.select_prefill_context_indices_cpu(batch, self.request_slots)
+                if spec_ctx_sel_cpu is not None:
+                    spec_ctx_sel = (
+                        self._empty_long
+                        if spec_ctx_sel_cpu.numel() == 0
+                        else spec_ctx_sel_cpu.to(self.device, non_blocking=True)
+                    )
                 need_aux = self.speculator.aux_hidden_size > 0 and (
-                    spec_ctx_sel is None or spec_ctx_sel.numel() > 0
+                    spec_ctx_sel_cpu is None or spec_ctx_sel_cpu.numel() > 0
                 )
                 if need_aux:
                     aux_hidden_prefill = torch.empty(
@@ -1129,6 +1156,29 @@ class ModelRunner:
                     self.model.embed_tokens,
                     pcp_layout=pcp_layout,
                 )
+            if pcp_layout is not None:
+                # C++ CpPlanner 仅在 cp_rank=0 置 req.sample=True，因此用全部 CP rank 严格一致的
+                # `req.end >= prompt_len` 决定是否在本 chunk 末尾做 output_attn_res 与跨 CP 汇聚（中间 chunk 零开销）。
+                pcp_final_global_indices: list[int] = []
+                cu_q = 0
+                for item_i, ((req, slot), ql) in enumerate(zip(items, batch.q_lens_cpu)):
+                    cu_q += ql
+                    if req.end >= self.request_slots.prompt_len(slot):
+                        pcp_final_item_indices.append(item_i)
+                        pcp_final_global_indices.append(cu_q - 1)
+                    elif req.sample:
+                        raise RuntimeError(
+                            f"PCP request {req.request_id} set sample=True before prompt_len "
+                            f"(end={req.end} < prompt_len={self.request_slots.prompt_len(slot)})"
+                        )
+                if pcp_final_global_indices:
+                    output_row_indices, pcp_out_dst = pcp_layout.select_local_rows(
+                        pcp_final_global_indices, self.device
+                    )
+                else:
+                    output_row_indices = self._empty_long
+            else:
+                output_row_indices = batch.logits_indices
             hidden_states = self._run_forward(
                 batch,
                 local_batch=local_batch,
@@ -1136,28 +1186,35 @@ class ModelRunner:
                 ep_meta=plan.ep_meta,
                 is_dummy=False,
                 aux_hidden_out=aux_hidden_prefill,
+                output_row_indices=output_row_indices,
                 layer_ready_events=layer_ready_events,
                 inputs_embeds=inputs_embeds,
             )
 
-        # 5. 仅对 sample=True 请求计算 logits、跨 TP 广播采样结果并原地写回 last_sampled_token。
+        # 5. 仅对终态 chunk 执行跨 CP 汇聚，并仅对 sample=True 请求计算 logits 与采样。
         sampled_tokens_gpu: Optional[torch.Tensor] = None
         if pcp_layout is not None:
-            all_req_last = batch.cu_seqlens_q[1:].long() - 1
-            req_last_hidden = pcp_layout.gather_selected_global(hidden_states, all_req_last)
-            if sampled_req_slots:
-                sampled_item_idx = torch.tensor(
-                    [i for i, (req, _slot) in enumerate(items) if req.sample],
-                    dtype=torch.long,
-                    device=self.device,
+            if pcp_final_item_indices:
+                assert pcp_out_dst is not None
+                req_last_hidden = pcp_layout.gather_trimmed_selected(
+                    hidden_states, pcp_out_dst, len(pcp_final_item_indices)
                 )
-                sampled_hidden = req_last_hidden.index_select(0, sampled_item_idx)
-                logits = self.model.compute_logits(sampled_hidden)
-                sampling_meta = self.request_slots.sampling_metadata(sampled_req_slots, sampled_positions)
-                sampled_tokens_gpu = self.sampler(logits, output_rank=self.output_rank, meta=sampling_meta)
-                self.request_slots.update_sampled_tokens(sampled_req_slots, sampled_tokens_gpu)
+                if sampled_req_slots:
+                    if len(sampled_req_slots) == len(pcp_final_item_indices):
+                        sampled_hidden = req_last_hidden
+                    else:
+                        sampled_pos_in_final = [
+                            pos for pos, item_i in enumerate(pcp_final_item_indices) if items[item_i][0].sample
+                        ]
+                        sampled_hidden = req_last_hidden.index_select(
+                            0, torch.tensor(sampled_pos_in_final, dtype=torch.long, device=self.device)
+                        )
+                    logits = self.model.compute_logits(sampled_hidden)
+                    sampling_meta = self.request_slots.sampling_metadata(sampled_req_slots, sampled_positions)
+                    sampled_tokens_gpu = self.sampler(logits, output_rank=self.output_rank, meta=sampling_meta)
+                    self.request_slots.update_sampled_tokens(sampled_req_slots, sampled_tokens_gpu)
         elif sampled_req_slots:
-            sampled_hidden = hidden_states.index_select(0, batch.logits_indices)
+            sampled_hidden = hidden_states.index_select(0, batch.logits_indices) if use_graph else hidden_states
             logits = self.model.compute_logits(sampled_hidden)
             sampling_meta = (
                 self.request_slots.sampling_metadata(sampled_req_slots, sampled_positions)
@@ -1178,7 +1235,10 @@ class ModelRunner:
                     )
                 else:
                     aux_hidden_root = pcp_layout.gather_selected_global_on_root(
-                        aux_hidden_prefill, spec_ctx_sel, root_global_rank=self.output_rank
+                        aux_hidden_prefill,
+                        spec_ctx_sel,
+                        root_global_rank=self.output_rank,
+                        global_indices_cpu=spec_ctx_sel_cpu,
                     )
                 if self.rank == self.output_rank:
                     self.speculator.on_prefill_step(
@@ -1219,12 +1279,28 @@ class ModelRunner:
 
         if self._kv_transfer_enabled and not batch.is_decode:
             # Prefill 步可能立刻经单边 RDMA READ 导出给远端 Decode/Prefill，确保所有参与 rank 的 KV 写入已落盘。
-            torch.cuda.current_stream(self.device).synchronize()
+            # 非 HiSparse 且末层 MLP 含覆盖 cp/tp 组的集合通信（EP MoE / TP AllReduce）时，全部层 KV 写入已通过
+            # 硬件集合通信 happens-before output_rank 主流完成，配合 AsyncOutputSender 的 GPU Event 即可零阻塞可见。
             ps = get_parallel_state()
-            if pcp_layout is not None:
-                dist.barrier(group=ps.cp_group)
-            elif ps.tp_size > 1:
-                dist.barrier(group=ps.tp_group)
+            ordered_by_compute = (
+                not self._hisparse_executors
+                and (
+                    pcp_layout is None
+                    or (
+                        ps.ep_size == ps.cp_size
+                        and ps.cp_ranks == ps.ep_ranks
+                        and self._last_layer_has_ep
+                    )
+                )
+            )
+            if not ordered_by_compute:
+                torch.cuda.current_stream(self.device).synchronize()
+                if pcp_layout is not None:
+                    dist.barrier(group=ps.cp_group)
+                elif ps.tp_size > 1:
+                    dist.barrier(group=ps.tp_group)
+            elif async_sender is None and self.rank == self.output_rank:
+                torch.cuda.current_stream(self.device).synchronize()
 
         side_events = self._collect_side_events()
         self.record_kv_ready(side_events)

@@ -105,6 +105,15 @@ class Speculator(ABC):
     def on_dummy_decode_step(self) -> None:
         """Lockstep participation on Dummy ranks after a Decode target verify step (e.g. cross-DP KDA commit)."""
 
+    def select_prefill_context_indices_cpu(
+        self,
+        batch: StepBatch,
+        slots: RequestSlots,
+    ) -> Optional[torch.Tensor]:
+        """Optional CPU int64 subset of global prefill token indices needing draft context-KV (`None` = all)."""
+        del batch, slots
+        return None
+
     def select_prefill_context_indices(
         self,
         batch: StepBatch,

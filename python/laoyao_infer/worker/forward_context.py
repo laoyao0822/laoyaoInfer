@@ -46,6 +46,7 @@ class ForwardContext:
     cp_meta: Any = None
     pp_meta: Any = None
     aux_hidden_out: Optional[torch.Tensor] = None  # bf16 [T, num_aux * H], preallocated for MTP/DSpark tapping
+    output_row_indices: Optional[torch.Tensor] = None  # int64 [K] optional local row subset for final norm/AttnRes
     layer_ready_events: Optional[dict[tuple[int, int], torch.cuda.Event]] = None
     aux_stream: Optional[torch.cuda.Stream] = None
     aux_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None

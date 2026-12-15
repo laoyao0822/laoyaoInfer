@@ -367,8 +367,10 @@ def test_unified_mtp_decode_graph_parity_and_transfer_event_hook() -> None:
                 rtol=1e-3,
             ), f"HostDRAM UVA mirror BF16 k_pe diverged ({rej_method}) between Eager and Unified Graph"
 
-    # Also test TransferWorkerLoop invokes on_before_transfer before execute_batch.
+    # Also test TransferWorkerLoop invokes on_before_transfer and overlaps multi-peer submissions concurrently.
     called: list[str] = []
+    submitted_peers: list[str] = []
+    polls_left: dict[str, int] = {"peer0": 2, "peer1": 1}
 
     class _DummyTransferBackend(WorkerTransferBackend):
         agent_name = "dummy"
@@ -376,8 +378,17 @@ def test_unified_mtp_decode_graph_parity_and_transfer_event_hook() -> None:
         def register_pool(self, pool): raise NotImplementedError
         def load_remote_agent(self, agent_name: str, metadata: bytes) -> None:
             called.append(f"load:{agent_name}")
-        def execute_batch(self, is_write: bool, remote_agent: str, ops) -> None:
-            called.append(f"exec:{is_write}:{remote_agent}")
+        def submit_batch(self, is_write: bool, remote_agent: str, ops):
+            called.append(f"submit:{is_write}:{remote_agent}")
+            submitted_peers.append(remote_agent)
+            return remote_agent
+        def poll_batch(self, token) -> bool:
+            if polls_left[token] > 0:
+                polls_left[token] -= 1
+                return False
+            return True
+        def release_batch(self, token) -> None:
+            called.append(f"release:{token}")
         def close(self) -> None: pass
 
     s_a, s_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -388,23 +399,32 @@ def test_unified_mtp_decode_graph_parity_and_transfer_event_hook() -> None:
     loop = TransferWorkerLoop(loop_fd, _DummyTransferBackend(), device_id=0, on_before_transfer=lambda: called.append("wait_kv"))
     loop.start()
     try:
-        w_load = _Writer(MsgType.LOAD_PEER_AGENT)
-        w_load.s("peer0")
-        w_load.b(b"meta")
-        ctrl_sock.send_frame(w_load.finish())
+        for peer in ("peer0", "peer1"):
+            w_load = _Writer(MsgType.LOAD_PEER_AGENT)
+            w_load.s(peer)
+            w_load.b(b"meta")
+            ctrl_sock.send_frame(w_load.finish())
 
-        w_sub = _Writer(MsgType.SUBMIT_TRANSFER_BATCH)
-        w_sub.u64(7)
-        w_sub.flag(True)
-        w_sub.s("peer0")
-        w_sub.u32(0)
-        ctrl_sock.send_frame(w_sub.finish())
-        ack = ctrl_sock.recv_frame()
-        assert ack is not None and ack[0] == MsgType.TRANSFER_BATCH_ACK
+        for sub_id, peer in ((7, "peer0"), (8, "peer1")):
+            w_sub = _Writer(MsgType.SUBMIT_TRANSFER_BATCH)
+            w_sub.u64(sub_id)
+            w_sub.flag(False)
+            w_sub.s(peer)
+            w_sub.u32(0)
+            ctrl_sock.send_frame(w_sub.finish())
+        ack0 = ctrl_sock.recv_frame()
+        ack1 = ctrl_sock.recv_frame()
+        assert ack0 is not None and ack0[0] == MsgType.TRANSFER_BATCH_ACK
+        assert ack1 is not None and ack1[0] == MsgType.TRANSFER_BATCH_ACK
     finally:
         loop.close()
         ctrl_sock.close()
-    assert called == ["load:peer0", "wait_kv", "exec:True:peer0"], f"unexpected call order: {called}"
+    # Both peers must be submitted BEFORE either finishes (concurrent multi-peer overlap), with peer1 finishing first.
+    assert submitted_peers == ["peer0", "peer1"], f"unexpected submissions: {submitted_peers}"
+    assert called.index("submit:False:peer1") < called.index("release:peer1") < called.index("release:peer0"), (
+        f"multi-peer transfers were serialized instead of overlapping: {called}"
+    )
+    assert called[:2] == ["load:peer0", "load:peer1"] and "wait_kv" in called, f"unexpected call order: {called}"
     print(
         f"[PASS] test_unified_mtp_decode_graph_parity_and_transfer_event_hook "
         f"(greedy={len(graph_toks['r0'])} tok, stochastic={len(graph_toks['r1'])} tok, 100% match + HostDRAM byte-exact)"

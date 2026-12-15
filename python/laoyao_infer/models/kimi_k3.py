@@ -199,40 +199,45 @@ class KimiLinearDecoderLayer(nn.Module):
         delta: Optional[torch.Tensor],
         prefix_sum: torch.Tensor,
         bank: torch.Tensor,
+        *,
+        aux_out: Optional[torch.Tensor] = None,
+        prev_aux_slot: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.self_attention_res is not None and self.mlp_res is not None
-        if delta is not None:
-            prefix_sum = prefix_sum + delta
-
-        if self.prev_valid_blocks == 0:
-            bank[:, 0, :].copy_(prefix_sum)
-            attn_in = self.input_layernorm(prefix_sum)
-        else:
-            attn_in = self.self_attention_res(
-                prefix_sum,
-                bank,
-                self.input_layernorm.weight,
-                nvb=self.prev_valid_blocks,
-                write_prefix=self.is_block_write_layer,
-            )
+        # 融合上一层残差 delta 加法、块边界快照（含 Layer 0 写入 bank[:, 0, :]）及 input_layernorm。
+        attn_in = self.self_attention_res(
+            prefix_sum,
+            bank,
+            self.input_layernorm.weight,
+            nvb=self.prev_valid_blocks,
+            write_prefix=self.is_block_write_layer,
+            delta=delta,
+        )
+        if aux_out is not None and prev_aux_slot is not None:
+            h_dim = prefix_sum.shape[1]
+            aux_out[:, prev_aux_slot * h_dim : (prev_aux_slot + 1) * h_dim].copy_(prefix_sum)
 
         self._arm_shared_weight_prefetch()
         attn_out = self.self_attn(attn_in, positions)
 
         if self.is_block_write_layer:
             prefix_sum = attn_out
-            mlp_nvb = self.prev_valid_blocks + 1
+            mlp_in = self.mlp_res(
+                prefix_sum,
+                bank,
+                self.post_attention_layernorm.weight,
+                nvb=self.prev_valid_blocks + 1,
+                write_prefix=False,
+            )
         else:
-            prefix_sum = prefix_sum + attn_out
-            mlp_nvb = self.prev_valid_blocks
-
-        mlp_in = self.mlp_res(
-            prefix_sum,
-            bank,
-            self.post_attention_layernorm.weight,
-            nvb=mlp_nvb,
-            write_prefix=False,
-        )
+            mlp_in = self.mlp_res(
+                prefix_sum,
+                bank,
+                self.post_attention_layernorm.weight,
+                nvb=self.prev_valid_blocks,
+                write_prefix=False,
+                delta=attn_out,
+            )
         mlp_out = self.mlp(mlp_in)
         return mlp_out, prefix_sum
 
@@ -298,6 +303,7 @@ class KimiLinearForCausalLM(nn.Module):
         self._expert_hi = (first_moe.expert_offset + first_moe.num_local_experts) if first_moe is not None else 0
         # 1-indexed 目标层号 -> aux_hidden_out 拼接槽位（供 DSpark / EAGLE 零拷贝采集）。
         self._aux_layer_slot: dict[int, int] = {}
+        self._attn_res_bank: Optional[torch.Tensor] = None
 
         vision_cfg = config.get("vision_config")
         self.vision_tower: Optional[KimiK3VisionTower] = (
@@ -324,6 +330,21 @@ class KimiLinearForCausalLM(nn.Module):
             return self._expert_lo <= expert_id < self._expert_hi
         return True
 
+    _MAX_PERSISTENT_BANK_TOKENS = 4096
+
+    def _get_attn_res_bank(self, prefix_sum: torch.Tensor, *, is_profile: bool) -> torch.Tensor:
+        num_tokens = prefix_sum.shape[0]
+        shape = (num_tokens, self.num_attn_res_blocks, self.hidden_size)
+        if is_profile or num_tokens > self._MAX_PERSISTENT_BANK_TOKENS:
+            return torch.empty(shape, dtype=prefix_sum.dtype, device=prefix_sum.device)
+        bank = self._attn_res_bank
+        if bank is not None and bank.shape[0] >= num_tokens and bank.dtype == prefix_sum.dtype and bank.device == prefix_sum.device:
+            return bank[:num_tokens]
+        if torch.cuda.is_current_stream_capturing():
+            return torch.empty(shape, dtype=prefix_sum.dtype, device=prefix_sum.device)
+        self._attn_res_bank = torch.empty(shape, dtype=prefix_sum.dtype, device=prefix_sum.device)
+        return self._attn_res_bank
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -332,7 +353,9 @@ class KimiLinearForCausalLM(nn.Module):
         inputs_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         hidden = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
-        aux_out = get_forward_context().aux_hidden_out if self._aux_layer_slot else None
+        ctx = get_forward_context()
+        aux_out = ctx.aux_hidden_out if self._aux_layer_slot else None
+        out_rows = ctx.output_row_indices
         h_dim = self.hidden_size
 
         if not self.use_attn_res:
@@ -343,33 +366,52 @@ class KimiLinearForCausalLM(nn.Module):
                     slot = self._aux_layer_slot.get(layer_idx + 1)
                     if slot is not None:
                         aux_out[:, slot * h_dim : (slot + 1) * h_dim].copy_(hidden)
+            if out_rows is not None:
+                if out_rows.numel() == 0:
+                    return hidden[:0]
+                if out_rows.numel() < hidden.shape[0]:
+                    hidden = hidden.index_select(0, out_rows)
             return self.norm(hidden)
 
         assert self.output_attn_res is not None
         prefix_sum = hidden
-        bank = torch.empty(
-            (prefix_sum.shape[0], self.num_attn_res_blocks, h_dim),
-            dtype=prefix_sum.dtype,
-            device=prefix_sum.device,
-        )
+        bank = self._get_attn_res_bank(prefix_sum, is_profile=ctx.is_profile)
         delta: Optional[torch.Tensor] = None
         for layer_idx, layer in enumerate(self.layers):
             assert isinstance(layer, KimiLinearDecoderLayer)
-            delta, prefix_sum = layer.forward_attn_res(positions, delta, prefix_sum, bank)
-            if aux_out is not None:
-                slot = self._aux_layer_slot.get(layer_idx + 1)
-                if slot is not None:
-                    prefix_sum = prefix_sum + delta
-                    delta = None
-                    aux_out[:, slot * h_dim : (slot + 1) * h_dim].copy_(prefix_sum)
-        if delta is not None:
-            prefix_sum = prefix_sum + delta
+            prev_aux_slot = self._aux_layer_slot.get(layer_idx) if aux_out is not None else None
+            delta, prefix_sum = layer.forward_attn_res(
+                positions,
+                delta,
+                prefix_sum,
+                bank,
+                aux_out=aux_out,
+                prev_aux_slot=prev_aux_slot,
+            )
+
+        last_aux_slot = self._aux_layer_slot.get(len(self.layers)) if aux_out is not None else None
+        if last_aux_slot is not None and aux_out is not None:
+            if delta is not None:
+                prefix_sum = prefix_sum + delta
+                delta = None
+            aux_out[:, last_aux_slot * h_dim : (last_aux_slot + 1) * h_dim].copy_(prefix_sum)
+
+        if out_rows is not None:
+            if out_rows.numel() == 0:
+                return prefix_sum[:0]
+            if out_rows.numel() < prefix_sum.shape[0]:
+                prefix_sum = prefix_sum.index_select(0, out_rows)
+                bank = bank.index_select(0, out_rows)
+                if delta is not None:
+                    delta = delta.index_select(0, out_rows)
+
         return self.output_attn_res(
             prefix_sum,
             bank,
             self.norm.weight,
             nvb=self.num_attn_res_blocks,
             write_prefix=False,
+            delta=delta,
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:

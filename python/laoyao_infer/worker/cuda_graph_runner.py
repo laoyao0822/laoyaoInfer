@@ -227,7 +227,7 @@ class CudaGraphRunner:
         torch.cuda.synchronize(self.device)
         with freeze_gc():
             # 降序捕获 + 共享 graph_pool：大 bucket 先占峰值显存，小 bucket 全部复用。
-            for bs in reversed(self.capture_sizes):
+            for idx, bs in enumerate(reversed(self.capture_sizes)):
                 n_tok = bs * self.q_per_req
                 self.input_ids[:n_tok].zero_()
                 self.positions[:n_tok].zero_()
@@ -271,21 +271,21 @@ class CudaGraphRunner:
                     down_proj_event=self._down_proj_event,
                 )
 
-                # 在专用 graph_stream 上做 2 次 warmup（初始化 cuBLAS/NCCL/AOT 状态，槽 0 哨兵确保不碰真实槽）。
+                # 首档（最大 bucket）做 2 次 warmup 初始化 cuBLAS/NCCL/AOT 状态，后续小档仅需 1 次。
+                warmup_iters = 2 if idx == 0 else 1
                 self._stream.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(self._stream):
-                    for _ in range(2):
+                    for _ in range(warmup_iters):
                         self._run_graph_body(bs, static_batch, ctx)
                 self._stream.synchronize()
                 if ps.is_distributed:
                     dist.barrier()
-                    torch.cuda.synchronize(self.device)
 
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph, pool=self._graph_pool, stream=self._stream):
                     self._run_graph_body(bs, static_batch, ctx)
-                self._stream.synchronize()
                 self._graphs[bs] = graph
+            self._stream.synchronize()
 
         self._last_mtp_key = None
 

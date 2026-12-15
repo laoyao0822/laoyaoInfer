@@ -194,10 +194,9 @@ def main(argv: list[str] | None = None) -> int:
             runner.execute_plan(plan, async_sender=async_sender)
     except BaseException:
         exit_code = 1
-        if nixl_loaded:
-            traceback.print_exc(file=sys.stderr)
-        else:
-            raise
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        return exit_code
     finally:
         if async_sender is not None:
             try:

@@ -11,6 +11,7 @@ import torch.nn as nn
 from laoyao_infer.attention.base import AttentionBackend
 from laoyao_infer.attention.kda_attn import KdaBackend
 from laoyao_infer.distributed.parallel_state import cuda_stream_priorities, get_parallel_state
+from laoyao_infer.kernels.draft_logits_copy import copy_stochastic_draft_logits
 from laoyao_infer.spec_decode.base import Speculator, VerifyResult
 from laoyao_infer.spec_decode.config import DSparkConfig
 from laoyao_infer.spec_decode.dspark_backend import DraftSwaAttnBackend
@@ -167,6 +168,12 @@ class DSparkSpeculator(Speculator):
                     dtype=torch.bfloat16,
                     device=self.device,
                 )
+                # 预编译 Triton 掩码搬运核（slot=0/temp=0 零写入空跑），避免 CUDA Graph 捕获期间触发 JIT。
+                warm_slot = torch.zeros((1,), dtype=torch.int32, device=self.device)
+                warm_temp = torch.zeros((1,), dtype=torch.float32, device=self.device)
+                warm_buf = torch.empty((1, self._k, self.cfg.draft_vocab_size), dtype=torch.bfloat16, device=self.device)
+                copy_stochastic_draft_logits(self.draft_logits, warm_buf, warm_slot, warm_temp, is_gather=True)
+                copy_stochastic_draft_logits(warm_buf, self.draft_logits, warm_slot, warm_temp, is_gather=False)
 
     def _run_markov_chain(
         self,
@@ -346,7 +353,10 @@ class DSparkSpeculator(Speculator):
             drafts = slots.draft_tokens.index_select(0, req_slots_l)
             num_draft = slots.num_draft_tokens.index_select(0, req_slots_l)
             temps, top_k, top_p, seeds = slots.all_sampling_params(req_slots_l)
-            draft_logits_b = self.draft_logits.index_select(0, req_slots_l)
+            draft_logits_b = torch.empty(
+                (bs, self._k, self.cfg.draft_vocab_size), dtype=self.draft_logits.dtype, device=self.device
+            )
+            copy_stochastic_draft_logits(self.draft_logits, draft_logits_b, cg_req_slots, temps, is_gather=True)
             accepted_tokens, accepted_counts = laoyao_ops.dspark_rejection_sample(
                 drafts,
                 num_draft_tokens=num_draft,
@@ -423,7 +433,7 @@ class DSparkSpeculator(Speculator):
         slots.draft_tokens.index_copy_(0, req_slots_l, torch.where(active.unsqueeze(1), draft_out, 0))
         slots.num_draft_tokens.index_copy_(0, req_slots_l, torch.where(active, self._k, 0).to(torch.int32))
         if write_logits and self.draft_logits is not None:
-            self.draft_logits.index_copy_(0, req_slots_l, logits_buf)
+            copy_stochastic_draft_logits(logits_buf, self.draft_logits, cg_req_slots, temps, is_gather=False)
 
         # 4. 副流在结束捕图前汇回主流（KDA/HiSparse 远短于 Draft，关键路径零新增延迟，且保证图完即全量落盘）。
         if kda_forked:
@@ -488,14 +498,16 @@ class DSparkSpeculator(Speculator):
         slots.draft_tokens.index_copy_(0, req_slots_l, draft_out)
         slots.num_draft_tokens.index_fill_(0, req_slots_l, self._k)
         if write_logits and self.draft_logits is not None:
-            self.draft_logits.index_copy_(0, req_slots_l, logits_buf)
+            copy_stochastic_draft_logits(
+                logits_buf, self.draft_logits, req_slots_l.to(torch.int32), temps, is_gather=False
+            )
 
-    def select_prefill_context_indices(
+    def select_prefill_context_indices_cpu(
         self,
         batch: StepBatch,
         slots: RequestSlots,
     ) -> Optional[torch.Tensor]:
-        """Keep only Draft SWA tail-window tokens needed by prompt Decode or this step's KDA prefix checkpoint."""
+        """Compute Draft SWA tail-window indices on CPU (returns None when all tokens kept)."""
         # 无 KDA 时前缀命中可落在任意页边界，需保留全量 Draft SWA Context-KV；有 KDA 时命中严格受限于 KDA checkpoint。
         if self.kda_backend is None:
             return None
@@ -524,10 +536,23 @@ class DSparkSpeculator(Speculator):
         if kept == total_q:
             return None
         if kept == 0:
-            return self._empty_long
+            return torch.empty((0,), dtype=torch.long)
         if len(spans) == 1:
-            return torch.arange(spans[0][0], spans[0][1], dtype=torch.long, device=self.device)
-        return torch.cat([torch.arange(s, e, dtype=torch.long, device=self.device) for s, e in spans])
+            return torch.arange(spans[0][0], spans[0][1], dtype=torch.long)
+        return torch.cat([torch.arange(s, e, dtype=torch.long) for s, e in spans])
+
+    def select_prefill_context_indices(
+        self,
+        batch: StepBatch,
+        slots: RequestSlots,
+    ) -> Optional[torch.Tensor]:
+        """Keep only Draft SWA tail-window tokens needed by prompt Decode or this step's KDA prefix checkpoint."""
+        cpu_idx = self.select_prefill_context_indices_cpu(batch, slots)
+        if cpu_idx is None:
+            return None
+        if cpu_idx.numel() == 0:
+            return self._empty_long
+        return cpu_idx.to(self.device, non_blocking=True)
 
     def on_prefill_step(
         self,
@@ -656,7 +681,10 @@ class DSparkSpeculator(Speculator):
                 any_top_k, any_top_p, temps, top_k, top_p, seeds = slots.spec_sampling_params(
                     batch.req_slots_cpu, req_slots_l
                 )
-                draft_logits_b = self.draft_logits.index_select(0, req_slots_l)
+                draft_logits_b = torch.empty(
+                    (bs, self._k, self.cfg.draft_vocab_size), dtype=self.draft_logits.dtype, device=self.device
+                )
+                copy_stochastic_draft_logits(self.draft_logits, draft_logits_b, req_slots, temps, is_gather=True)
                 accepted_tokens, accepted_counts = laoyao_ops.dspark_rejection_sample(
                     drafts,
                     num_draft_tokens=num_draft,

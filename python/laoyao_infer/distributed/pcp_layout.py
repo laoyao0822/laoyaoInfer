@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
 import torch.distributed as dist
@@ -62,6 +62,7 @@ class PcpStepLayout:
     local_q_token_to_seq: torch.Tensor   # int32 [local_valid]
     restore_idx: torch.Tensor            # int64 [T_global], maps global token -> flat [CP * P]
     scatter_dst_idx: torch.Tensor        # int32 [CP * P], bijection flat [CP * P] -> global [0..T_global) + pad tail
+    restore_idx_cpu: Optional[torch.Tensor] = None  # int64 CPU [T_global], avoids D2H syncs on selected gathers
 
     def gather_to_global(self, local_x: torch.Tensor) -> torch.Tensor:
         """AllGather `[P, ...]` across CP ranks and reorder to canonical global `[T_global, ...]`."""
@@ -90,37 +91,94 @@ class PcpStepLayout:
         dist.gather(src, gather_list=None, dst=root_global_rank, group=ps.cp_group)
         return None
 
+    def select_local_rows(
+        self, global_indices_cpu: Sequence[int], device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute `(my_local_rows, my_dst_pos)` purely on CPU (0 GPU syncs) for trimmed final-norm + gather."""
+        if not global_indices_cpu:
+            empty = torch.empty((0,), dtype=torch.long, device=device)
+            return empty, empty
+        restore_cpu = self.restore_idx_cpu if self.restore_idx_cpu is not None else self.restore_idx.cpu()
+        p = self.padded_local_tokens
+        my_rank = self.cp_rank
+        local_rows: list[int] = []
+        dst_pos: list[int] = []
+        for out_i, g_idx in enumerate(global_indices_cpu):
+            flat = int(restore_cpu[g_idx])
+            owner, lrow = divmod(flat, p)
+            if owner == my_rank:
+                local_rows.append(lrow)
+                dst_pos.append(out_i)
+        if not local_rows:
+            empty = torch.empty((0,), dtype=torch.long, device=device)
+            return empty, empty
+        return (
+            torch.tensor(local_rows, dtype=torch.long, device=device),
+            torch.tensor(dst_pos, dtype=torch.long, device=device),
+        )
+
+    def gather_trimmed_selected(
+        self, local_trimmed: torch.Tensor, dst_pos: torch.Tensor, total_selected: int
+    ) -> torch.Tensor:
+        """AllReduce already-trimmed local rows into canonical `[total_selected, ...]` (zero D2H sync)."""
+        ps = get_parallel_state()
+        if total_selected == 0:
+            return local_trimmed[:0]
+        if self.cp_size == 1:
+            return local_trimmed
+        buf = torch.zeros((total_selected, *local_trimmed.shape[1:]), dtype=local_trimmed.dtype, device=local_trimmed.device)
+        if dst_pos.numel() > 0:
+            buf.index_copy_(0, dst_pos, local_trimmed)
+        dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=ps.cp_group)
+        return buf
+
     def gather_selected_global_on_root(
         self,
         local_x: torch.Tensor,
         global_indices: torch.Tensor,
         *,
         root_global_rank: int,
+        global_indices_cpu: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
-        """Gather only `global_indices` rows across CP ranks onto `root_global_rank` in canonical order."""
+        """Gather only `global_indices` rows across CP ranks onto `root_global_rank` without GPU nonzero/item syncs."""
         ps = get_parallel_state()
-        k = int(global_indices.shape[0])
+        k = int(global_indices_cpu.shape[0]) if global_indices_cpu is not None else int(global_indices.shape[0])
         if k == 0:
             return local_x[:0] if ps.rank == root_global_rank else None
-        flat = self.restore_idx.index_select(0, global_indices)
-        owners = flat // self.padded_local_tokens
-        local_rows = flat % self.padded_local_tokens
+        dev = local_x.device
+        idx_cpu = global_indices_cpu if global_indices_cpu is not None else global_indices.cpu()
+        restore_cpu = self.restore_idx_cpu if self.restore_idx_cpu is not None else self.restore_idx.cpu()
+        flat_cpu = restore_cpu.index_select(0, idx_cpu)
+        owners_cpu = flat_cpu // self.padded_local_tokens
+        local_rows_cpu = flat_cpu % self.padded_local_tokens
         if self.cp_size == 1:
-            return local_x.index_select(0, local_rows) if ps.rank == root_global_rank else None
-        counts = torch.bincount(owners, minlength=self.cp_size)
-        max_k = int(counts.max().item())
-        mine = torch.nonzero(owners == self.cp_rank, as_tuple=False).squeeze(-1)
-        send = torch.empty((max_k, *local_x.shape[1:]), dtype=local_x.dtype, device=local_x.device)
-        if mine.numel() > 0:
-            send[: mine.numel()].copy_(local_x.index_select(0, local_rows.index_select(0, mine)))
+            if ps.rank != root_global_rank:
+                return None
+            return local_x.index_select(0, local_rows_cpu.to(dev, non_blocking=True))
+
+        counts_cpu = torch.bincount(owners_cpu, minlength=self.cp_size)
+        max_k = int(counts_cpu.max().item())
+        mine_cpu = torch.nonzero(owners_cpu == self.cp_rank, as_tuple=False).squeeze(-1)
+        send = torch.empty((max_k, *local_x.shape[1:]), dtype=local_x.dtype, device=dev)
+        if mine_cpu.numel() > 0:
+            my_rows_gpu = local_rows_cpu.index_select(0, mine_cpu).to(dev, non_blocking=True)
+            send[: mine_cpu.numel()].copy_(local_x.index_select(0, my_rows_gpu))
         if ps.rank == root_global_rank:
-            packed = torch.empty((self.cp_size * max_k, *local_x.shape[1:]), dtype=local_x.dtype, device=local_x.device)
+            packed = torch.empty((self.cp_size * max_k, *local_x.shape[1:]), dtype=local_x.dtype, device=dev)
             dist.gather(send, gather_list=list(packed.chunk(self.cp_size, dim=0)), dst=root_global_rank, group=ps.cp_group)
-            out = torch.empty((k, *local_x.shape[1:]), dtype=local_x.dtype, device=local_x.device)
+            src_parts: list[torch.Tensor] = []
+            dst_parts: list[torch.Tensor] = []
             for r in range(self.cp_size):
-                dst_pos = torch.nonzero(owners == r, as_tuple=False).squeeze(-1)
-                if dst_pos.numel() > 0:
-                    out.index_copy_(0, dst_pos, packed[r * max_k : r * max_k + dst_pos.numel()])
+                dst_r = torch.nonzero(owners_cpu == r, as_tuple=False).squeeze(-1)
+                cnt_r = int(dst_r.numel())
+                if cnt_r > 0:
+                    src_parts.append(torch.arange(r * max_k, r * max_k + cnt_r, dtype=torch.long))
+                    dst_parts.append(dst_r)
+            out = torch.empty((k, *local_x.shape[1:]), dtype=local_x.dtype, device=dev)
+            if src_parts:
+                src_gpu = _cat_to_dev(src_parts, dev)
+                dst_gpu = _cat_to_dev(dst_parts, dev)
+                out.index_copy_(0, dst_gpu, packed.index_select(0, src_gpu))
             return out
         dist.gather(send, gather_list=None, dst=root_global_rank, group=ps.cp_group)
         return None
@@ -138,18 +196,21 @@ class PcpStepLayout:
         return packed
 
     def gather_selected_global(self, local_x: torch.Tensor, global_indices: torch.Tensor) -> torch.Tensor:
-        """Collect small set of global token rows `[K, ...]` across CP ranks without full-sequence AllGather."""
+        """Collect small set of global token rows `[K, ...]` across CP ranks without any D2H sync."""
         ps = get_parallel_state()
-        k = global_indices.shape[0]
+        k = int(global_indices.shape[0])
         if k == 0:
             return local_x[:0]
         flat = self.restore_idx.index_select(0, global_indices)
         owners = flat // self.padded_local_tokens
         local_rows = flat % self.padded_local_tokens
-        buf = torch.zeros((k, *local_x.shape[1:]), dtype=local_x.dtype, device=local_x.device)
-        mine = torch.nonzero(owners == self.cp_rank, as_tuple=False).squeeze(-1)
-        if mine.numel() > 0:
-            buf.index_copy_(0, mine, local_x.index_select(0, local_rows.index_select(0, mine)))
+        is_local = owners == self.cp_rank
+        if local_x.shape[0] > 0:
+            safe_rows = torch.where(is_local, local_rows, 0)
+            gathered = local_x.index_select(0, safe_rows)
+            buf = torch.where(is_local.view((k,) + (1,) * (local_x.ndim - 1)), gathered, 0)
+        else:
+            buf = torch.zeros((k, *local_x.shape[1:]), dtype=local_x.dtype, device=local_x.device)
         if self.cp_size > 1:
             dist.all_reduce(buf, op=dist.ReduceOp.SUM, group=ps.cp_group)
         return buf
@@ -250,5 +311,6 @@ def partition_step_batch(global_batch: StepBatch, cp_meta: CpStepMeta) -> tuple[
         local_q_token_to_seq=local_q_seq_t,
         restore_idx=restore_idx_cpu.to(dev, non_blocking=True),
         scatter_dst_idx=scatter_dst_cpu.to(dev, non_blocking=True),
+        restore_idx_cpu=restore_idx_cpu,
     )
     return local_batch, layout
