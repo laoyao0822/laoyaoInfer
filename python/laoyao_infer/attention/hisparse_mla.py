@@ -15,7 +15,7 @@ import laoyao_ops
 import numpy as np
 import torch
 
-from laoyao_infer.distributed.parallel_state import get_parallel_state
+from laoyao_infer.distributed.parallel_state import cuda_stream_priorities, get_parallel_state
 from laoyao_infer.ipc.wire_codec import FullSlotDelta, GroupSlotDelta, PoolTier
 from laoyao_infer.kernels.hisparse_mirror import mirror_decode_rows_uva
 from laoyao_infer.kernels.kv_copy import copy_kv_pages, copy_kv_row_spans
@@ -227,8 +227,9 @@ class HiSparseMlaExecutor:
         self._req_host_pages = [[] for _ in range(max_reqs + 1)]
         self._tail_restored = [False] * (max_reqs + 1)
 
-        self._h2d_stream = torch.cuda.Stream(device=dev)
-        self._d2h_stream = torch.cuda.Stream(device=dev)
+        bg_prio, compute_prio, _ = cuda_stream_priorities(dev)
+        self._h2d_stream = torch.cuda.Stream(device=dev, priority=compute_prio)
+        self._d2h_stream = torch.cuda.Stream(device=dev, priority=bg_prio)
         self._ev_h2d = torch.cuda.Event()
         self._ev_before_d2h = torch.cuda.Event()
         self._ev_d2h = torch.cuda.Event(blocking=True)

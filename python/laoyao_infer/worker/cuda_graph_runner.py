@@ -11,7 +11,7 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from laoyao_infer.attention.base import AttentionBackend
-from laoyao_infer.distributed.parallel_state import get_parallel_state
+from laoyao_infer.distributed.parallel_state import cuda_stream_priorities, get_parallel_state
 from laoyao_infer.ipc.wire_codec import EpStepMeta
 from laoyao_infer.worker.forward_context import ForwardContext, StepBatch, set_forward_context
 
@@ -95,6 +95,8 @@ class CudaGraphRunner:
         aux_hidden_size: int = 0,
         aux_stream: Optional[torch.cuda.Stream] = None,
         aux_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None,
+        down_proj_stream: Optional[torch.cuda.Stream] = None,
+        down_proj_event: Optional[torch.cuda.Event] = None,
         speculator: Optional[Speculator] = None,
         request_slots: Optional[RequestSlots] = None,
         hisparse_executors: Sequence[Any] = (),
@@ -111,6 +113,8 @@ class CudaGraphRunner:
         self.device = device
         self._aux_stream = aux_stream
         self._aux_events = aux_events
+        self._down_proj_stream = down_proj_stream
+        self._down_proj_event = down_proj_event
         self._speculator = speculator
         self._request_slots = request_slots
         self._hisparse_executors = tuple(hisparse_executors)
@@ -148,8 +152,9 @@ class CudaGraphRunner:
         self._pinned_ring_idx = 0
         self._last_mtp_key: Optional[tuple[int, tuple[int, ...]]] = None
 
+        _, compute_prio, _ = cuda_stream_priorities(device)
         self._graph_pool = torch.cuda.graph_pool_handle()
-        self._stream = torch.cuda.Stream(device=device)
+        self._stream = torch.cuda.Stream(device=device, priority=compute_prio)
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
 
     @property
@@ -262,6 +267,8 @@ class CudaGraphRunner:
                     aux_hidden_out=aux_slice,
                     aux_stream=self._aux_stream,
                     aux_events=self._aux_events,
+                    down_proj_stream=self._down_proj_stream,
+                    down_proj_event=self._down_proj_event,
                 )
 
                 # 在专用 graph_stream 上做 2 次 warmup（初始化 cuBLAS/NCCL/AOT 状态，槽 0 哨兵确保不碰真实槽）。

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import laoyao_ops
 import torch
@@ -11,6 +11,7 @@ import torch.nn as nn
 from laoyao_infer.distributed.parallel_state import (
     DP_SHARED_GEMM_RS_MAX_CTAS,
     PCP_WEIGHT_AG_MAX_CTAS,
+    PingPongMcBuffer,
     get_parallel_state,
 )
 from laoyao_infer.ipc.wire_codec import EpStepMeta
@@ -20,6 +21,18 @@ from laoyao_infer.layers.norm import RMSNorm
 from laoyao_infer.worker.forward_context import ForwardContext, get_forward_context
 
 _DEFAULT_MOE_DECODE_MAX_TOKENS = 128
+_DP_STAGE1_3WAY_MAX_TOKENS = 512
+_DP_STAGE1_AG_MAIN_MIN_TOKENS = 64
+
+
+def build_shared_weight_ag_dst_idx(ep_size: int, i_local: int, device: torch.device) -> torch.Tensor:
+    """Build global Direct-Scatter row map packing `[ep, 3*i_local]` -> `[w_gu (ep*2*i_local); w_down_t (ep*i_local)]`."""
+    idx = torch.empty((ep_size, 3 * i_local), dtype=torch.int32)
+    gu_total = ep_size * 2 * i_local
+    for r in range(ep_size):
+        idx[r, : 2 * i_local] = torch.arange(r * 2 * i_local, (r + 1) * 2 * i_local, dtype=torch.int32)
+        idx[r, 2 * i_local :] = torch.arange(gu_total + r * i_local, gu_total + (r + 1) * i_local, dtype=torch.int32)
+    return idx.reshape(-1).to(device=device)
 
 
 def swizzle_mxfp4_scales(scale_2d: torch.Tensor) -> torch.Tensor:
@@ -86,11 +99,20 @@ class DenseMLP(nn.Module):
             shard_rank=shard_rank,
             shard_size=shard_size,
         )
-        self._w_down_t: Optional[torch.Tensor] = None
+        self._w_packed: Optional[torch.Tensor] = None
 
     def prepare_weight_ag(self) -> None:
-        """Pre-transpose down_proj weight `[H, I_local] -> [I_local, H]` once after load for zero-copy Weight-AG."""
-        self._w_down_t = self.down_proj.weight.t().contiguous()
+        """Pack `[gate_up_weight; down_weight.T]` once as `[3 * I_local, H]` with zero extra gate_up copy."""
+        gu_rows = self.gate_up_proj.weight.shape[0]
+        w_packed = torch.empty(
+            (gu_rows + self.local_intermediate_size, self.gate_up_proj.weight.shape[1]),
+            dtype=self.gate_up_proj.weight.dtype,
+            device=self.gate_up_proj.weight.device,
+        )
+        w_packed[:gu_rows].copy_(self.gate_up_proj.weight)
+        w_packed[gu_rows:].copy_(self.down_proj.weight.t())
+        self.gate_up_proj.weight.data = w_packed[:gu_rows]
+        self._w_packed = w_packed
 
     def forward(self, x: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
         return self.down_proj(self.act(self.gate_up_proj(x)), residual=residual)
@@ -219,8 +241,8 @@ class LatentMoE(nn.Module):
 
         self.shared_experts: Optional[DenseMLP] = None
         self.shard_shared_over_ep = self.use_ep and ps.ep_size > ps.tp_size and num_shared_experts > 0
-        self._shared_w_gu_buf: Optional[torch.Tensor] = None
-        self._shared_w_down_t_buf: Optional[torch.Tensor] = None
+        self._shared_w_ag_buf: Optional[Union[PingPongMcBuffer, torch.Tensor]] = None
+        self._shared_w_dst_idx: Optional[torch.Tensor] = None
         if num_shared_experts > 0:
             self.shared_experts = DenseMLP(
                 hidden_size,
@@ -241,14 +263,14 @@ class LatentMoE(nn.Module):
     def bind_symm_buffer(self, symm_buf: Optional[Any]) -> None:
         self.symm_buf = symm_buf
 
-    def bind_shared_ag_buffers(
+    def bind_shared_ag_buffer(
         self,
-        w_gu_buf: Optional[torch.Tensor],
-        w_down_t_buf: Optional[torch.Tensor],
+        ag_buf: Optional[Union[PingPongMcBuffer, torch.Tensor]],
+        dst_row_indices: Optional[torch.Tensor] = None,
     ) -> None:
-        self._shared_w_gu_buf = w_gu_buf
-        self._shared_w_down_t_buf = w_down_t_buf
-        if w_gu_buf is not None and self.shared_experts is not None:
+        self._shared_w_ag_buf = ag_buf
+        self._shared_w_dst_idx = dst_row_indices
+        if ag_buf is not None and self.shared_experts is not None:
             self.shared_experts.prepare_weight_ag()
 
     def should_use_weight_ag(self, ctx: ForwardContext, *, prefetched: bool = False) -> bool:
@@ -257,8 +279,8 @@ class LatentMoE(nn.Module):
             return False
         t_ep = ctx.ep_meta.padded_tokens
         i_local = self.shared_experts.local_intermediate_size
-        # 仅当外部（如 KDA 层）提供充裕的副流预取窗口时放宽至 t_ep >= I_local / 4；
-        # 其余路径（Decode / MLA / 无副流）严格按精确通信量交叉点 2 * t_ep > 3 * I_local 选择。
+        # 仅当外部（KDA / PCP DSA 层）提供充裕的副流预取窗口时放宽至 t_ep >= I_local / 4；
+        # 其余路径（Decode / 无副流）严格按精确通信量交叉点 2 * t_ep > 3 * I_local 选择。
         if prefetched and not ctx.is_profile and ctx.aux_stream is not None and not ctx.ep_meta.is_decode:
             return 4 * t_ep >= i_local
         return 2 * t_ep > 3 * i_local
@@ -267,10 +289,35 @@ class LatentMoE(nn.Module):
         assert self.shared_experts is not None
         ps = get_parallel_state()
         shared = self.shared_experts
-        w_down_t = shared._w_down_t if shared._w_down_t is not None else shared.down_proj.weight.t().contiguous()
-        w_gu = ps.ep_all_gather(shared.gate_up_proj.weight, out=self._shared_w_gu_buf, max_ctas=PCP_WEIGHT_AG_MAX_CTAS)
-        w_down = ps.ep_all_gather(w_down_t, out=self._shared_w_down_t_buf, max_ctas=PCP_WEIGHT_AG_MAX_CTAS)
-        return w_gu, w_down
+        i_local = shared.local_intermediate_size
+        if shared._w_packed is None:
+            shared.prepare_weight_ag()
+        assert shared._w_packed is not None
+        dst_idx = self._shared_w_dst_idx
+        if dst_idx is None:
+            dst_idx = build_shared_weight_ag_dst_idx(ps.ep_size, i_local, shared._w_packed.device)
+            self._shared_w_dst_idx = dst_idx
+        ag_buf = self._shared_w_ag_buf
+        if isinstance(ag_buf, PingPongMcBuffer):
+            out_buf, mc_ptr = ag_buf.next_slot(
+                (ps.ep_size * 3 * i_local, self.hidden_size), shared._w_packed.dtype
+            )
+            packed = ps.ep_all_gather(
+                shared._w_packed,
+                out=out_buf,
+                dst_row_indices=dst_idx,
+                out_mc_ptr=mc_ptr,
+                max_ctas=PCP_WEIGHT_AG_MAX_CTAS,
+            )
+        else:
+            packed = ps.ep_all_gather(
+                shared._w_packed,
+                out=ag_buf,
+                dst_row_indices=dst_idx,
+                max_ctas=PCP_WEIGHT_AG_MAX_CTAS,
+            )
+        gu_rows = ps.ep_size * 2 * i_local
+        return packed[:gu_rows], packed[gu_rows:]
 
     def load_correction_bias(self, loaded: torch.Tensor) -> None:
         if self.e_score_correction_bias is None:
@@ -365,11 +412,11 @@ class LatentMoE(nn.Module):
         self.w2_q.copy_(w2_q)
         self.w2_sf.copy_(w2_sf)
 
-    def _route_and_down(
+    def _run_router(
         self,
         x: torch.Tensor,
         is_padding: Optional[torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         router_logits = laoyao_ops.moe_router_gemm(x, self.gate.weight)
         topk_weights, topk_ids = laoyao_ops.moe_topk_routing(
             router_logits,
@@ -382,6 +429,14 @@ class LatentMoE(nn.Module):
             topk_group=self.topk_group,
             is_padding=is_padding,
         )
+        return topk_ids, topk_weights
+
+    def _route_and_down(
+        self,
+        x: torch.Tensor,
+        is_padding: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        topk_ids, topk_weights = self._run_router(x, is_padding)
         return self.routed_expert_down_proj(x), topk_ids, topk_weights
 
     def _routed_up(self, routed_latent: torch.Tensor, residual: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -498,11 +553,35 @@ class LatentMoE(nn.Module):
                 shared_out.record_stream(main_stream)
             out = self._routed_up(routed_ep[:chunk_len], residual=shared_out)
         else:
-            # Stage 1: [router + topk + routed_down || ep_all_gather(x_pad)]
-            (latent_x, topk_ids, topk_weights), gathered_x = ctx.fork_join(
-                lambda: self._route_and_down(x_pad, is_padding),
-                lambda: ps.ep_all_gather(x_pad),
-            )
+            # Stage 1: 小/中批量（<=512）3 路并行 [ep_all_gather || router+topk || routed_down]，
+            # T>=64 时 AG 走主流消除副流分叉偏斜，T<64 时 router 走主流；大批量退回 2 路。
+            down_stream = ctx.down_proj_stream
+            if aux_stream is not None and down_stream is not None and t_ep <= _DP_STAGE1_3WAY_MAX_TOKENS:
+                x_pad.record_stream(down_stream)
+                if t_ep >= _DP_STAGE1_AG_MAIN_MIN_TOKENS:
+                    if is_padding is not None:
+                        is_padding.record_stream(aux_stream)
+                    gathered_x, (topk_ids, topk_weights), latent_x = ctx.fork_join_3way(
+                        lambda: ps.ep_all_gather(x_pad),
+                        lambda: self._run_router(x_pad, is_padding),
+                        lambda: self.routed_expert_down_proj(x_pad),
+                    )
+                    gathered_x.record_stream(aux_stream)
+                    topk_ids.record_stream(main_stream)
+                    topk_weights.record_stream(main_stream)
+                    latent_x.record_stream(main_stream)
+                else:
+                    (topk_ids, topk_weights), gathered_x, latent_x = ctx.fork_join_3way(
+                        lambda: self._run_router(x_pad, is_padding),
+                        lambda: ps.ep_all_gather(x_pad),
+                        lambda: self.routed_expert_down_proj(x_pad),
+                    )
+                    latent_x.record_stream(main_stream)
+            else:
+                (latent_x, topk_ids, topk_weights), gathered_x = ctx.fork_join(
+                    lambda: self._route_and_down(x_pad, is_padding),
+                    lambda: ps.ep_all_gather(x_pad),
+                )
             if ps.can_ep_linear_reduce_scatter(
                 gathered_x.shape[0], i_local, gathered_x.dtype, shared.down_proj
             ):

@@ -22,6 +22,60 @@ DP_SHARED_GEMM_RS_MAX_CTAS = 112
 PCP_WEIGHT_AG_MAX_CTAS = 24
 
 
+def cuda_stream_priorities(device: torch.device) -> tuple[int, int, int]:
+    """Return `(bg_prio, compute_prio, prefetch_prio)` from CUDA stream priority range (lower int = higher priority)."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return (0, 0, 0)
+    with torch.cuda.device(device):
+        lo_prio, hi_prio = torch.cuda.Stream.priority_range()
+    compute_prio = max(hi_prio, lo_prio - 1)
+    prefetch_prio = max(hi_prio, compute_prio - 1)
+    return (lo_prio, compute_prio, prefetch_prio)
+
+
+class PingPongMcBuffer:
+    """2-slot NVSwitch multicast symmetric output buffer for zero-entry-barrier 1-pass `lamport_all_gather`."""
+
+    def __init__(self, group: dist.ProcessGroup, slot_bytes: int, device: torch.device) -> None:
+        if slot_bytes <= 0:
+            raise ValueError(f"PingPongMcBuffer slot_bytes must be positive, got {slot_bytes}")
+        import torch.distributed._symmetric_memory as symm_mem
+
+        aligned_slot = (slot_bytes + 255) & ~255
+        total_bytes = 2 * aligned_slot + 256
+        raw = symm_mem.empty((total_bytes,), dtype=torch.uint8, device=device)
+        hdl = symm_mem.rendezvous(raw, group=group)
+        raw_ptrs = list(hdl.buffer_ptrs)
+        pad = (256 - (int(raw_ptrs[0]) & 255)) & 255
+        for r, p in enumerate(raw_ptrs):
+            if ((int(p) + pad) & 255) != 0:
+                raise RuntimeError(f"PingPongMcBuffer peer {r} ptr {hex(int(p))} not 256B aligned")
+        raw_mc = int(hdl.multicast_ptr)
+        if raw_mc == 0 or ((raw_mc + pad) & 255) != 0:
+            raise RuntimeError(
+                f"PingPongMcBuffer requires 256B-aligned NVSwitch multicast_ptr (got {hex(raw_mc)}, pad={pad})"
+            )
+        self.device = device
+        self.slot_bytes = aligned_slot
+        self._raw = raw
+        self._hdl = hdl
+        self._slots: tuple[torch.Tensor, torch.Tensor] = (
+            raw[pad : pad + aligned_slot],
+            raw[pad + aligned_slot : pad + 2 * aligned_slot],
+        )
+        self._mc_ptrs: tuple[int, int] = (raw_mc + pad, raw_mc + pad + aligned_slot)
+        self._idx = 0
+
+    def next_slot(self, shape: tuple[int, ...], dtype: torch.dtype) -> tuple[torch.Tensor, int]:
+        """Advance ping-pong slot and return `(contiguous_view, out_mc_ptr)`."""
+        nbytes = math.prod(shape) * dtype.itemsize
+        if nbytes > self.slot_bytes:
+            raise ValueError(f"PingPongMcBuffer requested {nbytes}B exceeds slot_bytes {self.slot_bytes}B")
+        i = self._idx
+        self._idx = i ^ 1
+        return self._slots[i][:nbytes].view(dtype).view(shape), self._mc_ptrs[i]
+
+
 @dataclass(frozen=True)
 class LamportCommChannel:
     """Isolated MNNVL Lamport symmetric buffer trio for one collective group.
@@ -103,6 +157,7 @@ class ParallelState:
     cp_group: Optional[dist.ProcessGroup] = None
     cp_ranks: tuple[int, ...] = (0,)
     cp_comm_channel: Optional[LamportCommChannel] = None
+    cp_mc_buf: Optional[PingPongMcBuffer] = None
     ep_group: Optional[dist.ProcessGroup] = None
     ep_ranks: tuple[int, ...] = (0,)
     ep_comm_channel: Optional[LamportCommChannel] = None
@@ -169,6 +224,9 @@ class ParallelState:
     def bind_cp_comm_buffer(self, comm_buf: Optional[Union[LamportCommChannel, Any]]) -> None:
         self.cp_comm_channel = _wrap_comm_channel(comm_buf)
 
+    def bind_cp_mc_buffer(self, mc_buf: Optional[PingPongMcBuffer]) -> None:
+        self.cp_mc_buf = mc_buf
+
     @staticmethod
     def _lamport_op(
         op_fn: Any,
@@ -178,6 +236,8 @@ class ParallelState:
         name: str,
         *,
         out: Optional[torch.Tensor] = None,
+        dst_row_indices: Optional[torch.Tensor] = None,
+        out_mc_ptr: Optional[int] = None,
         max_ctas: Optional[int] = None,
     ) -> torch.Tensor:
         if group_size == 1:
@@ -187,9 +247,14 @@ class ParallelState:
             return tensor
         if comm_buf is None:
             raise RuntimeError(f"{name} requires a bound LamportCommBuffer on ParallelState")
+        kwargs: dict[str, Any] = {"out": out}
+        if dst_row_indices is not None:
+            kwargs["dst_row_indices"] = dst_row_indices
+        if out_mc_ptr is not None:
+            kwargs["out_mc_ptr"] = out_mc_ptr
         if max_ctas is not None:
-            return op_fn(tensor.contiguous(), comm_buf, out=out, max_ctas=max_ctas)
-        return op_fn(tensor.contiguous(), comm_buf, out=out)
+            kwargs["max_ctas"] = max_ctas
+        return op_fn(tensor.contiguous(), comm_buf, **kwargs)
 
     @staticmethod
     def _lamport_ag_int32(
@@ -239,6 +304,8 @@ class ParallelState:
         tensor: torch.Tensor,
         *,
         out: Optional[torch.Tensor] = None,
+        dst_row_indices: Optional[torch.Tensor] = None,
+        out_mc_ptr: Optional[int] = None,
         max_ctas: Optional[int] = None,
     ) -> torch.Tensor:
         return self._lamport_op(
@@ -248,6 +315,8 @@ class ParallelState:
             self.ep_size,
             "ep_all_gather",
             out=out,
+            dst_row_indices=dst_row_indices,
+            out_mc_ptr=out_mc_ptr,
             max_ctas=max_ctas,
         )
 
@@ -370,17 +439,8 @@ class ParallelState:
             a, proj, self.cp_comm_channel, self.cp_size, self.cp_reduce_scatter, min_m=min_m, max_ctas=max_ctas, out=out
         )
 
-    def _can_cp_lamport(
-        self,
-        tensor: torch.Tensor,
-        *,
-        out: Optional[torch.Tensor] = None,
-        row_aligned: bool = False,
-    ) -> bool:
-        if self.cp_size <= 1 or self.cp_comm_buf is None:
-            return False
-        if tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-            return False
+    @staticmethod
+    def _is_cp_16b_aligned(tensor: torch.Tensor, *, row_aligned: bool) -> bool:
         if row_aligned:
             if tensor.ndim < 1:
                 return False
@@ -389,13 +449,45 @@ class ParallelState:
                 return False
         elif (tensor.nbytes % 16) != 0:
             return False
-        if tensor.numel() > 0 and tensor.is_contiguous() and (tensor.data_ptr() & 15) != 0:
-            return False
-        return out is None or (out.is_contiguous() and (out.numel() == 0 or (out.data_ptr() & 15) == 0))
+        return tensor.numel() == 0 or not tensor.is_contiguous() or (tensor.data_ptr() & 15) == 0
+
+    def _can_cp_lamport(
+        self,
+        tensor: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+        row_aligned: bool = False,
+    ) -> bool:
+        return (
+            self.cp_size > 1
+            and self.cp_comm_buf is not None
+            and tensor.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and self._is_cp_16b_aligned(tensor, row_aligned=row_aligned)
+            and (out is None or (out.is_contiguous() and (out.numel() == 0 or (out.data_ptr() & 15) == 0)))
+        )
+
+    def _can_cp_direct_mc(
+        self,
+        tensor: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+        row_aligned: bool = False,
+    ) -> bool:
+        """Whether 1-pass zero-entry-barrier NVSwitch MC (`out_mc_ptr`) can handle `tensor` (including binary uint8)."""
+        return (
+            out is None
+            and self.cp_size > 1
+            and self.cp_comm_buf is not None
+            and self.cp_mc_buf is not None
+            and self.cp_comm_buf.use_multicast
+            and tensor.dtype in (torch.bfloat16, torch.float16, torch.float32, torch.uint8)
+            and self.cp_size * tensor.nbytes <= self.cp_mc_buf.slot_bytes
+            and self._is_cp_16b_aligned(tensor, row_aligned=row_aligned)
+        )
 
     def can_cp_direct_scatter(self, tensor: torch.Tensor) -> bool:
-        """Whether `cp_all_gather(..., dst_row_indices=...)` can fuse Zigzag scatter in Lamport AG."""
-        return self._can_cp_lamport(tensor, row_aligned=True)
+        """Whether `cp_all_gather(..., dst_row_indices=...)` can fuse Zigzag scatter in Lamport/MC AG."""
+        return self._can_cp_direct_mc(tensor, row_aligned=True) or self._can_cp_lamport(tensor, row_aligned=True)
 
     def cp_all_gather(
         self,
@@ -404,7 +496,7 @@ class ParallelState:
         out: Optional[torch.Tensor] = None,
         dst_row_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """AllGather along dim 0 across CP ranks: uses Lamport (with optional Direct-Scatter) for float activations."""
+        """AllGather along dim 0 across CP ranks: prefers 1-pass ping-pong NVSwitch MC, then Lamport AG, else NCCL."""
         if self.cp_size == 1:
             if dst_row_indices is not None:
                 raise ValueError("cp_all_gather dst_row_indices requires cp_size > 1")
@@ -413,17 +505,44 @@ class ParallelState:
                 return out
             return tensor
         src = tensor.contiguous()
-        if self._can_cp_lamport(src, out=out, row_aligned=dst_row_indices is not None):
+        out_shape = (self.cp_size * src.shape[0], *src.shape[1:])
+        if src.numel() == 0:
+            return torch.empty(out_shape, dtype=src.dtype, device=src.device) if out is None else out
+        row_aligned = dst_row_indices is not None
+        if self._can_cp_direct_mc(src, out=out, row_aligned=row_aligned):
+            assert self.cp_mc_buf is not None
+            out_buf, mc_ptr = self.cp_mc_buf.next_slot(out_shape, src.dtype)
+            if src.dtype == torch.uint8:
+                # Path A (`out_mc_ptr != 0`) 为硬件直接多播 + 退出栅栏，无 Lamport sentinel 轮询，对任意二进制 uint8 比特安全。
+                if row_aligned:
+                    row_f32 = (math.prod(src.shape[1:])) // 4
+                    laoyao_ops.lamport_all_gather(
+                        src.view(src.shape[0], row_f32 * 4).view(torch.float32),
+                        self.cp_comm_buf,
+                        out=out_buf.view(out_shape[0], row_f32 * 4).view(torch.float32),
+                        dst_row_indices=dst_row_indices,
+                        out_mc_ptr=mc_ptr,
+                    )
+                else:
+                    laoyao_ops.lamport_all_gather(
+                        src.view(-1).view(torch.float32),
+                        self.cp_comm_buf,
+                        out=out_buf.view(-1).view(torch.float32),
+                        out_mc_ptr=mc_ptr,
+                    )
+                return out_buf
+            return laoyao_ops.lamport_all_gather(
+                src, self.cp_comm_buf, out=out_buf, dst_row_indices=dst_row_indices, out_mc_ptr=mc_ptr
+            )
+        if self._can_cp_lamport(src, out=out, row_aligned=row_aligned):
             return laoyao_ops.lamport_all_gather(src, self.cp_comm_buf, out=out, dst_row_indices=dst_row_indices)
         if dst_row_indices is not None:
             raise ValueError(
-                f"cp_all_gather dst_row_indices requires Lamport-compatible float tensor (got dtype={src.dtype}, "
-                f"nbytes={src.nbytes}, cp_comm_buf={self.cp_comm_buf is not None})"
+                f"cp_all_gather dst_row_indices requires Lamport/MC-compatible tensor (got dtype={src.dtype}, "
+                f"nbytes={src.nbytes}, cp_comm_buf={self.cp_comm_buf is not None}, cp_mc_buf={self.cp_mc_buf is not None})"
             )
-        out_shape = (self.cp_size * src.shape[0], *src.shape[1:])
         out_buf = torch.empty(out_shape, dtype=src.dtype, device=src.device) if out is None else out
-        if src.numel() > 0:
-            dist.all_gather_single(out_buf, src, group=self.cp_group)
+        dist.all_gather_single(out_buf, src, group=self.cp_group)
         return out_buf
 
     def cp_reduce_scatter(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -484,9 +603,10 @@ class ParallelState:
         return chunk_len, lo, hi, valid_len, is_padding
 
     def destroy(self) -> None:
-        bufs = [b for b in (self.ep_comm_buf, self.kda_comm_buf, self.cp_comm_buf) if b is not None]
+        bufs = [b for b in (self.ep_comm_buf, self.kda_comm_buf, self.cp_comm_buf, self.cp_mc_buf) if b is not None]
         if bufs:
             torch.cuda.synchronize(bufs[0].device)
+        self.cp_mc_buf = None
         self.ep_comm_channel = None
         self.kda_comm_channel = None
         self.cp_comm_channel = None

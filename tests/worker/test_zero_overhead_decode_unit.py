@@ -250,13 +250,14 @@ def test_unified_mtp_decode_graph_parity_and_transfer_event_hook() -> None:
             SamplingParams(temperature=0.7, top_p=0.9, top_k=16, seed=4242),
         ]
 
-        def _run_sequence(use_graph: bool) -> tuple[dict[str, list[int]], torch.Tensor]:
+        def _run_sequence(use_graph: bool, rejection_method: str = "strict") -> tuple[dict[str, list[int]], torch.Tensor]:
             ps = init_parallel_state(rank=0, world_size=1, tp_size=1, dp_size=1)
             try:
                 cfg = WorkerConfig(
                     model_path=str(model_dir),
                     speculative_model_path=str(spec_dir),
                     num_speculative_tokens=k,
+                    speculative_rejection_method=rejection_method,
                     page_size=page_size,
                     max_reqs=8,
                     max_model_len=256,
@@ -347,10 +348,24 @@ def test_unified_mtp_decode_graph_parity_and_transfer_event_hook() -> None:
             finally:
                 ps.destroy()
 
-        eager_toks, eager_host = _run_sequence(use_graph=False)
-        graph_toks, graph_host = _run_sequence(use_graph=True)
-        assert eager_toks == graph_toks, f"Unified MTP Graph token mismatch!\neager={eager_toks}\ngraph={graph_toks}"
-        assert torch.equal(eager_host, graph_host), "HostDRAM UVA mirror bytes diverged between Eager and Unified Graph"
+        for rej_method in ("strict", "block"):
+            eager_toks, eager_host = _run_sequence(use_graph=False, rejection_method=rej_method)
+            graph_toks, graph_host = _run_sequence(use_graph=True, rejection_method=rej_method)
+            assert eager_toks == graph_toks, (
+                f"Unified MTP Graph token mismatch ({rej_method})!\neager={eager_toks}\ngraph={graph_toks}"
+            )
+            # 核对 HostDRAM UVA 镜像落盘完整且高精度对齐（padded bucket M=32 与 Eager M=16 的 BF16 GEMM 允许 <=1 ULP 舍入）。
+            e_rows = eager_host.view(eager_host.shape[0], eager_host.shape[1], page_size, -1)
+            g_rows = graph_host.view(graph_host.shape[0], graph_host.shape[1], page_size, -1)
+            assert torch.equal(e_rows[..., :528], g_rows[..., :528]), (
+                f"HostDRAM UVA mirror FP8/scale bytes diverged ({rej_method}) between Eager and Unified Graph"
+            )
+            assert torch.allclose(
+                e_rows[..., 528:].contiguous().view(torch.bfloat16).float(),
+                g_rows[..., 528:].contiguous().view(torch.bfloat16).float(),
+                atol=1e-3,
+                rtol=1e-3,
+            ), f"HostDRAM UVA mirror BF16 k_pe diverged ({rej_method}) between Eager and Unified Graph"
 
     # Also test TransferWorkerLoop invokes on_before_transfer before execute_batch.
     called: list[str] = []

@@ -12,7 +12,7 @@ import torch
 
 from laoyao_infer.distributed.parallel_state import get_parallel_state
 from laoyao_infer.distributed.pcp_layout import PcpStepLayout, _cat_to_dev
-from laoyao_infer.worker.forward_context import StepBatch
+from laoyao_infer.worker.forward_context import StepBatch, get_forward_context
 
 if TYPE_CHECKING:
     from laoyao_infer.attention.mla_dsa_attn import MlaDsaAttention, MlaDsaBackend
@@ -323,6 +323,8 @@ class PcpMlaDsaExecutor:
             ws_raw.index_copy_(0, meta.hist_ws_dst, gathered_hist.index_select(0, meta.hist_gather_src))
 
         global_packed = pcp_layout.gather_to_global(local_packed)
+        # 所有 CP 集合通信已结束，进入无通信的持久化 + DSA Indexer + Sparse MLA 窗口，启动 24-CTA SE 权重预取。
+        get_forward_context().start_aux_prefetch()
         ws_mla_u8 = torch.as_strided(ws_raw, (w_slots, page_size, mla_row_b), (page_stride, mla_row_b, 1))
         ws_mla_u8[meta.new_ws_pages, meta.new_tok_offsets] = global_packed[:, :mla_row_b]
         if idx_row_b > 0:

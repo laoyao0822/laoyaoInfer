@@ -16,7 +16,9 @@ from laoyao_infer.attention.kda_attn import KdaAttention, KdaBackend
 from laoyao_infer.attention.mla_dsa_attn import MlaDsaBackend
 from laoyao_infer.distributed.parallel_state import (
     LamportCommChannel,
+    PingPongMcBuffer,
     create_lamport_comm_channel,
+    cuda_stream_priorities,
     get_parallel_state,
 )
 from laoyao_infer.distributed.pcp_layout import PcpStepLayout, partition_step_batch
@@ -35,7 +37,7 @@ from laoyao_infer.ipc.wire_codec import (
     WorkerSpec,
 )
 from laoyao_infer.kv_pool import GroupPoolSpec, KVPoolStore, detect_gpu_numa_node
-from laoyao_infer.layers.latent_moe import LatentMoE
+from laoyao_infer.layers.latent_moe import LatentMoE, build_shared_weight_ag_dst_idx
 from laoyao_infer.layers.sampler import Sampler
 from laoyao_infer.models.registry import build_model, load_model_config, resolve_dtype
 from laoyao_infer.spec_decode import Speculator, create_speculator
@@ -82,6 +84,7 @@ class WorkerConfig:
     role: str = "hybrid"
     speculative_model_path: str = ""
     num_speculative_tokens: int = 0
+    speculative_rejection_method: str = "strict"
 
 
 class ModelRunner:
@@ -114,6 +117,14 @@ class ModelRunner:
             raise ValueError(
                 "speculative_model_path and num_speculative_tokens > 0 must both be set or both unset"
             )
+        if config.speculative_rejection_method not in ("strict", "block"):
+            raise ValueError(
+                f"speculative_rejection_method must be 'strict' or 'block', got {config.speculative_rejection_method!r}"
+            )
+        if config.speculative_rejection_method != "strict" and not config.speculative_model_path:
+            raise ValueError(
+                f"speculative_rejection_method={config.speculative_rejection_method!r} requires speculative_model_path"
+            )
 
         ps = get_parallel_state()
         self.config = config
@@ -121,6 +132,17 @@ class ModelRunner:
         self.output_rank = output_rank
         self._kv_transfer_enabled = kv_transfer_enabled
         self.device = torch.device("cuda", torch.cuda.current_device())
+        _, self._compute_prio, self._prefetch_prio = cuda_stream_priorities(self.device)
+        self._prev_stream: Optional[torch.cuda.Stream] = None
+        self._compute_stream: Optional[torch.cuda.Stream] = None
+        if self._compute_prio < 0:
+            prev_stream = torch.cuda.current_stream(self.device)
+            if prev_stream == torch.cuda.default_stream(self.device):
+                promoted = torch.cuda.Stream(device=self.device, priority=self._compute_prio)
+                promoted.wait_stream(prev_stream)
+                torch.cuda.set_stream(promoted)
+                self._prev_stream = prev_stream
+                self._compute_stream = promoted
         self._kv_ready_lock = threading.Lock()
         self._kv_ready_ring: list[torch.cuda.Event] = [torch.cuda.Event(blocking=True) for _ in range(8)]
         self._kv_ready_idx = 0
@@ -199,6 +221,7 @@ class ModelRunner:
                 output_rank=output_rank,
                 draft_kv_cache_dtype=config.draft_kv_cache_dtype,
                 load_format=config.load_format,
+                rejection_method=config.speculative_rejection_method,
             )
             if self.speculator.aux_hidden_layer_ids:
                 setter = getattr(self.model, "set_aux_hidden_layer_ids", None)
@@ -259,13 +282,16 @@ class ModelRunner:
                 self._num_target_groups = len(self._group_map)
 
         self._ep_symm_buffers: list[Any] = []
+        self._shared_ag_mc_buffers: list[PingPongMcBuffer] = []
         self._aux_stream: Optional[torch.cuda.Stream] = None
         self._aux_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
+        self._down_proj_stream: Optional[torch.cuda.Stream] = None
+        self._down_proj_event: Optional[torch.cuda.Event] = None
         self._init_ep_buffers()
         if self._aux_stream is None and any(
             isinstance(b, MlaDsaBackend) and b.index_topk > 0 for b in self.target_attn_backends
         ):
-            self._aux_stream = torch.cuda.Stream(device=self.device)
+            self._aux_stream = torch.cuda.Stream(device=self.device, priority=self._compute_prio)
             self._aux_events = (torch.cuda.Event(), torch.cuda.Event())
 
         self.sampler = Sampler()
@@ -358,37 +384,64 @@ class ModelRunner:
             return ch
 
         if shared_over_ep:
-            self._aux_stream = torch.cuda.Stream(device=self.device)
+            aux_prio = self._prefetch_prio if ps.cp_size > 1 else self._compute_prio
+            self._aux_stream = torch.cuda.Stream(device=self.device, priority=aux_prio)
             self._aux_events = (torch.cuda.Event(), torch.cuda.Event())
-            ps.bind_ep_comm_buffer(_get_or_create_channel(ps.ep_group, ps.ep_ranks))
-            shared_bufs: dict[tuple[int, int, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+            self._down_proj_stream = torch.cuda.Stream(device=self.device, priority=self._compute_prio)
+            self._down_proj_event = torch.cuda.Event()
+            ep_ch = _get_or_create_channel(ps.ep_group, ps.ep_ranks)
+            ps.bind_ep_comm_buffer(ep_ch)
+            shared_bufs: dict[
+                tuple[int, int, torch.dtype], tuple[Union[PingPongMcBuffer, torch.Tensor], torch.Tensor]
+            ] = {}
             for moe in moe_layers:
                 if not moe.shard_shared_over_ep or moe.shared_experts is None:
                     continue
                 sh = moe.shared_experts
                 skey = (sh.local_intermediate_size, moe.hidden_size, sh.gate_up_proj.weight.dtype)
-                pair = shared_bufs.get(skey)
-                if pair is None:
-                    pair = (
-                        torch.empty(
-                            (ps.ep_size * 2 * sh.local_intermediate_size, moe.hidden_size),
+                entry = shared_bufs.get(skey)
+                if entry is None:
+                    dst_idx = build_shared_weight_ag_dst_idx(ps.ep_size, sh.local_intermediate_size, self.device)
+                    rows = ps.ep_size * 3 * sh.local_intermediate_size
+                    if ep_ch.data.use_multicast:
+                        assert ps.ep_group is not None
+                        slot_bytes = rows * moe.hidden_size * sh.gate_up_proj.weight.element_size()
+                        se_buf: Union[PingPongMcBuffer, torch.Tensor] = PingPongMcBuffer(
+                            ps.ep_group, slot_bytes, self.device
+                        )
+                        self._shared_ag_mc_buffers.append(se_buf)
+                    else:
+                        se_buf = torch.empty(
+                            (rows, moe.hidden_size),
                             dtype=sh.gate_up_proj.weight.dtype,
                             device=self.device,
-                        ),
-                        torch.empty(
-                            (ps.ep_size * sh.local_intermediate_size, moe.hidden_size),
-                            dtype=sh.down_proj.weight.dtype,
-                            device=self.device,
-                        ),
-                    )
-                    shared_bufs[skey] = pair
-                moe.bind_shared_ag_buffers(pair[0], pair[1])
+                        )
+                    entry = (se_buf, dst_idx)
+                    shared_bufs[skey] = entry
+                moe.bind_shared_ag_buffer(entry[0], entry[1])
 
         if kda_cross_dp:
             ps.bind_kda_comm_buffer(_get_or_create_channel(ps.kda_tp_group, ps.kda_tp_ranks))
 
         if ps.cp_size > 1 and ps.cp_size in (2, 4, 6, 8):
-            ps.bind_cp_comm_buffer(_get_or_create_channel(ps.cp_group, ps.cp_ranks))
+            cp_ch = _get_or_create_channel(ps.cp_group, ps.cp_ranks)
+            ps.bind_cp_comm_buffer(cp_ch)
+            if cp_ch.data.use_multicast:
+                assert ps.cp_group is not None
+                cp_max_local = (
+                    self.config.ep_max_tokens
+                    if self.config.ep_max_tokens is not None
+                    else min(4096, max(1, (self.max_model_len + ps.cp_size - 1) // ps.cp_size))
+                )
+                kda_bytes = ps.cp_size * cp_max_local * int(self.model_config["hidden_size"]) * self.dtype.itemsize
+                dsa_bytes = 0
+                for b in self.target_attn_backends:
+                    if isinstance(b, MlaDsaBackend):
+                        mla_pb, idx_pb = b._page_layout(self.config.page_size)
+                        max_pages = math.ceil(self.max_model_len / self.config.page_size) + ps.cp_size
+                        dsa_bytes = max(dsa_bytes, max_pages * (mla_pb + idx_pb))
+                cp_slot_bytes = max(kda_bytes, dsa_bytes, 1024 * 1024)
+                ps.bind_cp_mc_buffer(PingPongMcBuffer(ps.cp_group, cp_slot_bytes, self.device))
 
         if ps.ep_size <= 1 or not moe_layers:
             return
@@ -460,6 +513,8 @@ class ModelRunner:
             ep_meta=ep_meta,
             aux_stream=self._aux_stream,
             aux_events=self._aux_events,
+            down_proj_stream=self._down_proj_stream,
+            down_proj_event=self._down_proj_event,
         )
         with set_forward_context(ctx):
             hidden = self.model(dummy_ids, dummy_pos)
@@ -544,6 +599,8 @@ class ModelRunner:
                     aux_hidden_size=self.speculator.aux_hidden_size if self.speculator is not None else 0,
                     aux_stream=self._aux_stream,
                     aux_events=self._aux_events,
+                    down_proj_stream=self._down_proj_stream,
+                    down_proj_event=self._down_proj_event,
                     speculator=self.speculator,
                     request_slots=self.request_slots,
                     hisparse_executors=self._hisparse_executors,
@@ -588,24 +645,42 @@ class ModelRunner:
             self._aux_stream.synchronize()
             self._aux_stream = None
             self._aux_events = None
+        if self._down_proj_stream is not None:
+            self._down_proj_stream.synchronize()
+            self._down_proj_stream = None
+            self._down_proj_event = None
         ps = get_parallel_state()
-        if ps.ep_comm_buf is not None or ps.kda_comm_buf is not None or ps.cp_comm_buf is not None:
+        if (
+            ps.ep_comm_buf is not None
+            or ps.kda_comm_buf is not None
+            or ps.cp_comm_buf is not None
+            or ps.cp_mc_buf is not None
+            or self._shared_ag_mc_buffers
+        ):
             torch.cuda.synchronize(self.device)
+            ps.bind_cp_mc_buffer(None)
             ps.bind_ep_comm_buffer(None)
             ps.bind_kda_comm_buffer(None)
             ps.bind_cp_comm_buffer(None)
-        if self._ep_symm_buffers:
+        if self._ep_symm_buffers or self._shared_ag_mc_buffers:
             torch.cuda.synchronize(self.device)
             for module in self.model.modules():
                 if isinstance(module, LatentMoE):
                     module.bind_symm_buffer(None)
-                    module.bind_shared_ag_buffers(None, None)
+                    module.bind_shared_ag_buffer(None, None)
             self._ep_symm_buffers.clear()
+            self._shared_ag_mc_buffers.clear()
         for backend in self.attn_backends:
             backend.release_pool()
         if self.kv_pool_store is not None:
             self.kv_pool_store.close()
             self.kv_pool_store = None
+        if self._compute_stream is not None:
+            self._compute_stream.synchronize()
+            assert self._prev_stream is not None
+            torch.cuda.set_stream(self._prev_stream)
+            self._compute_stream = None
+            self._prev_stream = None
         self._kv_initialized = False
 
     def _run_forward(
@@ -648,6 +723,8 @@ class ModelRunner:
             layer_ready_events=layer_ready_events,
             aux_stream=self._aux_stream,
             aux_events=self._aux_events,
+            down_proj_stream=self._down_proj_stream,
+            down_proj_event=self._down_proj_event,
         )
         with set_forward_context(ctx):
             if inputs_embeds is not None:

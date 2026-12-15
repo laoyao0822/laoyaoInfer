@@ -256,10 +256,13 @@ def _cp_comm_fusion_worker(rank: int, port: int) -> None:
     from laoyao_infer.distributed.parallel_state import (
         DP_SHARED_GEMM_RS_MAX_CTAS,
         PCP_WEIGHT_AG_MAX_CTAS,
+        PingPongMcBuffer,
         create_lamport_comm_channel,
         init_parallel_state,
     )
+    from laoyao_infer.layers.latent_moe import build_shared_weight_ag_dst_idx
     from laoyao_infer.layers.linear import RowParallelLinear
+    from laoyao_infer.layers.norm import FusedRMSNormGated
 
     ps = init_parallel_state(rank=rank, world_size=2, cp_size=2, ep_size=2, master_addr="127.0.0.1", master_port=str(port))
     dev = torch.device("cuda", rank)
@@ -280,8 +283,10 @@ def _cp_comm_fusion_worker(rank: int, port: int) -> None:
         ps.bind_cp_comm_buffer(ch)
         ps.bind_ep_comm_buffer(ch)
         ps.bind_kda_comm_buffer(ch)
+        cp_mc = PingPongMcBuffer(ps.cp_group, 1024 * 1024, dev) if ch.data.use_multicast else None
+        ps.bind_cp_mc_buffer(cp_mc)
 
-        # 1. PcpStepLayout.gather_to_global Direct-Scatter on exact (T=64) and unaligned padded (T=53) Zigzag batches.
+        # 1. PcpStepLayout.gather_to_global Direct-Scatter on bf16 AND binary uint8 (with 0x80000000 sentinel bytes!).
         for reqs in ([(1, 0, 64)], [(1, 0, 35), (2, 0, 18)]):
             batch = _make_batch(reqs, dev)
             p_loc = max(sum(zigzag_segment(b, e, r, 2).token_count for _, b, e in reqs) for r in range(2))
@@ -289,8 +294,38 @@ def _cp_comm_fusion_worker(rank: int, port: int) -> None:
             torch.manual_seed(100 + rank)
             local_x = torch.randn((p_loc, 128), dtype=torch.bfloat16, device=dev)
             ref = ps.cp_all_gather(local_x).index_select(0, layout.restore_idx)
-            got = layout.gather_to_global(local_x)
+            with patch("laoyao_ops.lamport_all_gather", wraps=laoyao_ops.lamport_all_gather) as ag_spy:
+                got = layout.gather_to_global(local_x)
+                assert ag_spy.call_count == 1
+                if cp_mc is not None:
+                    assert ag_spy.call_args.kwargs.get("out_mc_ptr") is not None
             assert torch.equal(got, ref), f"Direct-Scatter gather_to_global mismatch for reqs={reqs}"
+
+            # Binary uint8 payload explicitly containing -0.0f (0x80000000) bytes must hit 1-pass MC (0 NCCL) safely.
+            local_u8 = torch.randint(0, 256, (p_loc, 736), dtype=torch.uint8, device=dev)
+            local_u8[:, :4] = torch.tensor([0x00, 0x00, 0x00, 0x80], dtype=torch.uint8, device=dev)
+            ref_u8_flat = torch.empty((2 * p_loc, 736), dtype=torch.uint8, device=dev)
+            torch.distributed.all_gather_single(ref_u8_flat, local_u8, group=ps.cp_group)
+            with patch("laoyao_ops.lamport_all_gather", wraps=laoyao_ops.lamport_all_gather) as ag_spy:
+                got_u8_flat = ps.cp_all_gather(local_u8)
+                got_u8_sc = layout.gather_to_global(local_u8)
+                if cp_mc is not None:
+                    assert ag_spy.call_count == 2
+                    assert all(c.kwargs.get("out_mc_ptr") is not None for c in ag_spy.call_args_list)
+            assert torch.equal(got_u8_flat, ref_u8_flat), f"uint8 cp_all_gather mismatch for reqs={reqs}"
+            assert torch.equal(got_u8_sc, ref_u8_flat.index_select(0, layout.restore_idx))
+
+        # 1b. In-place FusedRMSNormGated parity (F1).
+        o_norm = FusedRMSNormGated(128, 1e-5, dev)
+        torch.manual_seed(150 + rank)
+        o_norm.weight.data.copy_(torch.randn_like(o_norm.weight) * 0.2 + 1.0)
+        x_norm = torch.randn((32, 4, 128), dtype=torch.bfloat16, device=dev)
+        g_norm = torch.randn((32, 4, 128), dtype=torch.bfloat16, device=dev)
+        ref_norm = o_norm(x_norm, g_norm)
+        x_in = x_norm.clone()
+        got_norm = o_norm(x_in, g_norm, inplace=True)
+        assert got_norm.data_ptr() == x_in.data_ptr()
+        assert torch.equal(got_norm, ref_norm)
 
         # 2. Isolated 64 KiB meta buffer routing for kda_all_gather_int32 (small -> meta, oversized -> data).
         small_meta = torch.tensor([[rank + 1, rank + 10, 1, 0]], dtype=torch.int32, device=dev)
@@ -355,34 +390,67 @@ def _cp_comm_fusion_worker(rank: int, port: int) -> None:
             torch.randn((4, 128, 256), dtype=torch.bfloat16) * 0.05,
             torch.randn((4, 256, 128), dtype=torch.bfloat16) * 0.05,
         )
+        assert moe.shared_experts is not None
+        ref_w_gu = ps.ep_all_gather(moe.shared_experts.gate_up_proj.weight)
+        ref_w_down = ps.ep_all_gather(moe.shared_experts.down_proj.weight.t().contiguous())
+        se_dst_idx = build_shared_weight_ag_dst_idx(2, moe.shared_experts.local_intermediate_size, dev)
+        se_mc = (
+            PingPongMcBuffer(ps.ep_group, 2 * 3 * moe.shared_experts.local_intermediate_size * 256 * 2, dev)
+            if ch.data.use_multicast
+            else None
+        )
+        moe.bind_shared_ag_buffer(se_mc, se_dst_idx)
         with patch("laoyao_ops.lamport_all_gather", wraps=laoyao_ops.lamport_all_gather) as ag_spy:
             w_gu, w_down = moe.gather_shared_weights()
-            assert ag_spy.call_count == 2
-            assert all(c.kwargs.get("max_ctas") == PCP_WEIGHT_AG_MAX_CTAS for c in ag_spy.call_args_list)
+            assert ag_spy.call_count == 1
+            assert ag_spy.call_args.kwargs.get("max_ctas") == PCP_WEIGHT_AG_MAX_CTAS
+            if se_mc is not None:
+                assert ag_spy.call_args.kwargs.get("out_mc_ptr") is not None
             assert w_gu.shape == (512, 256) and w_down.shape == (256, 256)
+            assert torch.equal(w_gu, ref_w_gu) and torch.equal(w_down, ref_w_down)
         aux_s = torch.cuda.Stream(device=dev)
-        ctx = ForwardContext(
-            attn_backends=[],
-            attn_metadata=[],
-            ep_meta=EpStepMeta(padded_tokens=64, is_decode=True),  # M=2*64=128 >= DP_SHARED_GEMM_RS_MIN_M
-            aux_stream=aux_s,
-            aux_events=(torch.cuda.Event(), torch.cuda.Event()),
-        )
-        torch.manual_seed(500 + rank)
-        x_in = torch.randn((64, 256), dtype=torch.bfloat16, device=dev)
+        down_s = torch.cuda.Stream(device=dev)
         from laoyao_infer.worker.forward_context import set_forward_context
 
-        with set_forward_context(ctx):
-            with patch("laoyao_ops.gemm_reduce_scatter", wraps=laoyao_ops.gemm_reduce_scatter) as spy:
-                out_fused = moe(x_in)
-                assert spy.call_count == 1 and spy.call_args.args[2] is expected_rs_buf
-                assert spy.call_args.kwargs.get("max_ctas") == DP_SHARED_GEMM_RS_MAX_CTAS
-            with patch.object(ps, "can_ep_linear_reduce_scatter", return_value=False):
-                out_ref = moe(x_in)
-        cos = F.cosine_similarity(out_fused.float().reshape(-1), out_ref.float().reshape(-1), dim=0).item()
-        assert cos >= 0.9999, f"LatentMoE Stage 3 fused GEMM-RS parity failed: cos={cos}"
+        # 4a. 3-way Stage 1 (T=32 < 64 router-on-main & T=64 >= 64 AG-on-main) + Stage 3 fused GEMM-RS parity.
+        for t_ep in (32, 64):
+            ctx_3way = ForwardContext(
+                attn_backends=[],
+                attn_metadata=[],
+                ep_meta=EpStepMeta(padded_tokens=t_ep, is_decode=True),
+                aux_stream=aux_s,
+                aux_events=(torch.cuda.Event(), torch.cuda.Event()),
+                down_proj_stream=down_s,
+                down_proj_event=torch.cuda.Event(),
+            )
+            ctx_2way = ForwardContext(
+                attn_backends=[],
+                attn_metadata=[],
+                ep_meta=EpStepMeta(padded_tokens=t_ep, is_decode=True),
+                aux_stream=aux_s,
+                aux_events=(torch.cuda.Event(), torch.cuda.Event()),
+            )
+            torch.manual_seed(500 + rank + t_ep)
+            x_in = torch.randn((t_ep, 256), dtype=torch.bfloat16, device=dev)
+            with set_forward_context(ctx_3way):
+                if t_ep == 64:
+                    with patch("laoyao_ops.gemm_reduce_scatter", wraps=laoyao_ops.gemm_reduce_scatter) as spy:
+                        out_3way = moe(x_in)
+                        assert spy.call_count == 1 and spy.call_args.args[2] is expected_rs_buf
+                        assert spy.call_args.kwargs.get("max_ctas") == DP_SHARED_GEMM_RS_MAX_CTAS
+                else:
+                    out_3way = moe(x_in)
+            with set_forward_context(ctx_2way):
+                with patch.object(ps, "can_ep_linear_reduce_scatter", return_value=False):
+                    out_ref = moe(x_in)
+            cos = F.cosine_similarity(out_3way.float().reshape(-1), out_ref.float().reshape(-1), dim=0).item()
+            assert cos >= 0.9999, f"LatentMoE 3-way Stage 1 / Stage 3 parity failed at T={t_ep}: cos={cos}"
         aux_s.synchronize()
+        down_s.synchronize()
+        moe.bind_shared_ag_buffer(None, None)
         moe.bind_symm_buffer(None)
+        ps.bind_cp_mc_buffer(None)
+        del se_mc, cp_mc
     finally:
         ps.destroy()
 

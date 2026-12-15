@@ -52,6 +52,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--role", choices=("hybrid", "prefill", "decode"), default="hybrid")
     parser.add_argument("--speculative-model-path", type=str, default="")
     parser.add_argument("--num-speculative-tokens", type=int, default=0)
+    parser.add_argument("--speculative-rejection-method", choices=("strict", "block"), default="strict")
     parser.add_argument("--kv-transfer-backend", type=str, default="")
     return parser.parse_args(argv)
 
@@ -123,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
             role=args.role,
             speculative_model_path=args.speculative_model_path,
             num_speculative_tokens=args.num_speculative_tokens,
+            speculative_rejection_method=args.speculative_rejection_method,
         )
         runner = ModelRunner(cfg, output_rank=output_rank, kv_transfer_enabled=bool(args.kv_transfer_backend))
 

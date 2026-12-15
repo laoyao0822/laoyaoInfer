@@ -10,7 +10,7 @@ import torch.nn as nn
 
 from laoyao_infer.attention.base import AttentionBackend
 from laoyao_infer.attention.kda_attn import KdaBackend
-from laoyao_infer.distributed.parallel_state import get_parallel_state
+from laoyao_infer.distributed.parallel_state import cuda_stream_priorities, get_parallel_state
 from laoyao_infer.spec_decode.base import Speculator, VerifyResult
 from laoyao_infer.spec_decode.config import DSparkConfig
 from laoyao_infer.spec_decode.dspark_backend import DraftSwaAttnBackend
@@ -40,10 +40,14 @@ class DSparkSpeculator(Speculator):
         output_rank: int,
         kv_cache_dtype: torch.dtype = torch.bfloat16,
         load_format: str = "auto",
+        rejection_method: str = "strict",
     ) -> None:
+        if rejection_method not in ("strict", "block"):
+            raise ValueError(f"unsupported rejection_method: {rejection_method!r} (expected 'strict' or 'block')")
         ps = get_parallel_state()
         self.cfg = config
         self.role = role
+        self.rejection_method = rejection_method
         self.context_kv_only = role == "prefill"
         self.target_model = target_model
         self.kda_backend = kda_backend
@@ -98,9 +102,12 @@ class DSparkSpeculator(Speculator):
         self.draft_logits: Optional[torch.Tensor] = None
         self._step_tok_buf: Optional[torch.Tensor] = None
 
-        # KDA RecoverSSM 副流异步提交（与主线 Draft 零同步并行）。
+        # KDA RecoverSSM 副流异步提交（低优先级，避免与高优主线 DSpark Draft 争抢 SM）。
+        bg_prio, _, _ = cuda_stream_priorities(device)
         self._kda_stream: Optional[torch.cuda.Stream] = (
-            torch.cuda.Stream(device=device) if (kda_backend is not None and not self.context_kv_only) else None
+            torch.cuda.Stream(device=device, priority=bg_prio)
+            if (kda_backend is not None and not self.context_kv_only)
+            else None
         )
         self._ev_verify_done: Optional[torch.cuda.Event] = (
             torch.cuda.Event() if self._kda_stream is not None else None
@@ -351,6 +358,7 @@ class DSparkSpeculator(Speculator):
                 seeds=seeds,
                 pos=base_len,
                 apply_temperature=True,
+                method=self.rejection_method,
             )
             commit_lens = torch.where(active, torch.minimum(accepted_counts + 1, rem), 0).to(torch.int32)
             accepted_tokens = torch.where(
@@ -379,17 +387,15 @@ class DSparkSpeculator(Speculator):
         packed_out[:, 1].copy_(commit_lens)
         packed_out[:, 2:].copy_(accepted_tokens)
 
-        # 3. 图内并行分叉：_kda_stream（RecoverSSM Commit）∥ _d2h_stream（HiSparse UVA 镜像）∥ 主线 Draft 3 阶段。
-        kda_forked = False
-        if self.kda_backend is not None and self._kda_stream is not None:
-            assert self._ev_verify_done is not None and self._ev_kda_done_cg is not None
-            capture_stream = torch.cuda.current_stream(self.device)
-            self._ev_verify_done.record(capture_stream)
-            with torch.cuda.stream(self._kda_stream):
-                self._kda_stream.wait_event(self._ev_verify_done)
-                self.kda_backend.commit_verify(cg_req_slots, base_len, commit_lens, in_graph=True, graph_bs=bs)
-                self._ev_kda_done_cg.record(self._kda_stream)
-            kda_forked = True
+        # 3. 图内并行分叉：先在高优主流完成 64 KiB 元数据 AG（零跨卡优先级反转），再由低优 _kda_stream 本地提交 RecoverSSM。
+        kda_forked = (
+            self._fork_kda_commit(
+                self.kda_backend.prepare_commit_verify(cg_req_slots, base_len, commit_lens, in_graph=True, graph_bs=bs),
+                self._ev_kda_done_cg,
+            )
+            if (self.kda_backend is not None and self._ev_kda_done_cg is not None)
+            else False
+        )
 
         forked_hs: list[Any] = []
         for hs in hisparse_executors:
@@ -425,6 +431,21 @@ class DSparkSpeculator(Speculator):
             torch.cuda.current_stream(self.device).wait_event(self._ev_kda_done_cg)
         for hs in forked_hs:
             hs.join_mirror_decode_in_graph()
+
+    def _fork_kda_commit(self, prepared_kda: Any, done_event: torch.cuda.Event) -> bool:
+        """Fork local RecoverSSM commit onto low-priority `_kda_stream` after main-stream metadata AG."""
+        if prepared_kda is None or self.kda_backend is None or self._kda_stream is None:
+            return False
+        assert self._ev_verify_done is not None
+        for t in prepared_kda:
+            if t is not None:
+                t.record_stream(self._kda_stream)
+        self._ev_verify_done.record(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(self._kda_stream):
+            self._kda_stream.wait_event(self._ev_verify_done)
+            self.kda_backend.launch_commit_verify(prepared_kda)
+            done_event.record(self._kda_stream)
+        return True
 
     def sync_before_target_step(self) -> None:
         if self._kda_pending:
@@ -647,6 +668,7 @@ class DSparkSpeculator(Speculator):
                     seeds=seeds,
                     pos=seq_len_before,
                     apply_temperature=True,
+                    method=self.rejection_method,
                 )
             commit_lens = torch.minimum(accepted_counts + 1, rem).to(torch.int32)
             accepted_tokens = torch.where(
@@ -665,15 +687,13 @@ class DSparkSpeculator(Speculator):
             bonus_tokens = packed[:, 1].contiguous()
             accepted_tokens = packed[:, 2:].contiguous()
 
-        # 2. 副流异步启动 KDA RecoverSSM Commit（含 256 边界快照导出），与主线 Draft 完全重叠。
-        if self.kda_backend is not None and self._kda_stream is not None:
-            assert self._ev_verify_done is not None and self._ev_kda_done is not None
-            self._ev_verify_done.record(torch.cuda.current_stream(self.device))
-            with torch.cuda.stream(self._kda_stream):
-                self._kda_stream.wait_event(self._ev_verify_done)
-                self.kda_backend.commit_verify(req_slots, seq_len_before, commit_lens)
-                self._ev_kda_done.record(self._kda_stream)
-            self._kda_pending = True
+        # 2. 先在高优主流完成 64 KiB 元数据 AG，再由低优副流异步本地提交 KDA RecoverSSM，与主线 Draft 完全重叠。
+        if self.kda_backend is not None and self._ev_kda_done is not None:
+            if self._fork_kda_commit(
+                self.kda_backend.prepare_commit_verify(req_slots, seq_len_before, commit_lens),
+                self._ev_kda_done,
+            ):
+                self._kda_pending = True
 
         # 3. 原地推进 GPU 权威序列长度与锚点 token。
         new_seq_len = (seq_len_before + commit_lens).to(torch.int32)
@@ -695,14 +715,9 @@ class DSparkSpeculator(Speculator):
         )
 
     def on_dummy_decode_step(self) -> None:
-        if self.kda_backend is not None and self.kda_backend.cross_dp and self._kda_stream is not None:
-            assert self._ev_verify_done is not None and self._ev_kda_done is not None
-            self._ev_verify_done.record(torch.cuda.current_stream(self.device))
-            with torch.cuda.stream(self._kda_stream):
-                self._kda_stream.wait_event(self._ev_verify_done)
-                self.kda_backend.commit_verify_dummy()
-                self._ev_kda_done.record(self._kda_stream)
-            self._kda_pending = True
+        if self.kda_backend is not None and self.kda_backend.cross_dp and self._ev_kda_done is not None:
+            if self._fork_kda_commit(self.kda_backend.prepare_commit_verify_dummy(), self._ev_kda_done):
+                self._kda_pending = True
 
     def close(self) -> None:
         self.sync_before_target_step()

@@ -578,6 +578,8 @@ WorkerLaunchConfig build_worker_launch_config(const ServerArgs& args) {
         cfg.command.push_back(e.speculative_model_path);
         cfg.command.push_back("--num-speculative-tokens");
         cfg.command.push_back(std::to_string(e.num_speculative_tokens));
+        cfg.command.push_back("--speculative-rejection-method");
+        cfg.command.push_back(e.speculative_rejection_method);
     }
     if (e.max_model_len > 0) {
         cfg.command.push_back("--max-model-len");

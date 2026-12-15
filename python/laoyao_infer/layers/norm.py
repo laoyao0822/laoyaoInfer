@@ -84,8 +84,10 @@ class FusedRMSNormGated(nn.Module):
             )
         self.weight.data.copy_(loaded.to(dtype=self.weight.dtype, device=self.weight.device))
 
-    def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        return laoyao_ops.fused_rmsnorm_gated(x, gate, self.weight, eps=self.eps, activation=self.activation)
+    def forward(self, x: torch.Tensor, gate: torch.Tensor, *, inplace: bool = False) -> torch.Tensor:
+        return laoyao_ops.fused_rmsnorm_gated(
+            x, gate, self.weight, eps=self.eps, activation=self.activation, out=x if inplace else None
+        )
 
 
 class AttnResidual(nn.Module):

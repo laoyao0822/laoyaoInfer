@@ -166,6 +166,11 @@ void parse_instance_args(const char* config_path, const char* grouped_path) {
     CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--draft_kv_cache_dtype=mxfp4"}); }));
     CHECK(rejects<std::invalid_argument>(
         [] { parse({"infer", "--model_path=/tmp/m", "--draft_kv_cache_dtype=fp8_e4m3"}); }));
+    const auto blk = parse({"infer", "--speculative_rejection_method=block"});
+    CHECK(blk.engine.speculative_rejection_method == "block");
+    CHECK(rejects<std::invalid_argument>([] { parse({"infer", "--speculative_rejection_method=fly"}); }));
+    CHECK(rejects<std::invalid_argument>(
+        [] { parse({"infer", "--model_path=/tmp/m", "--speculative_rejection_method=block"}); }));
     CHECK(rejects<std::invalid_argument>(
         [] { parse({"infer", "--enable_cuda_graph=true", "--cuda_graph_max_bs=16", "--cuda_graph_capture_sizes=[1,2]"}); }));
     CHECK(rejects<std::invalid_argument>(

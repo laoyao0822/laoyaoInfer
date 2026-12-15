@@ -183,11 +183,15 @@ class KimiLinearDecoderLayer(nn.Module):
             self.mlp_res = AttnResidual(hidden_size, rms_eps, dtype, device)
 
     def _arm_shared_weight_prefetch(self) -> None:
-        # 仅在 KDA 层启用 Shared Weight-AG 副流预取；MLA+DSA 密集算力下预取会引发 SM 争抢。
-        if isinstance(self.self_attn, KdaAttention) and isinstance(self.mlp, LatentMoE):
-            ctx = get_forward_context()
-            if not ctx.is_profile and self.mlp.should_use_weight_ag(ctx, prefetched=True):
-                ctx.arm_aux_prefetch(self.mlp.gather_shared_weights)
+        if not isinstance(self.mlp, LatentMoE):
+            return
+        ctx = get_forward_context()
+        if ctx.is_profile or not self.mlp.should_use_weight_ag(ctx, prefetched=True):
+            return
+        if isinstance(self.self_attn, KdaAttention) or (
+            isinstance(self.self_attn, MlaDsaAttention) and ctx.cp_meta is not None
+        ):
+            ctx.arm_aux_prefetch(self.mlp.gather_shared_weights)
 
     def forward_attn_res(
         self,

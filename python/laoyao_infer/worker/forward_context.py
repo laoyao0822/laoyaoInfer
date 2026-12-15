@@ -12,6 +12,7 @@ from laoyao_infer.ipc.wire_codec import EpStepMeta
 
 _TMain = TypeVar("_TMain")
 _TAux = TypeVar("_TAux")
+_TAux2 = TypeVar("_TAux2")
 
 
 @dataclass
@@ -48,6 +49,8 @@ class ForwardContext:
     layer_ready_events: Optional[dict[tuple[int, int], torch.cuda.Event]] = None
     aux_stream: Optional[torch.cuda.Stream] = None
     aux_events: Optional[tuple[torch.cuda.Event, torch.cuda.Event]] = None
+    down_proj_stream: Optional[torch.cuda.Stream] = None
+    down_proj_event: Optional[torch.cuda.Event] = None
     _prefetch_fn: Optional[Callable[[], Any]] = None
     _prefetch_result: Any = None
     _prefetch_started: bool = False
@@ -124,6 +127,37 @@ class ForwardContext:
         main_out = main_fn()
         main_stream.wait_event(ev_join)
         return main_out, aux_out
+
+    def fork_join_3way(
+        self,
+        main_fn: Callable[[], _TMain],
+        aux1_fn: Callable[[], _TAux],
+        aux2_fn: Callable[[], _TAux2],
+    ) -> tuple[_TMain, _TAux, _TAux2]:
+        """Run aux1_fn on aux_stream and aux2_fn on down_proj_stream concurrently with main_fn."""
+        if (
+            self.aux_stream is None
+            or self.aux_events is None
+            or self.down_proj_stream is None
+            or self.down_proj_event is None
+        ):
+            return main_fn(), aux1_fn(), aux2_fn()
+        main_stream = torch.cuda.current_stream(self.aux_stream.device)
+        ev_fork, ev_join1 = self.aux_events
+        ev_join2 = self.down_proj_event
+        ev_fork.record(main_stream)
+        self.aux_stream.wait_event(ev_fork)
+        self.down_proj_stream.wait_event(ev_fork)
+        with torch.cuda.stream(self.aux_stream):
+            aux1_out = aux1_fn()
+        ev_join1.record(self.aux_stream)
+        with torch.cuda.stream(self.down_proj_stream):
+            aux2_out = aux2_fn()
+        ev_join2.record(self.down_proj_stream)
+        main_out = main_fn()
+        main_stream.wait_event(ev_join1)
+        main_stream.wait_event(ev_join2)
+        return main_out, aux1_out, aux2_out
 
 
 _CURRENT_CONTEXT: Optional[ForwardContext] = None

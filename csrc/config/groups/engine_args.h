@@ -43,6 +43,7 @@ struct EngineArgs {
     std::string draft_kv_cache_dtype = "auto";                // auto / bf16 / fp8_e4m3（Draft/MTP SWA KV）。
     std::string speculative_model_path = {};                  // 留空关闭 MTP/投机解码；非空时加载指定 Draft 权重。
     std::size_t num_speculative_tokens = 0;                   // 0 表示关闭；开启时单步最大验证宽度为 1 + K。
+    std::string speculative_rejection_method = "strict";      // strict（Leviathan 2023）| block（Sun 2024 联合前缀块验证）。
     std::string cache_namespace = "default";
     std::string worker_python = "python3";
     std::string worker_module = "laoyao_infer.worker.worker_main";  // 仅通过环境变量 LAOYAO_WORKER_MODULE 覆盖。
@@ -111,6 +112,14 @@ inline void validate_engine_args(const EngineArgs& args) {
     }
     if (args.draft_kv_cache_dtype != "auto" && !args.model_path.empty() && args.speculative_model_path.empty()) {
         throw std::invalid_argument("engine.speculative_model_path must be set when draft_kv_cache_dtype is not auto");
+    }
+    if (args.speculative_rejection_method != "strict" && args.speculative_rejection_method != "block") {
+        throw std::invalid_argument("engine.speculative_rejection_method must be strict or block");
+    }
+    if (args.speculative_rejection_method != "strict" && !args.model_path.empty() &&
+        args.speculative_model_path.empty()) {
+        throw std::invalid_argument(
+            "engine.speculative_model_path must be set when speculative_rejection_method is not strict");
     }
     if (args.cache_namespace.empty()) throw std::invalid_argument("engine.cache_namespace must not be empty");
     if (args.worker_python.empty()) throw std::invalid_argument("engine.worker_python must not be empty");

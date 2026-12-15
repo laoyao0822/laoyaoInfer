@@ -794,10 +794,12 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         meta.g_ckpt_slots = act[:, 4].contiguous()
         meta.g_cu_seqlens_q = torch.tensor(cu_seqlens_cpu, dtype=torch.int32, device=self.device)
 
-    def _run_cross_dp_commit(self, local_commit: torch.Tensor, bs_ep: int) -> None:
-        assert self._commit_table is not None and self._commit_record_rows is not None
+    def _gather_cross_dp_commit(
+        self, local_commit: torch.Tensor, bs_ep: int
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]]:
+        assert self._commit_record_rows is not None
         if bs_ep <= 0:
-            return
+            return None
         ps = get_parallel_state()
         w_cnt = self.dp_windows
         gathered = ps.kda_all_gather_int32(local_commit)
@@ -806,26 +808,9 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         g_lens = per_win[:, 1].contiguous()
         g_bnd_slots = per_win[:, 2].contiguous()
         g_bnd_lens = per_win[:, 3].contiguous()
-        laoyao_ops.kda_recoverssm_commit(
-            g_slots,
-            g_slots,
-            self._commit_record_rows[: w_cnt * bs_ep],
-            g_lens,
-            table=self._commit_table,
-            boundary_state_indices=g_bnd_slots,
-            boundary_recovery_lens=g_bnd_lens,
-            lower_bound=self.gate_lower_bound,
-            conv_layout="SD",
-        )
+        return (g_slots, self._commit_record_rows[: w_cnt * bs_ep], g_lens, g_bnd_slots, g_bnd_lens)
 
-    def commit_verify_dummy(self) -> None:
-        """Dummy-rank lockstep participation in cross-DP RecoverSSM commit on _kda_stream."""
-        if not self.cross_dp or self._last_verify_bs_ep <= 0:
-            return
-        local_commit = torch.zeros((self._last_verify_bs_ep, 4), dtype=torch.int32, device=self.device)
-        self._run_cross_dp_commit(local_commit, self._last_verify_bs_ep)
-
-    def commit_verify(
+    def prepare_commit_verify(
         self,
         req_slots: torch.Tensor,
         seq_len_before: torch.Tensor,
@@ -833,8 +818,8 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
         *,
         in_graph: bool = False,
         graph_bs: Optional[int] = None,
-    ) -> None:
-        """Single-launch multi-layer RecoverSSM commit with GPU-computed boundary checkpoint export."""
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]]:
+        """Prepare RecoverSSM commit inputs and run cross-DP 64 KiB int32 metadata AG on the caller's stream."""
         assert self._commit_table is not None and self._commit_record_rows is not None
         bs = req_slots.shape[0]
         req_slots_l = req_slots.long()
@@ -864,19 +849,55 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
                     if bnd_slots is not None and bnd_lens is not None:
                         local_commit[:bs, 2].copy_(bnd_slots)
                         local_commit[:bs, 3].copy_(bnd_lens)
-            self._run_cross_dp_commit(local_commit, bs_ep)
-            return
+            return self._gather_cross_dp_commit(local_commit, bs_ep)
 
+        return (slots, self._commit_record_rows[:bs], commit_lens, bnd_slots, bnd_lens)
+
+    def prepare_commit_verify_dummy(
+        self,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]]:
+        """Dummy-rank lockstep participation in cross-DP 64 KiB metadata AG before forking `_kda_stream`."""
+        if not self.cross_dp or self._last_verify_bs_ep <= 0:
+            return None
+        local_commit = torch.zeros((self._last_verify_bs_ep, 4), dtype=torch.int32, device=self.device)
+        return self._gather_cross_dp_commit(local_commit, self._last_verify_bs_ep)
+
+    def launch_commit_verify(
+        self,
+        prepared: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]],
+    ) -> None:
+        """Execute purely local multi-layer RecoverSSM commit kernel (safe on low-priority `_kda_stream`)."""
+        if prepared is None:
+            return
+        assert self._commit_table is not None
+        slots, record_rows, lens, bnd_slots, bnd_lens = prepared
         laoyao_ops.kda_recoverssm_commit(
             slots,
             slots,
-            self._commit_record_rows[:bs],
-            commit_lens,
+            record_rows,
+            lens,
             table=self._commit_table,
             boundary_state_indices=bnd_slots,
             boundary_recovery_lens=bnd_lens,
             lower_bound=self.gate_lower_bound,
             conv_layout="SD",
+        )
+
+    def commit_verify_dummy(self) -> None:
+        self.launch_commit_verify(self.prepare_commit_verify_dummy())
+
+    def commit_verify(
+        self,
+        req_slots: torch.Tensor,
+        seq_len_before: torch.Tensor,
+        commit_lens: torch.Tensor,
+        *,
+        in_graph: bool = False,
+        graph_bs: Optional[int] = None,
+    ) -> None:
+        """Single-launch multi-layer RecoverSSM commit with GPU-computed boundary checkpoint export."""
+        self.launch_commit_verify(
+            self.prepare_commit_verify(req_slots, seq_len_before, commit_lens, in_graph=in_graph, graph_bs=graph_bs)
         )
 
     def forward(  # type: ignore[override]
@@ -991,5 +1012,5 @@ class KdaBackend(AttentionBackend, LinearStateTableMixin):
             checkpoint_offsets=ckpt_offs,
             checkpoint_state_indices=ckpt_slots,
         )
-        gated = layer.o_norm(core_out, o_gate.unflatten(1, (layer.local_num_heads, _KDA_HEAD_DIM)))
+        gated = layer.o_norm(core_out, o_gate.unflatten(1, (layer.local_num_heads, _KDA_HEAD_DIM)), inplace=True)
         return gated.reshape(num_tokens, layer.local_d_proj)

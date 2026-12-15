@@ -46,6 +46,7 @@ void register_engine_args(Options& options, EngineArgs& args) {
     options.add_arg("engine", "draft_kv_cache_dtype", args.draft_kv_cache_dtype);
     options.add_arg("engine", "speculative_model_path", args.speculative_model_path);
     options.add_arg("engine", "num_speculative_tokens", args.num_speculative_tokens);
+    options.add_arg("engine", "speculative_rejection_method", args.speculative_rejection_method);
     options.add_arg("engine", "cache_namespace", args.cache_namespace);
     options.add_arg("engine", "worker_python", args.worker_python);
     options.add_env("LAOYAO_WORKER_MODULE", args.worker_module);
