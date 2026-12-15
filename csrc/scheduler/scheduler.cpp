@@ -16,7 +16,8 @@ namespace laoyao::infer {
 
 Scheduler::Scheduler(RequestIO& request_io, SchedulerArgs args, InstanceRole role, KVManager* kv_manager,
                      SchedulerObserver* observer, std::size_t dp_size, bool enable_watermark,
-                     KVTransferCoordinator* transfer, std::size_t num_speculative_tokens)
+                     KVTransferCoordinator* transfer, std::size_t num_speculative_tokens,
+                     std::size_t max_domain_active_requests)
     : request_io_(request_io),
       args_(args),
       role_(role),
@@ -27,11 +28,26 @@ Scheduler::Scheduler(RequestIO& request_io, SchedulerArgs args, InstanceRole rol
       router_(role, args.dp_balance_policy, dp_size,
               kv_manager ? kv_manager->pool_metas() : std::span<const PoolMeta>{}),
       enable_watermark_(enable_watermark),
-      decode_step_tokens_(1 + num_speculative_tokens) {
+      decode_step_tokens_(1 + num_speculative_tokens),
+      domain_cap_(max_domain_active_requests > 0 ? max_domain_active_requests : args.max_batch_size) {
     validate_scheduler_args(args_);
+    if (domain_cap_ > args_.max_batch_size) {
+        throw std::invalid_argument("Scheduler max_domain_active_requests must not exceed scheduler.max_batch_size");
+    }
     if (args_.max_batch_tokens < decode_step_tokens_) {
         throw std::invalid_argument("scheduler.max_batch_tokens must be >= 1 + num_speculative_tokens");
     }
+}
+
+std::vector<std::size_t> Scheduler::domain_remaining_slots() const {
+    std::vector<std::size_t> slots(router_.dp_size(), 0);
+    for (const auto& [id, req] : active_requests_) {
+        if (req.state() != RequestState::Waiting || pulling_requests_.contains(id)) {
+            ++slots[router_.domain_of(id).value_or(0)];
+        }
+    }
+    for (auto& count : slots) count = count < domain_cap_ ? domain_cap_ - count : 0;
+    return slots;
 }
 
 std::vector<BatchItem> Scheduler::select_batch(std::span<const Candidate> candidates, BatchBudget budget) const {
@@ -249,7 +265,9 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
     std::vector<KVManager::Request> kv_requests;
     std::vector<std::vector<MultimodalSpan>> kv_mm_spans;
     if (kv_manager_ && !waiting_kv.empty()) {
-        const auto routed = router_.route_waiting(std::move(waiting_kv), domain_loads, *kv_manager_);
+        const auto remaining = domain_remaining_slots();
+        const auto routed = router_.route_waiting(std::move(waiting_kv), domain_loads, *kv_manager_,
+                                                  std::numeric_limits<std::size_t>::max(), false, remaining);
         kv_requests.reserve(routed.size());
         kv_mm_spans.reserve(routed.size());
         for (const auto& entry : routed) {
@@ -288,18 +306,10 @@ std::vector<std::shared_ptr<const MigrationLease>> Scheduler::retire_and_admit(s
     }
 
     if (transfer_ && kv_manager_ && !waiting_pull.empty()) {
-        // Synthetic pull（Fake Prefill）无远端 P 端 TTL，按全局 Decode 批槽位上限限流准入，避免突发流量提前占满 KV 池。
-        std::size_t max_pull_candidates = std::numeric_limits<std::size_t>::max();
-        if (role_ == InstanceRole::Decode && transfer_->accepts_synthetic_pull()) {
-            std::size_t occupied = 0;
-            for (const auto& [id, req] : active_requests_) {
-                if (req.state() != RequestState::Waiting || pulling_requests_.contains(id)) ++occupied;
-            }
-            const auto cap = args_.max_batch_size * router_.dp_size();
-            max_pull_candidates = occupied < cap ? cap - occupied : 0;
-        }
-        for (const auto& entry :
-             router_.route_waiting(std::move(waiting_pull), domain_loads, *kv_manager_, max_pull_candidates)) {
+        // 按单 DP 域并发槽位上限限流准入，满域请求留在 Waiting 排队，防止超出 RequestSlots 或 CUDA Graph 上限。
+        const auto remaining = domain_remaining_slots();
+        for (const auto& entry : router_.route_waiting(std::move(waiting_pull), domain_loads, *kv_manager_,
+                                                       std::numeric_limits<std::size_t>::max(), false, remaining)) {
             const auto& in = entry.request->input();
             const auto mm_spans = extract_multimodal_spans(in.multimodal_items);
             const RemoteKVHint hint = in.remote_kv.value_or(RemoteKVHint{});
@@ -320,7 +330,7 @@ void Scheduler::admit_domain_batches(StepKind kind, std::span<const std::vector<
     for (std::size_t dp = 0; dp < by_domain.size(); ++dp) {
         if (by_domain[dp].empty()) continue;
         const auto selected =
-            policy_.select_batch(by_domain[dp], {args_.max_batch_size, args_.max_batch_tokens}, is_prefill);
+            policy_.select_batch(by_domain[dp], {domain_cap_, args_.max_batch_tokens}, is_prefill);
         const auto targets = router_.target_pools(dp);
         if (is_prefill) {
             std::vector<KVManager::StepRequest> step_reqs;
@@ -475,17 +485,22 @@ std::optional<StepPlan> Scheduler::build_step_plan(std::uint64_t step_id, std::s
             any_decode = true;
         }
     }
-    const bool has_prefill = any_prefill || !waiting_prefill.empty();
+    const auto remaining = domain_remaining_slots();
+    const bool any_slot = std::ranges::any_of(remaining, [](std::size_t r) { return r > 0; });
+    const bool has_prefill = any_prefill || (any_slot && !waiting_prefill.empty());
     if (!has_prefill && !any_decode && migrations.empty()) return std::nullopt;
 
     std::vector<std::shared_ptr<const MigrationLease>> promotions;
     std::unordered_map<std::string, std::size_t> admitted_waiting_ready;
     StepPlan plan{step_id, role_ == InstanceRole::Decode ? StepKind::Decode : StepKind::Prefill, {}};
 
-    // Prefill-First：有待算 Prefill 时先探测队首 WAITING 并尝试放行；Hybrid 满池全部排队时自动转排 Decode 腾显存。
+    // Prefill-First：有待算 Prefill（且尚有域空位放行 Waiting）时优先推进；满域或满池时自动转排 Decode 腾槽/腾显存。
     if (has_prefill) {
-        const auto probed = router_.route_waiting(waiting_prefill, domain_loads, *kv_manager_,
-                                                  args_.max_batch_size * dp_size, /*probe_matched=*/true);
+        std::vector<RoutedWaiting> probed;
+        if (any_slot && !waiting_prefill.empty()) {
+            probed = router_.route_waiting(waiting_prefill, domain_loads, *kv_manager_, domain_cap_ * dp_size,
+                                           /*probe_matched=*/true, remaining);
+        }
         for (const auto& entry : probed) {
             const auto prompt_size = entry.request->input().prompt_token_ids.size();
             const auto ready = prompt_size == 0 ? 0 : std::min(entry.matched_tokens, prompt_size - 1);

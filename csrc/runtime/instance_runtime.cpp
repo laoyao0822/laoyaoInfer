@@ -18,6 +18,11 @@
 namespace laoyao::infer {
 namespace {
 
+std::size_t resolve_domain_active_cap(const ServerArgs& args) {
+    if (!args.engine.enable_cuda_graph) return args.scheduler.max_batch_size;
+    return resolve_decode_capture_sizes(args.engine, args.scheduler.max_batch_size).back();
+}
+
 Engine::PlannerFactory resolve_planner_factory(const ServerArgs& args, Engine::PlannerFactory custom) {
     validate_cuda_graph_args(args.engine, args.scheduler.max_batch_size);
     const auto decode_tokens_per_req = 1 + args.engine.num_speculative_tokens;
@@ -69,7 +74,8 @@ InstanceRuntime::InstanceRuntime(ServerArgs args, KVManager* kv_manager)
     }
     SchedulerObserver* sch_obs = args_.monitor.enable_metrics ? &monitor_ : nullptr;
     scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size,
-                       args_.kv_manager.enable_watermark, transfer_coordinator(), args_.engine.num_speculative_tokens);
+                       args_.kv_manager.enable_watermark, transfer_coordinator(), args_.engine.num_speculative_tokens,
+                       resolve_domain_active_cap(args_));
     sync_monitor();
 }
 
@@ -186,7 +192,7 @@ void InstanceRuntime::start_engine() {
         }
         scheduler_.emplace(io_, args_.scheduler, args_.role, kv_manager_, sch_obs, args_.parallel.dp_size,
                            args_.kv_manager.enable_watermark, transfer_coordinator(),
-                           args_.engine.num_speculative_tokens);
+                           args_.engine.num_speculative_tokens, resolve_domain_active_cap(args_));
         sync_monitor();
     }
 }

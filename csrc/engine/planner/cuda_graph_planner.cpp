@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace laoyao::infer {
@@ -50,12 +51,16 @@ GraphStepMeta CudaGraphPlanner::decide_group(std::span<RankPlanDraft* const> gro
     std::size_t max_reqs = 0;
     for (const auto* rank_draft : group) {
         if (rank_draft->kind == ExecutionKind::Dummy) continue;
-        if (rank_draft->kind != ExecutionKind::Decode || rank_draft->requests.empty()) {
+        if (rank_draft->kind != ExecutionKind::Decode) {
             return GraphStepMeta{.mode = GraphMode::Eager, .padded_tokens = 0, .padded_bs = 0};
+        }
+        if (rank_draft->requests.empty()) {
+            throw std::logic_error("CudaGraphPlanner: Decode rank plan must contain at least one request");
         }
         for (const auto& req : rank_draft->requests) {
             if (req.end <= req.begin || (req.end - req.begin) > config_.decode_tokens_per_req) {
-                return GraphStepMeta{.mode = GraphMode::Eager, .padded_tokens = 0, .padded_bs = 0};
+                throw std::logic_error(
+                    "CudaGraphPlanner: decode request token span exceeds decode_tokens_per_req");
             }
         }
         max_reqs = std::max(max_reqs, rank_draft->requests.size());
@@ -64,7 +69,8 @@ GraphStepMeta CudaGraphPlanner::decide_group(std::span<RankPlanDraft* const> gro
     const std::size_t target_bs = std::max<std::size_t>(1, max_reqs);
     const auto it = std::ranges::lower_bound(config_.decode_capture_sizes, target_bs);
     if (it == config_.decode_capture_sizes.end()) {
-        return GraphStepMeta{.mode = GraphMode::Eager, .padded_tokens = 0, .padded_bs = 0};
+        throw std::logic_error("CudaGraphPlanner: decode batch size " + std::to_string(target_bs) +
+                               " exceeds max captured size " + std::to_string(config_.decode_capture_sizes.back()));
     }
     return GraphStepMeta{
         .mode = GraphMode::Full,

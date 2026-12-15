@@ -286,6 +286,66 @@ void multi_dp_hisparse_l2_kda_swa_routes_to_owning_domain() {
     CHECK(plan->migrations.size() == 1 && plan->migrations[0]->kind() == MigrationLease::Kind::Promote);
 }
 
+void multi_dp_domain_cap_queues_excess_in_waiting_and_never_overflows() {
+    // DP=2 Hybrid，单域并发上限 domain_cap=2（如 CUDA Graph 最大档位=2，低于 max_batch_size=4），
+    // chunked prefill 每次仅放 1 条/域；提交 6 条请求，必须精准均分至两域各 2 条、其余 2 条留 Waiting 排队，
+    // 全满后自动切 Decode 排空并放行剩余 2 条，全程单域活跃数绝不超过 2。
+    RequestIO io;
+    KVManager kv(make_dp2_layout(/*dp0_pages=*/32, /*dp1_pages=*/32));
+    InstanceMonitor monitor(/*dp_size=*/2);
+    monitor.update_kv_load(kv.capacities(), kv.pool_metas());
+    monitor.publish();
+
+    SchedulerArgs args;
+    args.max_batch_size = 4;
+    args.max_batch_tokens = 4;
+    args.chunked_prefill_size = 4;
+    args.max_in_flight_steps = 1;
+    args.dp_balance_policy = DpBalancePolicy::RoundRobin;
+    Scheduler scheduler(io, args, InstanceRole::Hybrid, &kv, &monitor, /*dp_size=*/2, /*enable_watermark=*/false,
+                        /*transfer=*/nullptr, /*num_speculative_tokens=*/0, /*max_domain_active_requests=*/2);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 6; ++i) {
+        CHECK(io.try_submit(make_req("r" + std::to_string(i), {1 + i * 10, 2 + i * 10, 3 + i * 10, 4 + i * 10}, 2,
+                                     t0 + std::chrono::milliseconds(i))));
+    }
+
+    std::size_t finished = 0;
+    std::size_t decode_steps = 0;
+    for (int step = 0; step < 30 && finished < 6; ++step) {
+        monitor.update_scheduler_load(scheduler.load());
+        monitor.update_kv_load(kv.capacities(), kv.pool_metas());
+        monitor.publish();
+        const auto plan = scheduler.step(monitor.domains());
+        if (!plan) break;
+
+        // 任何时刻单 DP 域活跃请求数均不得超过 domain_cap=2。
+        const auto ld = scheduler.load();
+        for (const auto& [reqs, toks] : ld.domain_activity) {
+            (void)toks;
+            CHECK(reqs <= 2);
+        }
+        if (plan->kind == StepKind::Decode) {
+            ++decode_steps;
+            std::array<std::size_t, 2> dec_per_dp{0, 0};
+            for (const auto& it : plan->items) ++dec_per_dp[it.compute_domains[0]];
+            CHECK(dec_per_dp[0] <= 2 && dec_per_dp[1] <= 2);
+        }
+
+        StepResult res{.step_id = plan->step_id};
+        for (const auto& it : plan->items) res.items.push_back({it.request_id, it.end, {99}, false});
+        scheduler.apply_result(std::move(res));
+        for (const auto& out : io.take_outputs()) {
+            if (out.finish_reason.has_value()) ++finished;
+        }
+    }
+    CHECK(finished == 6 && decode_steps >= 2);
+    // 收尾空轮清理已完结请求。
+    (void)scheduler.step(monitor.domains());
+    CHECK(scheduler.active_request_count() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -295,5 +355,6 @@ int main() {
     multi_dp_scheduler_prefix_affinity_and_overload_spillover();
     multi_dp_scheduler_one_domain_oom_does_not_block_other_domain();
     multi_dp_hisparse_l2_kda_swa_routes_to_owning_domain();
+    multi_dp_domain_cap_queues_excess_in_waiting_and_never_overflows();
     return 0;
 }

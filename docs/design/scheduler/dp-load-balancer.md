@@ -45,11 +45,12 @@ public:
     [[nodiscard]] std::size_t select_domain(std::span<const DomainLoad> domains,
                                             const RouteRequest& request = {});
     [[nodiscard]] std::vector<std::size_t> select_domains(std::span<const DomainLoad> domains,
-                                                          std::span<const RouteRequest> requests);
+                                                          std::span<const RouteRequest> requests,
+                                                          std::span<const std::size_t> remaining_slots = {});
 };
 ```
 
-- **Fail-Fast**：`domains.empty()` 直接抛出 `std::invalid_argument`（不做静默返回 `0` 的 fallback）；`config` 中水位阈值或权重越界在构造期即校验抛错。
+- **Fail-Fast 与单域槽位上限**：`domains.empty()` 或 `remaining_slots` 长度与 `domains` 不一致直接抛出 `std::invalid_argument`（不做静默返回 `0` 的 fallback）；`config` 中水位阈值或权重越界在构造期即校验抛错。传入 `remaining_slots` 时，任意策略（含 `round_robin`）都会跳过已满域（`remaining_slots[i] == 0`），全部域满时提前截断返回，超限请求留在 `Scheduler` 的 `Waiting` 队列等待，防止溢出 Worker `RequestSlots` 或突破 CUDA Graph 最大档位。
 - **单 DP 快速路径**：`domains.size() == 1` 时直接 O(1) 返回 `domains[0].domain_id`，零额外计算开销。
 
 ## 选域策略与打分规则

@@ -360,9 +360,11 @@ void runtime_auto_mounts_cuda_graph_planner_from_server_args() {
 
     InstanceRuntime runtime(args, std::move(ch_ptr), "rt-cg-auto");
     runtime.start_engine();
-    CHECK(runtime.io().try_submit(make_request("d1", {}, 1, {99})));
-    CHECK(runtime.io().try_submit(make_request("d2", {}, 1, {99})));
-    CHECK(runtime.io().try_submit(make_request("d3", {}, 1, {99})));
+    // 同时提交 9 条 Decode 请求（超出 cuda_graph_max_bs=6）：
+    // 必须按 6 条 + 3 条分两批排队执行，两批均命中 Full CUDA Graph（6 -> 4），绝不退回 Eager！
+    for (int i = 1; i <= 9; ++i) {
+        CHECK(runtime.io().try_submit(make_request("d" + std::to_string(i), {}, 1, {99})));
+    }
     std::thread loop([&] { runtime.run(); });
 
     std::size_t finished = 0;
@@ -370,13 +372,14 @@ void runtime_auto_mounts_cuda_graph_planner_from_server_args() {
         for (const auto& out : runtime.io().take_outputs()) {
             if (out.finish_reason.has_value()) ++finished;
         }
-        return finished == 3;
+        return finished == 9;
     }));
 
     runtime.stop();
     loop.join();
-    CHECK(seen_metas.size() == 1);
-    CHECK(seen_metas[0] == (GraphStepMeta{GraphMode::Full, 4, 4}));
+    CHECK(seen_metas.size() >= 2);
+    for (const auto& m : seen_metas) CHECK(m.has_value() && m->mode == GraphMode::Full);
+    CHECK(seen_metas.front() == (GraphStepMeta{GraphMode::Full, 6, 6}));
 }
 
 void runtime_drains_idle_cross_step_migrations_via_cleanup() {

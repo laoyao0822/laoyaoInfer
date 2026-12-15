@@ -21,14 +21,26 @@ void DpRouter::validate_loads(std::span<const DomainLoad> domain_loads) const {
 std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveRequest*> waiting,
                                                    std::span<const DomainLoad> domain_loads,
                                                    const KVManager& kv_manager, std::size_t max_candidates,
-                                                   bool probe_matched) {
+                                                   bool probe_matched,
+                                                   std::span<const std::size_t> domain_remaining) {
+    if (!domain_remaining.empty() && domain_remaining.size() != placement_.dp_size()) {
+        throw std::invalid_argument("DpRouter route_waiting domain_remaining size must match dp_size");
+    }
     if (waiting.empty() || max_candidates == 0) return {};
+
+    std::vector<std::size_t> rem(domain_remaining.begin(), domain_remaining.end());
+    std::size_t total_rem = max_candidates;
+    if (!rem.empty()) {
+        total_rem = 0;
+        for (const auto r : rem) total_rem += r;
+        if (total_rem == 0) return {};
+        max_candidates = std::min(max_candidates, total_rem);
+    }
 
     std::ranges::sort(waiting, [](const ActiveRequest* a, const ActiveRequest* b) {
         if (a->input().received_at != b->input().received_at) return a->input().received_at < b->input().received_at;
         return a->input().request_id < b->input().request_id;
     });
-    if (waiting.size() > max_candidates) waiting.resize(max_candidates);
 
     auto probe_domain = [&](const GatewayRequest& input, std::size_t dp) -> std::size_t {
         if (!probe_matched) return 0;
@@ -37,19 +49,30 @@ std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveReque
         return kv_manager.prefix_hits_by_pools(input.prompt_token_ids, sets, /*for_prefill=*/true, mm_spans)[0];
     };
 
+    std::vector<RoutedWaiting> out;
+    out.reserve(std::min(waiting.size(), max_candidates));
     std::vector<std::size_t> unbound_indices;
-    unbound_indices.reserve(waiting.size());
-    for (std::size_t i = 0; i < waiting.size(); ++i) {
-        if (!placement_.domain_of(waiting[i]->input().request_id)) unbound_indices.push_back(i);
+    unbound_indices.reserve(std::min(waiting.size(), max_candidates));
+    for (const auto* req : waiting) {
+        if (out.size() >= max_candidates) break;
+        if (const auto dp = placement_.domain_of(req->input().request_id)) {
+            if (!rem.empty()) {
+                if (rem[*dp] == 0) continue;
+                --rem[*dp];
+                --total_rem;
+            }
+            out.push_back({req, *dp, probe_domain(req->input(), *dp), false});
+        } else {
+            if (!rem.empty() && unbound_indices.size() >= total_rem) continue;
+            unbound_indices.push_back(out.size());
+            out.push_back({req, 0, 0, true});
+        }
     }
-
-    std::vector<RoutedWaiting> out(waiting.size());
-    for (std::size_t i = 0; i < waiting.size(); ++i) out[i].request = waiting[i];
 
     if (!unbound_indices.empty()) {
         if (placement_.dp_size() == 1) {
             for (const auto idx : unbound_indices) {
-                const auto* req = waiting[idx];
+                const auto* req = out[idx].request;
                 placement_.bind(req->input().request_id, 0);
                 out[idx] = {req, 0, probe_domain(req->input(), 0), true};
             }
@@ -63,7 +86,7 @@ std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveReque
             std::vector<RouteRequest> route_reqs;
             route_reqs.reserve(unbound_indices.size());
             for (const auto idx : unbound_indices) {
-                const auto& in = waiting[idx]->input();
+                const auto& in = out[idx].request->input();
                 const auto& prompt = in.prompt_token_ids;
                 const auto mm_spans = extract_multimodal_spans(in.multimodal_items);
                 auto hits = kv_manager.prefix_hits_by_pools(prompt, pool_views, probe_matched, mm_spans);
@@ -78,10 +101,10 @@ std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveReque
                     .prefix_hit_tokens_by_domain = hit_storage.back(),
                 });
             }
-            const auto chosen = balancer_.select_domains(domain_loads, route_reqs);
-            for (std::size_t k = 0; k < unbound_indices.size(); ++k) {
+            const auto chosen = balancer_.select_domains(domain_loads, route_reqs, rem);
+            for (std::size_t k = 0; k < chosen.size(); ++k) {
                 const auto idx = unbound_indices[k];
-                const auto* req = waiting[idx];
+                const auto* req = out[idx].request;
                 const auto dp = chosen[k];
                 placement_.bind(req->input().request_id, dp);
                 const auto matched =
@@ -94,12 +117,6 @@ std::vector<RoutedWaiting> DpRouter::route_waiting(std::vector<const ActiveReque
         }
     }
 
-    for (std::size_t i = 0; i < waiting.size(); ++i) {
-        if (out[i].newly_bound) continue;
-        const auto* req = waiting[i];
-        const auto dp = *placement_.domain_of(req->input().request_id);
-        out[i] = {req, dp, probe_domain(req->input(), dp), false};
-    }
     return out;
 }
 

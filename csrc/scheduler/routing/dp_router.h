@@ -40,11 +40,12 @@ public:
     void validate_loads(std::span<const DomainLoad> domain_loads) const;
 
     // 按到达顺序稳定路由队首最多 max_candidates 条 Waiting 请求（多 DP 先按池探测前缀并批量防惊群选域）；
+    // domain_remaining 非空时按各域剩余槽位硬限流，满域跳过、全满留 Waiting 排队；
     // probe_matched=true 时额外做 Prefill 视角的只读前缀探测（不加 pin、不污染 LRU）并填充 matched_tokens。
     [[nodiscard]] std::vector<RoutedWaiting> route_waiting(
         std::vector<const ActiveRequest*> waiting, std::span<const DomainLoad> domain_loads,
         const KVManager& kv_manager, std::size_t max_candidates = std::numeric_limits<std::size_t>::max(),
-        bool probe_matched = false);
+        bool probe_matched = false, std::span<const std::size_t> domain_remaining = {});
 
     void unbind(const std::string& request_id) { placement_.unbind(request_id); }
     [[nodiscard]] std::size_t dp_size() const noexcept { return placement_.dp_size(); }

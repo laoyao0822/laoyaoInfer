@@ -34,6 +34,6 @@ flowchart LR
 3. **单组 Bucket 匹配**：
    - **纯 Decode 条件**：组内所有非 `Dummy` 计算 rank 均为 `ExecutionKind::Decode`，且每条请求均满足 `1 <= (req.end - req.begin) <= decode_tokens_per_req`（MTP 下请求末步因 `max_end` 截短仍命中 Full Graph；全 `Dummy` 同步步亦视为满足，按 `max_reqs = 1` 计）。
    - **命中 Bucket**：取组内各非 `Dummy` rank 请求数的最大值 `max_reqs`（全 `Dummy` 为 `1`），通过 `std::lower_bound(decode_capture_sizes, max_reqs)` 选出最小 `bucket >= max_reqs`，组内全部计算 rank（含空闲 `Dummy` 卡）写入 `GraphStepMeta{GraphMode::Full, bucket * decode_tokens_per_req, bucket}`。
-   - **回退 `Eager`**：组内出现任意 `Prefill` rank、存在 `end - begin` 超出 `[1, decode_tokens_per_req]` 的请求，或 `max_reqs > decode_capture_sizes.back()` 时，组内全部计算 rank 统一写入 `GraphStepMeta{GraphMode::Eager, 0, 0}`。
+   - **Prefill 走 `Eager`、Decode 严禁回退 `Eager`（Fail-Fast）**：组内出现任意 `Prefill` rank 时统一写入 `GraphStepMeta{GraphMode::Eager, 0, 0}`；若为纯 `Decode` 步却出现 `max_reqs > decode_capture_sizes.back()` 或 `end - begin` 超出 `[1, decode_tokens_per_req]`，直接抛出 `std::logic_error`（由上游 `Scheduler` 按 `domain_cap = decode_capture_sizes.back()` 对超限请求在 `Waiting` 排队限流，确保 Decode 永不降级 Eager）。
 
 [CudaGraphPlanner](../../../csrc/engine/planner/cuda_graph_planner.h) · [StepPlanPipeline](step-plan-pipeline.md) · [执行计划协议](execution-plan.md) · [Worker CUDA Graph 设计](../worker/cuda-graph.md)

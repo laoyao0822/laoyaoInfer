@@ -5,6 +5,7 @@
 #include "monitor/load_snapshot.h"
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -38,14 +39,16 @@ public:
 
     [[nodiscard]] std::size_t select_domain(std::span<const DomainLoad> domains, const RouteRequest& request = {});
     [[nodiscard]] std::vector<std::size_t> select_domains(std::span<const DomainLoad> domains,
-                                                          std::span<const RouteRequest> requests);
+                                                          std::span<const RouteRequest> requests,
+                                                          std::span<const std::size_t> remaining_slots = {});
 
     [[nodiscard]] InstanceRole role() const noexcept { return role_; }
     [[nodiscard]] DpBalancePolicy policy() const noexcept { return policy_; }
     [[nodiscard]] const DpBalanceConfig& config() const noexcept { return config_; }
 
 private:
-    std::size_t pick_index(std::span<const DomainLoad> domains, const RouteRequest& request);
+    std::optional<std::size_t> pick_index(std::span<const DomainLoad> domains, const RouteRequest& request,
+                                          std::span<const std::size_t> remaining_slots = {});
 
     InstanceRole role_;
     DpBalancePolicy policy_;

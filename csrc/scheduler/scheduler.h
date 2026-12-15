@@ -29,7 +29,8 @@ public:
     explicit Scheduler(RequestIO& request_io, SchedulerArgs args = {}, InstanceRole role = InstanceRole::Prefill,
                        KVManager* kv_manager = nullptr, SchedulerObserver* observer = nullptr,
                        std::size_t dp_size = 1, bool enable_watermark = false,
-                       KVTransferCoordinator* transfer = nullptr, std::size_t num_speculative_tokens = 0);
+                       KVTransferCoordinator* transfer = nullptr, std::size_t num_speculative_tokens = 0,
+                       std::size_t max_domain_active_requests = 0);
     void set_transfer_coordinator(KVTransferCoordinator* transfer) { transfer_ = transfer; }
     // 执行一轮调度：取件、收尾释放、多 DP 路由准入与前缀匹配，并在未满在途上限时分域选批备齐 KV 产出全局 StepPlan。
     // dp_size > 1 时必须传入与 dp_size 等长的实时 DomainLoad 快照（通常来自 InstanceMonitor::domains()）。
@@ -63,6 +64,7 @@ private:
     void settle_migrations(std::span<const TransferResult> results);
     void confirm_kv(const ActiveRequest& request, std::size_t confirmed_end, bool is_terminal);
     void refresh_decode_watermark(const std::string& request_id);
+    [[nodiscard]] std::vector<std::size_t> domain_remaining_slots() const;
 
     struct DecodeKvWatermark {
         std::size_t prepared_until = 0;
@@ -81,6 +83,7 @@ private:
     InFlightSteps in_flight_;
     bool enable_watermark_ = false;
     std::size_t decode_step_tokens_ = 1;
+    std::size_t domain_cap_ = 1;
     std::unordered_map<std::string, DecodeKvWatermark> decode_watermarks_;
     std::unordered_set<std::string> dispatched_requests_;
     std::unordered_set<std::string> exported_handoffs_;

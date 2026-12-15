@@ -76,13 +76,12 @@ void single_dp_and_ep_lockstep_planning() {
         CHECK(p.graph_meta == eager);
     }
     for (const auto& p : pipe.plan_step(make_decode(4, 3), kv)) CHECK(p.graph_meta == (GraphStepMeta{GraphMode::Full, 4, 4}));
-    for (const auto& p : pipe.plan_step(make_decode(5, 9), kv)) CHECK(p.graph_meta == eager);
-    for (const auto& p : pipe.plan_step({.step_id = 6, .kind = StepKind::Decode, .items = {{"d", 4, 6, true, {0}}}}, kv)) {
-        CHECK(p.graph_meta == eager);
-    }
+    CHECK(rejects<std::logic_error>([&] { (void)pipe.plan_step(make_decode(5, 9), kv); }));
+    CHECK(rejects<std::logic_error>(
+        [&] { (void)pipe.plan_step({.step_id = 6, .kind = StepKind::Decode, .items = {{"d", 4, 6, true, {0}}}}, kv); }));
     for (const auto& p : pipe.plan_dummy(7)) CHECK(p.graph_meta == (GraphStepMeta{GraphMode::Full, 1, 1}));
 
-    // DP=2 × TP=2 × EP=2 锁步：跨 DP 取最大请求数，空闲 Dummy 卡同步对齐，Prefill / 溢出全员回退 Eager。
+    // DP=2 × TP=2 × EP=2 锁步：跨 DP 取最大请求数，空闲 Dummy 卡同步对齐，Prefill 走 Eager，Decode 超档位 fail-fast。
     auto ep = make_pipeline(ParallelTopology({.tp_size = 2, .dp_size = 2, .ep_size = 2}), {1, 2, 4, 8});
     for (const auto& p : ep.plan_step(make_decode(8, 3, 1), kv)) {
         CHECK(p.graph_meta == (GraphStepMeta{GraphMode::Full, 4, 4}) && p.ep_meta == (EpStepMeta{2}));
@@ -92,10 +91,7 @@ void single_dp_and_ep_lockstep_planning() {
     for (const auto& p : idle_ep) {
         CHECK(p.graph_meta == (GraphStepMeta{GraphMode::Full, 8, 8}) && p.ep_meta == (EpStepMeta{4}));
     }
-    for (const auto& p : ep.plan_step(make_decode(10, 9, 1), kv)) {
-        CHECK(p.graph_meta == eager);
-        CHECK(p.ep_meta == (EpStepMeta{p.rank < 2 ? 5u : 1u}));
-    }
+    CHECK(rejects<std::logic_error>([&] { (void)ep.plan_step(make_decode(10, 9, 1), kv); }));
     for (const auto& p : ep.plan_step({.step_id = 11, .kind = StepKind::Prefill, .items = {{"p", 0, 4, true, {0}}}}, kv)) {
         CHECK(p.graph_meta == eager);
         CHECK(p.ep_meta == (EpStepMeta{p.rank < 2 ? 2u : 1u, p.rank >= 2}));
