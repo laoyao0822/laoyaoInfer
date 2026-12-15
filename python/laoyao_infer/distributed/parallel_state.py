@@ -5,11 +5,81 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import laoyao_ops
 import torch
 import torch.distributed as dist
+
+LAMPORT_DATA_STAGE_BYTES = 64 * 1024 * 1024
+LAMPORT_GEMM_RS_STAGE_BYTES = 32 * 1024 * 1024
+LAMPORT_META_STAGE_BYTES = 64 * 1024
+
+DP_KDA_GEMM_RS_MIN_M = 512
+PCP_KDA_GEMM_RS_MIN_M = 128
+DP_SHARED_GEMM_RS_MIN_M = 128
+DP_SHARED_GEMM_RS_MAX_CTAS = 112
+PCP_WEIGHT_AG_MAX_CTAS = 24
+
+
+@dataclass(frozen=True)
+class LamportCommChannel:
+    """Isolated MNNVL Lamport symmetric buffer trio for one collective group.
+
+    - `data`: 3-stage activation AG/RS buffer (64 MiB/stage).
+    - `gemm_rs`: Dedicated 2-stage MC-only `gemm_reduce_scatter` buffer (32 MiB/stage = 64 MiB),
+      avoiding Direct <-> MC mode-switch barriers against `data` AG/RS.
+    - `meta`: Dedicated 64 KiB/stage buffer for tiny int32 metadata AG, avoiding 1-CTA dirty-clear
+      of multi-MB activation packs in `data`.
+    """
+
+    data: Any
+    gemm_rs: Optional[Any] = None
+    meta: Optional[Any] = None
+
+    @property
+    def gemm_rs_buf(self) -> Any:
+        return self.gemm_rs if self.gemm_rs is not None else self.data
+
+    def meta_buf(self, total_bytes: int) -> Any:
+        return self.meta if (self.meta is not None and total_bytes <= self.meta.stage_bytes) else self.data
+
+
+def create_lamport_comm_channel(
+    group: dist.ProcessGroup,
+    *,
+    device: torch.device,
+    data_stage_bytes: int = LAMPORT_DATA_STAGE_BYTES,
+    gemm_rs_stage_bytes: int = LAMPORT_GEMM_RS_STAGE_BYTES,
+    meta_stage_bytes: int = LAMPORT_META_STAGE_BYTES,
+    need_gemm_rs: bool = True,
+    need_meta: bool = False,
+) -> LamportCommChannel:
+    """Allocate isolated `data` + optional 2-stage MC `gemm_rs` + optional 64 KiB `meta` Lamport buffers."""
+    data = laoyao_ops.create_lamport_comm_buffer(group, stage_bytes=data_stage_bytes, device=device)
+    gemm_rs = (
+        laoyao_ops.create_lamport_comm_buffer(
+            group,
+            stage_bytes=gemm_rs_stage_bytes,
+            device=device,
+            use_multicast=True,
+            num_stages=2,
+        )
+        if (need_gemm_rs and data.use_multicast)
+        else None
+    )
+    meta = (
+        laoyao_ops.create_lamport_comm_buffer(group, stage_bytes=meta_stage_bytes, device=device)
+        if need_meta
+        else None
+    )
+    return LamportCommChannel(data=data, gemm_rs=gemm_rs, meta=meta)
+
+
+def _wrap_comm_channel(comm: Optional[Union[LamportCommChannel, Any]]) -> Optional[LamportCommChannel]:
+    if comm is None or isinstance(comm, LamportCommChannel):
+        return comm
+    return LamportCommChannel(data=comm)
 
 
 @dataclass
@@ -32,13 +102,25 @@ class ParallelState:
     tp_ranks: tuple[int, ...] = (0,)
     cp_group: Optional[dist.ProcessGroup] = None
     cp_ranks: tuple[int, ...] = (0,)
-    cp_comm_buf: Optional[Any] = None
+    cp_comm_channel: Optional[LamportCommChannel] = None
     ep_group: Optional[dist.ProcessGroup] = None
     ep_ranks: tuple[int, ...] = (0,)
-    ep_comm_buf: Optional[Any] = None
+    ep_comm_channel: Optional[LamportCommChannel] = None
     kda_tp_group: Optional[dist.ProcessGroup] = None
     kda_tp_ranks: tuple[int, ...] = (0,)
-    kda_comm_buf: Optional[Any] = None
+    kda_comm_channel: Optional[LamportCommChannel] = None
+
+    @property
+    def cp_comm_buf(self) -> Optional[Any]:
+        return None if self.cp_comm_channel is None else self.cp_comm_channel.data
+
+    @property
+    def ep_comm_buf(self) -> Optional[Any]:
+        return None if self.ep_comm_channel is None else self.ep_comm_channel.data
+
+    @property
+    def kda_comm_buf(self) -> Optional[Any]:
+        return None if self.kda_comm_channel is None else self.kda_comm_channel.data
 
     @property
     def is_distributed(self) -> bool:
@@ -78,14 +160,14 @@ class ParallelState:
             dist.broadcast(tensor, src=src_global_rank, group=self.tp_group)
         return tensor
 
-    def bind_ep_comm_buffer(self, comm_buf: Optional[Any]) -> None:
-        self.ep_comm_buf = comm_buf
+    def bind_ep_comm_buffer(self, comm_buf: Optional[Union[LamportCommChannel, Any]]) -> None:
+        self.ep_comm_channel = _wrap_comm_channel(comm_buf)
 
-    def bind_kda_comm_buffer(self, comm_buf: Optional[Any]) -> None:
-        self.kda_comm_buf = comm_buf
+    def bind_kda_comm_buffer(self, comm_buf: Optional[Union[LamportCommChannel, Any]]) -> None:
+        self.kda_comm_channel = _wrap_comm_channel(comm_buf)
 
-    def bind_cp_comm_buffer(self, comm_buf: Optional[Any]) -> None:
-        self.cp_comm_buf = comm_buf
+    def bind_cp_comm_buffer(self, comm_buf: Optional[Union[LamportCommChannel, Any]]) -> None:
+        self.cp_comm_channel = _wrap_comm_channel(comm_buf)
 
     @staticmethod
     def _lamport_op(
@@ -96,6 +178,7 @@ class ParallelState:
         name: str,
         *,
         out: Optional[torch.Tensor] = None,
+        max_ctas: Optional[int] = None,
     ) -> torch.Tensor:
         if group_size == 1:
             if out is not None:
@@ -104,18 +187,20 @@ class ParallelState:
             return tensor
         if comm_buf is None:
             raise RuntimeError(f"{name} requires a bound LamportCommBuffer on ParallelState")
+        if max_ctas is not None:
+            return op_fn(tensor.contiguous(), comm_buf, out=out, max_ctas=max_ctas)
         return op_fn(tensor.contiguous(), comm_buf, out=out)
 
     @staticmethod
     def _lamport_ag_int32(
         tensor: torch.Tensor,
-        comm_buf: Optional[Any],
+        channel: Optional[LamportCommChannel],
         group_size: int,
         name: str,
         *,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """AllGather non-negative int32 metadata via 16B-aligned Lamport float32 view (zero NCCL, CG safe)."""
+        """AllGather non-negative int32 metadata via dedicated 64 KiB Lamport float32 view (zero NCCL, CG safe)."""
         if tensor.dtype != torch.int32:
             raise ValueError(f"{name} expects int32 tensor, got {tensor.dtype}")
         if group_size == 1:
@@ -123,18 +208,19 @@ class ParallelState:
                 out.copy_(tensor)
                 return out
             return tensor
-        if comm_buf is None:
+        if channel is None:
             raise RuntimeError(f"{name} requires a bound LamportCommBuffer on ParallelState")
         flat = tensor.contiguous().view(-1)
         out_shape = (group_size * tensor.shape[0], *tensor.shape[1:])
         n = flat.numel()
         if n == 0:
             return out if out is not None else torch.empty(out_shape, dtype=torch.int32, device=tensor.device)
-        if (n & 3) == 0:
+        n_pad = (n + 3) & ~3
+        comm_buf = channel.meta_buf(group_size * n_pad * 4)
+        if n_pad == n:
             out_f32 = None if out is None else out.view(-1).view(torch.float32)
             gathered_f32 = laoyao_ops.lamport_all_gather(flat.view(torch.float32), comm_buf, out=out_f32)
             return gathered_f32.view(torch.int32).view(out_shape)
-        n_pad = (n + 3) & ~3
         padded = torch.zeros((n_pad,), dtype=torch.int32, device=tensor.device)
         padded[:n].copy_(flat)
         res = (
@@ -148,8 +234,22 @@ class ParallelState:
             return out
         return res
 
-    def ep_all_gather(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
-        return self._lamport_op(laoyao_ops.lamport_all_gather, tensor, self.ep_comm_buf, self.ep_size, "ep_all_gather", out=out)
+    def ep_all_gather(
+        self,
+        tensor: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+        max_ctas: Optional[int] = None,
+    ) -> torch.Tensor:
+        return self._lamport_op(
+            laoyao_ops.lamport_all_gather,
+            tensor,
+            self.ep_comm_buf,
+            self.ep_size,
+            "ep_all_gather",
+            out=out,
+            max_ctas=max_ctas,
+        )
 
     def ep_reduce_scatter(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
         return self._lamport_op(laoyao_ops.lamport_reduce_scatter, tensor, self.ep_comm_buf, self.ep_size, "ep_reduce_scatter", out=out)
@@ -161,49 +261,114 @@ class ParallelState:
         return self._lamport_op(laoyao_ops.lamport_reduce_scatter, tensor, self.kda_comm_buf, self.kda_tp_size, "kda_reduce_scatter", out=out)
 
     def kda_all_gather_int32(self, tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None) -> torch.Tensor:
-        return self._lamport_ag_int32(tensor, self.kda_comm_buf, self.kda_tp_size, "kda_all_gather_int32", out=out)
+        return self._lamport_ag_int32(tensor, self.kda_comm_channel, self.kda_tp_size, "kda_all_gather_int32", out=out)
 
     @staticmethod
+    def _can_gemm_rs(
+        m_total: int,
+        k_dim: int,
+        dtype: torch.dtype,
+        proj: Any,
+        channel: Optional[LamportCommChannel],
+        group_size: int,
+        min_m: int,
+    ) -> bool:
+        if channel is None:
+            return False
+        rs_buf = channel.gemm_rs_buf
+        w = proj.weight
+        return (
+            group_size > 1
+            and getattr(proj, "bias", None) is None
+            and not getattr(proj, "reduce_results", False)
+            and dtype == torch.bfloat16
+            and w.dtype == torch.bfloat16
+            and m_total >= min_m
+            and (m_total % group_size) == 0
+            and k_dim >= 16
+            and (k_dim % 16) == 0
+            and w.shape[0] >= 16
+            and (w.shape[0] % 16) == 0
+            and 2 * rs_buf.stage_bytes >= group_size * (((w.shape[0] * 2 + 255) // 256) * 256)
+        )
+
+    @classmethod
     def _linear_reduce_scatter(
+        cls,
         a: torch.Tensor,
         proj: Any,
-        comm_buf: Optional[Any],
+        channel: Optional[LamportCommChannel],
         group_size: int,
         rs_fn: Any,
         *,
+        min_m: int,
+        max_ctas: Optional[int] = None,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Execute `proj(a)` followed by ReduceScatter(SUM); fuses via `gemm_reduce_scatter` when output > stage_bytes."""
-        w = proj.weight
-        if (
-            group_size > 1
-            and comm_buf is not None
-            and getattr(proj, "bias", None) is None
-            and not getattr(proj, "reduce_results", False)
-            and a.ndim == 2
-            and a.dtype == torch.bfloat16
-            and w.dtype == torch.bfloat16
-            and a.shape[0] > 0
-            and (a.shape[0] % group_size) == 0
-            and a.shape[1] >= 16
-            and (a.shape[1] % 16) == 0
-            and w.shape[0] >= 16
-            and (w.shape[0] % 16) == 0
-            and a.shape[0] * w.shape[0] * 2 > comm_buf.stage_bytes
-            and 2 * comm_buf.stage_bytes >= group_size * (((w.shape[0] * 2 + 255) // 256) * 256)
-        ):
-            return laoyao_ops.gemm_reduce_scatter(a.contiguous(), w.contiguous(), comm_buf, out=out)
+        """Execute `proj(a)` followed by ReduceScatter(SUM); fuses via dedicated `gemm_reduce_scatter` when `M >= min_m`."""
+        if a.ndim == 2 and cls._can_gemm_rs(a.shape[0], a.shape[1], a.dtype, proj, channel, group_size, min_m):
+            assert channel is not None
+            return laoyao_ops.gemm_reduce_scatter(
+                a.contiguous(), proj.weight.contiguous(), channel.gemm_rs_buf, out=out, max_ctas=max_ctas
+            )
         return rs_fn(proj(a), out=out)
 
-    def kda_linear_reduce_scatter(
-        self, a: torch.Tensor, proj: Any, *, out: Optional[torch.Tensor] = None
+    def can_ep_linear_reduce_scatter(
+        self,
+        m_total: int,
+        k_dim: int,
+        dtype: torch.dtype,
+        proj: Any,
+        *,
+        min_m: int = DP_SHARED_GEMM_RS_MIN_M,
+    ) -> bool:
+        return self._can_gemm_rs(m_total, k_dim, dtype, proj, self.ep_comm_channel, self.ep_size, min_m)
+
+    def ep_linear_reduce_scatter(
+        self,
+        a: torch.Tensor,
+        proj: Any,
+        *,
+        min_m: int = DP_SHARED_GEMM_RS_MIN_M,
+        max_ctas: Optional[int] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        return self._linear_reduce_scatter(a, proj, self.kda_comm_buf, self.kda_tp_size, self.kda_reduce_scatter, out=out)
+        return self._linear_reduce_scatter(
+            a, proj, self.ep_comm_channel, self.ep_size, self.ep_reduce_scatter, min_m=min_m, max_ctas=max_ctas, out=out
+        )
+
+    def kda_linear_reduce_scatter(
+        self,
+        a: torch.Tensor,
+        proj: Any,
+        *,
+        min_m: int = DP_KDA_GEMM_RS_MIN_M,
+        max_ctas: Optional[int] = None,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return self._linear_reduce_scatter(
+            a,
+            proj,
+            self.kda_comm_channel,
+            self.kda_tp_size,
+            self.kda_reduce_scatter,
+            min_m=min_m,
+            max_ctas=max_ctas,
+            out=out,
+        )
 
     def cp_linear_reduce_scatter(
-        self, a: torch.Tensor, proj: Any, *, out: Optional[torch.Tensor] = None
+        self,
+        a: torch.Tensor,
+        proj: Any,
+        *,
+        min_m: int = PCP_KDA_GEMM_RS_MIN_M,
+        max_ctas: Optional[int] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        return self._linear_reduce_scatter(a, proj, self.cp_comm_buf, self.cp_size, self.cp_reduce_scatter, out=out)
+        return self._linear_reduce_scatter(
+            a, proj, self.cp_comm_channel, self.cp_size, self.cp_reduce_scatter, min_m=min_m, max_ctas=max_ctas, out=out
+        )
 
     def _can_cp_lamport(
         self,
@@ -322,9 +487,9 @@ class ParallelState:
         bufs = [b for b in (self.ep_comm_buf, self.kda_comm_buf, self.cp_comm_buf) if b is not None]
         if bufs:
             torch.cuda.synchronize(bufs[0].device)
-        self.ep_comm_buf = None
-        self.kda_comm_buf = None
-        self.cp_comm_buf = None
+        self.ep_comm_channel = None
+        self.kda_comm_channel = None
+        self.cp_comm_channel = None
         if self.is_distributed and dist.is_initialized():
             dist.destroy_process_group()
 

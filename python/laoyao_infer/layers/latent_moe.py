@@ -8,7 +8,11 @@ import laoyao_ops
 import torch
 import torch.nn as nn
 
-from laoyao_infer.distributed.parallel_state import get_parallel_state
+from laoyao_infer.distributed.parallel_state import (
+    DP_SHARED_GEMM_RS_MAX_CTAS,
+    PCP_WEIGHT_AG_MAX_CTAS,
+    get_parallel_state,
+)
 from laoyao_infer.ipc.wire_codec import EpStepMeta
 from laoyao_infer.layers.activation import SiLUAndMul, SiTUAndMul
 from laoyao_infer.layers.linear import MergedColumnParallelLinear, ReplicatedLinear, RowParallelLinear
@@ -264,8 +268,8 @@ class LatentMoE(nn.Module):
         ps = get_parallel_state()
         shared = self.shared_experts
         w_down_t = shared._w_down_t if shared._w_down_t is not None else shared.down_proj.weight.t().contiguous()
-        w_gu = ps.ep_all_gather(shared.gate_up_proj.weight, out=self._shared_w_gu_buf)
-        w_down = ps.ep_all_gather(w_down_t, out=self._shared_w_down_t_buf)
+        w_gu = ps.ep_all_gather(shared.gate_up_proj.weight, out=self._shared_w_gu_buf, max_ctas=PCP_WEIGHT_AG_MAX_CTAS)
+        w_down = ps.ep_all_gather(w_down_t, out=self._shared_w_down_t_buf, max_ctas=PCP_WEIGHT_AG_MAX_CTAS)
         return w_gu, w_down
 
     def load_correction_bias(self, loaded: torch.Tensor) -> None:
@@ -499,19 +503,41 @@ class LatentMoE(nn.Module):
                 lambda: self._route_and_down(x_pad, is_padding),
                 lambda: ps.ep_all_gather(x_pad),
             )
-            # Stage 2: [mxfp4_mega_moe || shared gate_up + act + down]
-            routed_ep, shared_partial = ctx.fork_join(
-                lambda: self._run_mega_moe(latent_x, topk_ids, topk_weights, is_padding),
-                lambda: shared(gathered_x),
-            )
-            # Stage 3: [routed_norm + routed_up || ep_reduce_scatter(shared_partial)]
-            routed_up, shared_out = ctx.fork_join(
-                lambda: self._routed_up(routed_ep[:chunk_len]),
-                lambda: ps.ep_reduce_scatter(shared_partial),
-            )
-            if aux_stream is not None:
-                shared_out.record_stream(main_stream)
-            out = routed_up.add_(shared_out[:chunk_len])
+            if ps.can_ep_linear_reduce_scatter(
+                gathered_x.shape[0], i_local, gathered_x.dtype, shared.down_proj
+            ):
+                # Stage 2: [mxfp4_mega_moe || shared gate_up + act]（零 [W*t_ep, H] 中间物化）
+                routed_ep, shared_act = ctx.fork_join(
+                    lambda: self._run_mega_moe(latent_x, topk_ids, topk_weights, is_padding),
+                    lambda: shared.act(shared.gate_up_proj(gathered_x)),
+                )
+                if aux_stream is not None:
+                    shared_act.record_stream(main_stream)
+                    routed_ep.record_stream(aux_stream)
+                # Stage 3: [CTA 限流融合 down_proj+RS (main) || routed_norm + routed_up (aux)]
+                shared_out, routed_up = ctx.fork_join(
+                    lambda: ps.ep_linear_reduce_scatter(
+                        shared_act, shared.down_proj, max_ctas=DP_SHARED_GEMM_RS_MAX_CTAS
+                    ),
+                    lambda: self._routed_up(routed_ep[:chunk_len]),
+                )
+                if aux_stream is not None:
+                    routed_up.record_stream(main_stream)
+                out = routed_up.add_(shared_out[:chunk_len])
+            else:
+                # Stage 2: [mxfp4_mega_moe || shared gate_up + act + down]
+                routed_ep, shared_partial = ctx.fork_join(
+                    lambda: self._run_mega_moe(latent_x, topk_ids, topk_weights, is_padding),
+                    lambda: shared(gathered_x),
+                )
+                # Stage 3: [routed_norm + routed_up || ep_reduce_scatter(shared_partial)]
+                routed_up, shared_out = ctx.fork_join(
+                    lambda: self._routed_up(routed_ep[:chunk_len]),
+                    lambda: ps.ep_reduce_scatter(shared_partial),
+                )
+                if aux_stream is not None:
+                    shared_out.record_stream(main_stream)
+                out = routed_up.add_(shared_out[:chunk_len])
 
         if ps.tp_size > 1:
             return ps.tp_all_gather(out.contiguous(), dim=0)[:t_dp]

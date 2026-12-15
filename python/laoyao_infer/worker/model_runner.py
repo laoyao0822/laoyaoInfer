@@ -14,7 +14,11 @@ import torch.distributed as dist
 from laoyao_infer.attention.base import AttentionBackend, AttentionLayerBase, CacheDtypeConfig
 from laoyao_infer.attention.kda_attn import KdaAttention, KdaBackend
 from laoyao_infer.attention.mla_dsa_attn import MlaDsaBackend
-from laoyao_infer.distributed.parallel_state import get_parallel_state
+from laoyao_infer.distributed.parallel_state import (
+    LamportCommChannel,
+    create_lamport_comm_channel,
+    get_parallel_state,
+)
 from laoyao_infer.distributed.pcp_layout import PcpStepLayout, partition_step_batch
 from laoyao_infer.ipc.wire_codec import (
     CachedRequestExec,
@@ -328,11 +332,30 @@ class ModelRunner:
         kda_cross_dp = ps.kda_cross_dp and any(isinstance(m, KdaAttention) for m in self.model.modules())
         shared_over_ep = ps.ep_size > 1 and any(moe.shard_shared_over_ep for moe in moe_layers)
 
+        # 按通信组 rank 集合去重分配隔离通道（64 MiB 3-stage data + 32 MiB 2-stage MC gemm_rs + 64 KiB meta），
+        # 避免 Direct<->MC 模式切换 barrier 与 int32 元数据 AG 触发 1-CTA 大缓冲脏清零。
+        channels_by_ranks: dict[tuple[int, ...], LamportCommChannel] = {}
+        kda_needs_meta = kda_cross_dp and ps.cp_size == 1
+
+        def _get_or_create_channel(
+            group: Optional[dist.ProcessGroup], ranks: tuple[int, ...]
+        ) -> LamportCommChannel:
+            ch = channels_by_ranks.get(ranks)
+            if ch is None:
+                assert group is not None
+                ch = create_lamport_comm_channel(
+                    group,
+                    device=self.device,
+                    need_gemm_rs=True,
+                    need_meta=(kda_needs_meta and ranks == ps.kda_tp_ranks),
+                )
+                channels_by_ranks[ranks] = ch
+            return ch
+
         if shared_over_ep:
             self._aux_stream = torch.cuda.Stream(device=self.device)
             self._aux_events = (torch.cuda.Event(), torch.cuda.Event())
-            assert ps.ep_group is not None
-            ps.bind_ep_comm_buffer(laoyao_ops.create_lamport_comm_buffer(ps.ep_group, device=self.device))
+            ps.bind_ep_comm_buffer(_get_or_create_channel(ps.ep_group, ps.ep_ranks))
             shared_bufs: dict[tuple[int, int, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
             for moe in moe_layers:
                 if not moe.shard_shared_over_ep or moe.shared_experts is None:
@@ -357,20 +380,10 @@ class ModelRunner:
                 moe.bind_shared_ag_buffers(pair[0], pair[1])
 
         if kda_cross_dp:
-            if ps.kda_tp_size == ps.ep_size and ps.ep_comm_buf is not None and ps.kda_tp_ranks == ps.ep_ranks:
-                ps.bind_kda_comm_buffer(ps.ep_comm_buf)
-            else:
-                assert ps.kda_tp_group is not None
-                ps.bind_kda_comm_buffer(laoyao_ops.create_lamport_comm_buffer(ps.kda_tp_group, device=self.device))
+            ps.bind_kda_comm_buffer(_get_or_create_channel(ps.kda_tp_group, ps.kda_tp_ranks))
 
         if ps.cp_size > 1 and ps.cp_size in (2, 4, 6, 8):
-            if ps.ep_comm_buf is not None and ps.cp_ranks == ps.ep_ranks:
-                ps.bind_cp_comm_buffer(ps.ep_comm_buf)
-            elif ps.kda_comm_buf is not None and ps.cp_ranks == ps.kda_tp_ranks:
-                ps.bind_cp_comm_buffer(ps.kda_comm_buf)
-            else:
-                assert ps.cp_group is not None
-                ps.bind_cp_comm_buffer(laoyao_ops.create_lamport_comm_buffer(ps.cp_group, device=self.device))
+            ps.bind_cp_comm_buffer(_get_or_create_channel(ps.cp_group, ps.cp_ranks))
 
         if ps.ep_size <= 1 or not moe_layers:
             return

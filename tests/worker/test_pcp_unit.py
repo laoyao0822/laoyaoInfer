@@ -253,16 +253,33 @@ def test_weight_ag_rule_and_forward_context_prefetch() -> None:
 
 
 def _cp_comm_fusion_worker(rank: int, port: int) -> None:
-    from laoyao_infer.distributed.parallel_state import init_parallel_state
+    from laoyao_infer.distributed.parallel_state import (
+        DP_SHARED_GEMM_RS_MAX_CTAS,
+        PCP_WEIGHT_AG_MAX_CTAS,
+        create_lamport_comm_channel,
+        init_parallel_state,
+    )
     from laoyao_infer.layers.linear import RowParallelLinear
 
     ps = init_parallel_state(rank=rank, world_size=2, cp_size=2, ep_size=2, master_addr="127.0.0.1", master_port=str(port))
     dev = torch.device("cuda", rank)
     try:
-        # Use 256 KiB stage_bytes so small fast tensors exercise BOTH Direct (<=256KiB) and Fused GEMM-RS (>256KiB).
         assert ps.cp_group is not None
-        cbuf = laoyao_ops.create_lamport_comm_buffer(ps.cp_group, stage_bytes=256 * 1024, device=dev)
-        ps.bind_cp_comm_buffer(cbuf)
+        ch = create_lamport_comm_channel(
+            ps.cp_group,
+            device=dev,
+            data_stage_bytes=256 * 1024,
+            gemm_rs_stage_bytes=256 * 1024,
+            meta_stage_bytes=64 * 1024,
+            need_gemm_rs=True,
+            need_meta=True,
+        )
+        assert ch.meta is not None and ch.meta.stage_bytes == 64 * 1024 and ch.meta is not ch.data
+        if ch.data.use_multicast:
+            assert ch.gemm_rs is not None and ch.gemm_rs.num_stages == 2 and ch.gemm_rs is not ch.data
+        ps.bind_cp_comm_buffer(ch)
+        ps.bind_ep_comm_buffer(ch)
+        ps.bind_kda_comm_buffer(ch)
 
         # 1. PcpStepLayout.gather_to_global Direct-Scatter on exact (T=64) and unaligned padded (T=53) Zigzag batches.
         for reqs in ([(1, 0, 64)], [(1, 0, 35), (2, 0, 18)]):
@@ -275,19 +292,97 @@ def _cp_comm_fusion_worker(rank: int, port: int) -> None:
             got = layout.gather_to_global(local_x)
             assert torch.equal(got, ref), f"Direct-Scatter gather_to_global mismatch for reqs={reqs}"
 
-        # 2. cp_linear_reduce_scatter: Direct regime (<= stage_bytes) AND Fused gemm_reduce_scatter (> stage_bytes).
+        # 2. Isolated 64 KiB meta buffer routing for kda_all_gather_int32 (small -> meta, oversized -> data).
+        small_meta = torch.tensor([[rank + 1, rank + 10, 1, 0]], dtype=torch.int32, device=dev)
+        with patch("laoyao_ops.lamport_all_gather", wraps=laoyao_ops.lamport_all_gather) as ag_spy:
+            g_meta = ps.kda_all_gather_int32(small_meta)
+            assert ag_spy.call_count == 1 and ag_spy.call_args.args[1] is ch.meta
+        assert g_meta.tolist() == [[1, 10, 1, 0], [2, 11, 1, 0]]
+
+        # 3. Lowered GEMM-RS thresholds & dedicated 2-stage MC buffer isolation across CP / EP / DP KDA.
         proj = RowParallelLinear(256, 512, torch.bfloat16, dev, bias=False, reduce_results=False, shard_rank=rank, shard_size=2)
         torch.manual_seed(200 + rank)
         proj.weight.data.copy_(torch.randn_like(proj.weight) * 0.02)
-        for p_loc, expect_fused in ((16, False), (256, True)):  # 2*16*512*2=32KiB (Direct) vs 2*256*512*2=512KiB (Fused)
+        expected_rs_buf = ch.gemm_rs if ch.gemm_rs is not None else ch.data
+        for p_loc, expect_cp, expect_ep, expect_kda in (
+            (32, False, False, False),   # M=64  < 128
+            (64, True, True, False),     # M=128 >= 128 (CP/EP fused), < 512 (DP KDA unfused)
+            (256, True, True, True),     # M=512 >= 512 (all fused)
+        ):
             torch.manual_seed(300 + rank + p_loc)
             a = torch.randn((2 * p_loc, 128), dtype=torch.bfloat16, device=dev) * 0.1
             ref = ps.cp_reduce_scatter(proj(a))
+            for fn, expect, max_ctas in (
+                (ps.cp_linear_reduce_scatter, expect_cp, None),
+                (ps.ep_linear_reduce_scatter, expect_ep, DP_SHARED_GEMM_RS_MAX_CTAS),
+                (ps.kda_linear_reduce_scatter, expect_kda, None),
+            ):
+                with patch("laoyao_ops.gemm_reduce_scatter", wraps=laoyao_ops.gemm_reduce_scatter) as spy:
+                    got = fn(a, proj, max_ctas=max_ctas)
+                    assert (spy.call_count == 1) == expect, f"{fn.__name__} fused={expect} mismatch at M={2*p_loc}"
+                    if expect:
+                        assert spy.call_args.args[2] is expected_rs_buf
+                        assert spy.call_args.kwargs.get("max_ctas") == max_ctas
+                cos = F.cosine_similarity(got.float().reshape(-1), ref.float().reshape(-1), dim=0).item()
+                assert cos >= 0.99999, f"{fn.__name__} parity failed at M={2*p_loc}: cos={cos}"
+
+        # 4. LatentMoE Stage 2/3 fused shared-expert GEMM-RS (max_ctas=112) vs unfused parity on aux_stream.
+        moe = LatentMoE(
+            hidden_size=256,
+            latent_size=256,
+            moe_intermediate_size=128,
+            num_experts=4,
+            top_k=2,
+            dtype=torch.bfloat16,
+            device=dev,
+            num_shared_experts=2,
+        )
+        symm = laoyao_ops.create_mxfp4_mega_moe_buffer(
+            ps.ep_group,
+            max_num_tokens=128,
+            hidden_size=256,
+            intermediate_size=128,
+            num_local_experts=2,
+            top_k=2,
+            device=dev,
+        )
+        moe.bind_symm_buffer(symm)
+        torch.manual_seed(400)
+        for p in moe.parameters():
+            p.data.copy_(torch.randn_like(p) * 0.02)
+        moe.load_unquantized_experts(
+            torch.randn((4, 128, 256), dtype=torch.bfloat16) * 0.05,
+            torch.randn((4, 128, 256), dtype=torch.bfloat16) * 0.05,
+            torch.randn((4, 256, 128), dtype=torch.bfloat16) * 0.05,
+        )
+        with patch("laoyao_ops.lamport_all_gather", wraps=laoyao_ops.lamport_all_gather) as ag_spy:
+            w_gu, w_down = moe.gather_shared_weights()
+            assert ag_spy.call_count == 2
+            assert all(c.kwargs.get("max_ctas") == PCP_WEIGHT_AG_MAX_CTAS for c in ag_spy.call_args_list)
+            assert w_gu.shape == (512, 256) and w_down.shape == (256, 256)
+        aux_s = torch.cuda.Stream(device=dev)
+        ctx = ForwardContext(
+            attn_backends=[],
+            attn_metadata=[],
+            ep_meta=EpStepMeta(padded_tokens=64, is_decode=True),  # M=2*64=128 >= DP_SHARED_GEMM_RS_MIN_M
+            aux_stream=aux_s,
+            aux_events=(torch.cuda.Event(), torch.cuda.Event()),
+        )
+        torch.manual_seed(500 + rank)
+        x_in = torch.randn((64, 256), dtype=torch.bfloat16, device=dev)
+        from laoyao_infer.worker.forward_context import set_forward_context
+
+        with set_forward_context(ctx):
             with patch("laoyao_ops.gemm_reduce_scatter", wraps=laoyao_ops.gemm_reduce_scatter) as spy:
-                got = ps.cp_linear_reduce_scatter(a, proj)
-                assert (spy.call_count == 1) == expect_fused, f"expected fused={expect_fused} at p_loc={p_loc}, calls={spy.call_count}"
-            cos = F.cosine_similarity(got.float().reshape(-1), ref.float().reshape(-1), dim=0).item()
-            assert cos >= 0.99999, f"cp_linear_reduce_scatter parity failed at p_loc={p_loc}: cos={cos}"
+                out_fused = moe(x_in)
+                assert spy.call_count == 1 and spy.call_args.args[2] is expected_rs_buf
+                assert spy.call_args.kwargs.get("max_ctas") == DP_SHARED_GEMM_RS_MAX_CTAS
+            with patch.object(ps, "can_ep_linear_reduce_scatter", return_value=False):
+                out_ref = moe(x_in)
+        cos = F.cosine_similarity(out_fused.float().reshape(-1), out_ref.float().reshape(-1), dim=0).item()
+        assert cos >= 0.9999, f"LatentMoE Stage 3 fused GEMM-RS parity failed: cos={cos}"
+        aux_s.synchronize()
+        moe.bind_symm_buffer(None)
     finally:
         ps.destroy()
 

@@ -49,11 +49,11 @@ flowchart LR
 - **`ParallelState` 通信组与原语收敛（`distributed/parallel_state.py`）**：
   - **零冗余建组与缓冲复用**：
     - `kda_tp_size == tp_size`：直接复用 `tp_group`，无跨 DP 通信与额外缓冲；
-    - `kda_tp_size == ep_size`（最常见旗舰配置）：`kda_tp_group` 直接指向 `ep_group`，`kda_comm_buf` 直接指向 `ep_comm_buf`（**零额外建组、零额外对称显存**）；
-    - `kda_tp_size > tp_size` 且 `kda_tp_size != ep_size`（如 `EP=8, kda_tp=4` 或 `EP=1, kda_tp=4`）：按 `(pp, cp)` 内 `(stage_idx // kda_tp_size) * kda_tp_size + [0..kda_tp_size-1]` 构建 `kda_tp_group` 并绑定独立 3-stage `LamportCommBuffer`。
+    - `kda_tp_size == ep_size`（最常见旗舰配置）：`kda_tp_group` 直接指向 `ep_group`，`kda_comm_channel` 直接指向 `ep_comm_channel`（**零额外建组、零额外对称显存**）；
+    - `kda_tp_size > tp_size` 且 `kda_tp_size != ep_size`（如 `EP=8, kda_tp=4` 或 `EP=1, kda_tp=4`）：按 `(pp, cp)` 内 `(stage_idx // kda_tp_size) * kda_tp_size + [0..kda_tp_size-1]` 构建 `kda_tp_group` 并绑定独立隔离通道 `LamportCommChannel`（64 MiB 3-stage `data` + 32 MiB 2-stage MC `gemm_rs` + 64 KiB `meta`）。
   - **共享原语**：
     1. 将 `LatentMoE._prepare_ep_token_slice` 抽为公共辅助，供 `LatentMoE` 与 `KdaAttention` 共享 `TP 切片 → pad 至 t_ep → 尾端 tp_all_gather[:t_dp]`；
-    2. 统一底层 Lamport 辅助并暴露 `kda_all_gather` / `kda_reduce_scatter` / `kda_all_gather_int32`：对非负 `int32` 元数据（绝不出现 Lamport 哨兵 `0x80000000`），当 `x.numel() % 4 == 0`（16B 对齐）时零拷贝 `.view(torch.float32)` 直调 `laoyao_ops.lamport_all_gather`（`~5 µs`、零 NCCL、Full CUDA Graph 安全）。
+    2. 统一底层 Lamport 辅助并暴露 `kda_all_gather` / `kda_reduce_scatter` / `kda_linear_reduce_scatter`（`M >= 512` 走专用 2-stage MC `gemm_reduce_scatter`，免 Direct↔MC 模式切换 barrier）与 `kda_all_gather_int32`：对非负 `int32` 元数据直走专用 64 KiB `meta` 缓冲（避免 1-CTA 清零大激活缓冲，零 NCCL、Full CUDA Graph 安全）。
 
 ## 统一 `shard_size` 全局共享状态池
 
