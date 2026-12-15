@@ -156,6 +156,7 @@ class CudaGraphRunner:
         self._graph_pool = torch.cuda.graph_pool_handle()
         self._stream = torch.cuda.Stream(device=device, priority=compute_prio)
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._greedy_mtp_graphs: dict[int, torch.cuda.CUDAGraph] = {}
 
     @property
     def is_unified_mtp(self) -> bool:
@@ -166,6 +167,8 @@ class CudaGraphRunner:
         bs: int,
         static_batch: StepBatch,
         ctx: ForwardContext,
+        *,
+        all_greedy: bool = False,
     ) -> None:
         n_tok = bs * self.q_per_req
         if self._is_unified_mtp:
@@ -203,6 +206,7 @@ class CudaGraphRunner:
                 self._cg_packed_out[:bs],
                 output_rank=self._output_rank,
                 hisparse_executors=self._hisparse_executors,
+                all_greedy=all_greedy,
             )
             return
 
@@ -276,21 +280,30 @@ class CudaGraphRunner:
                 self._stream.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(self._stream):
                     for _ in range(warmup_iters):
-                        self._run_graph_body(bs, static_batch, ctx)
+                        self._run_graph_body(bs, static_batch, ctx, all_greedy=False)
+                    if self._is_unified_mtp and idx == 0:
+                        self._run_graph_body(bs, static_batch, ctx, all_greedy=True)
                 self._stream.synchronize()
                 if ps.is_distributed:
                     dist.barrier()
 
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph, pool=self._graph_pool, stream=self._stream):
-                    self._run_graph_body(bs, static_batch, ctx)
+                    self._run_graph_body(bs, static_batch, ctx, all_greedy=False)
                 self._graphs[bs] = graph
+                if self._is_unified_mtp:
+                    greedy_graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(greedy_graph, pool=self._graph_pool, stream=self._stream):
+                        self._run_graph_body(bs, static_batch, ctx, all_greedy=True)
+                    self._greedy_mtp_graphs[bs] = greedy_graph
             self._stream.synchronize()
 
         self._last_mtp_key = None
 
-    def _validate_replay(self, bs: int, raw_bs: int, ep_meta: Optional[EpStepMeta]) -> torch.cuda.CUDAGraph:
-        graph = self._graphs.get(bs)
+    def _validate_replay(
+        self, bs: int, raw_bs: int, ep_meta: Optional[EpStepMeta], *, greedy_mtp: bool = False
+    ) -> torch.cuda.CUDAGraph:
+        graph = (self._greedy_mtp_graphs if greedy_mtp else self._graphs).get(bs)
         if graph is None:
             raise RuntimeError(f"no captured CUDA Graph for bucket bs={bs} (available: {list(self.capture_sizes)})")
         if raw_bs < 0 or raw_bs > bs:
@@ -316,10 +329,11 @@ class CudaGraphRunner:
         ep_meta: Optional[EpStepMeta] = None,
     ) -> torch.Tensor:
         """Replay unified single-graph MTP Decode with 0 pre-graph ops on steady-state steps."""
-        if not self._is_unified_mtp or self._cg_packed_out is None:
+        if not self._is_unified_mtp or self._cg_packed_out is None or self._request_slots is None:
             raise RuntimeError("replay_mtp_decode requires unified MTP CUDA Graph capture")
         raw_bs = len(req_slots_cpu)
-        graph = self._validate_replay(bs, raw_bs, ep_meta)
+        all_greedy = self._request_slots.are_all_greedy(req_slots_cpu)
+        graph = self._validate_replay(bs, raw_bs, ep_meta, greedy_mtp=all_greedy)
 
         key = (bs, tuple(req_slots_cpu))
         if key != self._last_mtp_key:
@@ -381,9 +395,10 @@ class CudaGraphRunner:
 
     def close(self) -> None:
         """Destroy all captured graphs before releasing KV pools, EP buffers, or NCCL groups."""
-        if self._graphs:
+        if self._graphs or self._greedy_mtp_graphs:
             torch.cuda.synchronize(self.device)
             self._graphs.clear()
+            self._greedy_mtp_graphs.clear()
         self._graph_pool = None
         self._cg_packed_out = None
         self._last_mtp_key = None

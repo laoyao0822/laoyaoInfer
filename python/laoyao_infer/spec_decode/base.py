@@ -90,6 +90,7 @@ class Speculator(ABC):
         *,
         output_rank: int,
         hisparse_executors: Sequence[Any] = (),
+        all_greedy: bool = False,
     ) -> None:
         """Execute Verify + Reject + async KDA/HiSparse forks + Draft inside the unified Decode CUDA Graph."""
         raise NotImplementedError(f"{type(self).__name__} does not implement unified CUDA Graph verify+draft")

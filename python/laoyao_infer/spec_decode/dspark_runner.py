@@ -180,8 +180,8 @@ class DSparkSpeculator(Speculator):
         bonus_tokens: torch.Tensor,
         base_logits: torch.Tensor,
         new_seq_len: torch.Tensor,
-        temps: torch.Tensor,
-        seeds: torch.Tensor,
+        temps: Optional[torch.Tensor],
+        seeds: Optional[torch.Tensor],
         out_tokens: torch.Tensor,
         *,
         write_draft_logits: bool,
@@ -191,10 +191,14 @@ class DSparkSpeculator(Speculator):
         bs = bonus_tokens.shape[0]
         w1 = self.draft_model.markov_w1
         w2 = self.draft_model.markov_w2
-        pos_t = (new_seq_len.unsqueeze(1) + self._k_offsets.unsqueeze(0)).transpose(0, 1).contiguous()  # [K, B]
+        pos_t = (
+            (new_seq_len.unsqueeze(1) + self._k_offsets.unsqueeze(0)).transpose(0, 1).contiguous()
+            if temps is not None
+            else None
+        )
         prev_cur = bonus_tokens
         for i in range(self._k):
-            step_seeds = seeds if i == 0 else torch.bitwise_xor(seeds, i << 32)
+            step_seeds = None if seeds is None else (seeds if i == 0 else torch.bitwise_xor(seeds, i << 32))
             out_tok_i = self._step_tok_buf[i, :bs]
             logits_i = base_logits[:, i, :]
             laoyao_ops.dspark_markov_sample_step(
@@ -204,8 +208,8 @@ class DSparkSpeculator(Speculator):
                 logits_i,
                 temperatures=temps,
                 seeds=step_seeds,
-                pos=pos_t[i],
-                apply_temperature=True,
+                pos=None if pos_t is None else pos_t[i],
+                apply_temperature=temps is not None,
                 is_drafting=True,
                 out_token_ids=out_tok_i,
                 out_draft_logits=logits_i if write_draft_logits else None,
@@ -241,8 +245,8 @@ class DSparkSpeculator(Speculator):
         new_seq_len: torch.Tensor,
         bonus_tokens: torch.Tensor,
         is_active: Optional[torch.Tensor],
-        temps: torch.Tensor,
-        seeds: torch.Tensor,
+        temps: Optional[torch.Tensor],
+        seeds: Optional[torch.Tensor],
         out_draft_tokens: torch.Tensor,
         out_base_logits: Optional[torch.Tensor],
         *,
@@ -339,6 +343,7 @@ class DSparkSpeculator(Speculator):
         *,
         output_rank: int,
         hisparse_executors: Sequence[Any] = (),
+        all_greedy: bool = False,
     ) -> None:
         """Stage 2 + 3 inside Unified Decode CUDA Graph: Verify, Reject, forked KDA/HiSparse, and Draft."""
         assert not self.context_kv_only and aux_hidden is not None and self._row_ids_buf is not None
@@ -346,30 +351,42 @@ class DSparkSpeculator(Speculator):
         req_slots_l = cg_req_slots.long()
         rem = (max_sl - base_len).clamp(min=1, max=self._q)
 
-        # 1. Target Logits -> 统一 AOT 拒绝采样（核内按温度逐行自动走 Greedy argmax 或随机采样，单图全覆盖）。
+        # 1. Target Logits -> AOT 拒绝采样（Greedy 图免全词表 logits 读/写与搬运；随机图走全档精确拒绝采样）。
         target_logits = self.target_model.compute_logits(hidden_states).view(bs, self._q, self.cfg.vocab_size)
+        temps: Optional[torch.Tensor] = None
+        seeds: Optional[torch.Tensor] = None
         if ps.rank == output_rank:
-            assert self.draft_logits is not None
             drafts = slots.draft_tokens.index_select(0, req_slots_l)
             num_draft = slots.num_draft_tokens.index_select(0, req_slots_l)
-            temps, top_k, top_p, seeds = slots.all_sampling_params(req_slots_l)
-            draft_logits_b = torch.empty(
-                (bs, self._k, self.cfg.draft_vocab_size), dtype=self.draft_logits.dtype, device=self.device
-            )
-            copy_stochastic_draft_logits(self.draft_logits, draft_logits_b, cg_req_slots, temps, is_gather=True)
-            accepted_tokens, accepted_counts = laoyao_ops.dspark_rejection_sample(
-                drafts,
-                num_draft_tokens=num_draft,
-                target_logits=target_logits,
-                draft_logits=draft_logits_b,
-                temperatures=temps,
-                top_k=top_k,
-                top_p=top_p,
-                seeds=seeds,
-                pos=base_len,
-                apply_temperature=True,
-                method=self.rejection_method,
-            )
+            if all_greedy:
+                target_ids = laoyao_ops.argmax_sample(target_logits.reshape(bs * self._q, self.cfg.vocab_size)).view(
+                    bs, self._q
+                )
+                accepted_tokens, accepted_counts = laoyao_ops.dspark_rejection_sample(
+                    drafts,
+                    num_draft_tokens=num_draft,
+                    target_token_ids=target_ids,
+                )
+            else:
+                assert self.draft_logits is not None
+                temps, top_k, top_p, seeds = slots.all_sampling_params(req_slots_l)
+                draft_logits_b = torch.empty(
+                    (bs, self._k, self.cfg.draft_vocab_size), dtype=self.draft_logits.dtype, device=self.device
+                )
+                copy_stochastic_draft_logits(self.draft_logits, draft_logits_b, cg_req_slots, temps, is_gather=True)
+                accepted_tokens, accepted_counts = laoyao_ops.dspark_rejection_sample(
+                    drafts,
+                    num_draft_tokens=num_draft,
+                    target_logits=target_logits,
+                    draft_logits=draft_logits_b,
+                    temperatures=temps,
+                    top_k=top_k,
+                    top_p=top_p,
+                    seeds=seeds,
+                    pos=base_len,
+                    apply_temperature=True,
+                    method=self.rejection_method,
+                )
             commit_lens = torch.where(active, torch.minimum(accepted_counts + 1, rem), 0).to(torch.int32)
             accepted_tokens = torch.where(
                 self._q_offsets.unsqueeze(0) < commit_lens.unsqueeze(1), accepted_tokens, -1
@@ -382,7 +399,8 @@ class DSparkSpeculator(Speculator):
                 ).contiguous()
                 ps.tp_broadcast(packed_tp, src_global_rank=output_rank)
         else:
-            temps, seeds = slots.draft_temps_seeds(req_slots_l)
+            if not all_greedy:
+                temps, seeds = slots.draft_temps_seeds(req_slots_l)
             packed_tp = torch.empty((bs, self._q + 2), dtype=torch.int32, device=self.device)
             ps.tp_broadcast(packed_tp, src_global_rank=output_rank)
             commit_lens = packed_tp[:, 0].contiguous()
@@ -418,7 +436,7 @@ class DSparkSpeculator(Speculator):
         row_ids = self._row_ids_buf[:bs]
         self._write_verify_context_kv(aux_hidden, row_ids, swa_bt, base_len, commit_lens)
         draft_out = torch.empty((bs, self._k), dtype=torch.int32, device=self.device)
-        write_logits = self._is_output_rank and self.draft_logits is not None
+        write_logits = (not all_greedy) and self._is_output_rank and self.draft_logits is not None
         logits_buf = self._draft_from_anchor(
             bs,
             row_ids,
@@ -435,6 +453,7 @@ class DSparkSpeculator(Speculator):
         slots.draft_tokens.index_copy_(0, req_slots_l, torch.where(active.unsqueeze(1), draft_out, 0))
         slots.num_draft_tokens.index_copy_(0, req_slots_l, torch.where(active, self._k, 0).to(torch.int32))
         if write_logits and self.draft_logits is not None:
+            assert temps is not None
             copy_stochastic_draft_logits(logits_buf, self.draft_logits, cg_req_slots, temps, is_gather=False)
 
         # 4. 副流在结束捕图前汇回主流（KDA/HiSparse 远短于 Draft，关键路径零新增延迟，且保证图完即全量落盘）。

@@ -122,10 +122,11 @@ class ForwardContext:
         ev_fork, ev_join = self.aux_events
         ev_fork.record(main_stream)
         self.aux_stream.wait_event(ev_fork)
+        # 主流（协作核 MegaMoE / 8 卡集体通信 / Indexer）优先入队抢占 SM 与齐步栅栏，副流并发填充剩余 SM。
+        main_out = main_fn()
         with torch.cuda.stream(self.aux_stream):
             aux_out = aux_fn()
         ev_join.record(self.aux_stream)
-        main_out = main_fn()
         main_stream.wait_event(ev_join)
         return main_out, aux_out
 
@@ -149,13 +150,13 @@ class ForwardContext:
         ev_fork.record(main_stream)
         self.aux_stream.wait_event(ev_fork)
         self.down_proj_stream.wait_event(ev_fork)
+        main_out = main_fn()
         with torch.cuda.stream(self.aux_stream):
             aux1_out = aux1_fn()
         ev_join1.record(self.aux_stream)
         with torch.cuda.stream(self.down_proj_stream):
             aux2_out = aux2_fn()
         ev_join2.record(self.down_proj_stream)
-        main_out = main_fn()
         main_stream.wait_event(ev_join1)
         main_stream.wait_event(ev_join2)
         return main_out, aux1_out, aux2_out

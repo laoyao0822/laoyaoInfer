@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import laoyao_ops
 from laoyao_ops import KVCacheFormat
@@ -18,7 +18,7 @@ from laoyao_infer.distributed.pcp_layout import PcpStepLayout
 from laoyao_infer.ipc.wire_codec import CacheGroupKind, CacheGroupSpec, GroupSlotDelta, PoolTier
 from laoyao_infer.kv_pool.pool_store import GroupPoolSpec, PhysicalKVPool
 from laoyao_infer.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
-from laoyao_infer.layers.mxfp8_proj import Mxfp8Activation
+from laoyao_infer.layers.mxfp8_proj import Mxfp8Activation, is_mxfp8_linear
 from laoyao_infer.layers.norm import LayerNormFP32, RMSNorm
 from laoyao_infer.worker.forward_context import ForwardContext, StepBatch, get_forward_context
 
@@ -28,6 +28,7 @@ _MLA_LATENT_DIM = _MLA_KV_LORA_RANK + _MLA_ROPE_DIM  # 576
 _DSA_INDEX_HEAD_DIM = 128
 _DSA_FUSED_PREFILL_HEADS = 32
 _DSA_DECODE_LOGITS_BUDGET_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB per-chunk budget (aligned with vLLM SM100)
+_GATE_OVERLAP_MAX_TOKENS = 512  # Decode/小批下将独立 g_proj 与 Sparse MLA + W_UV 双流重叠
 
 
 def _align16(n: int) -> int:
@@ -241,6 +242,32 @@ class MlaDsaAttention(AttentionLayerBase):
         q_nope_abs = torch.bmm(q_nope.transpose(0, 1), self.w_uk).transpose(0, 1)
         return laoyao_ops.mla_q_concat_quant(q_nope_abs, q_pe, q_scale=backend.mla_q_scale)
 
+    def _gate_and_out_proj(
+        self,
+        attn_out: torch.Tensor,
+        gate: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        """Apply sigmoid output gate (fusing swizzled MXFP8 quant when `o_proj` is MXFP8) and `o_proj`."""
+        flat = attn_out.reshape(num_tokens, self.local_num_heads * self.v_head_dim)
+        if is_mxfp8_linear(self.o_proj):
+            g_in = gate if (gate.stride(1) == 1 and (num_tokens <= 1 or (gate.stride(0) % 8) == 0)) else gate.contiguous()
+            x_q, x_sf = laoyao_ops.mla_output_gate_mxfp8_quant(flat, g_in, swizzled=True)
+            return self.o_proj(Mxfp8Activation(x_q, x_sf, swizzled=True))
+        return self.o_proj(flat * torch.sigmoid(gate))
+
+    def _finish_latent_output(
+        self,
+        latent_out: torch.Tensor,
+        gate: Optional[torch.Tensor],
+        num_tokens: int,
+    ) -> torch.Tensor:
+        if gate is not None and is_mxfp8_linear(self.o_proj):
+            attn_out = laoyao_ops.mla_value_gate(latent_out, self.w_uv_t, None, w_uv_transposed=True)
+            return self._gate_and_out_proj(attn_out, gate, num_tokens)
+        attn_out = laoyao_ops.mla_value_gate(latent_out, self.w_uv_t, gate, w_uv_transposed=True)
+        return self.o_proj(attn_out.reshape(num_tokens, self.local_num_heads * self.v_head_dim))
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -255,16 +282,17 @@ class MlaDsaAttention(AttentionLayerBase):
         kv_end = self.q_lora_rank + self.kv_latent_dim
         c_kv_raw = in_out[:, self.q_lora_rank : self.q_lora_rank + self.kv_lora_rank]
         k_pe = in_out[:, self.q_lora_rank + self.kv_lora_rank : kv_end]
+        g_in = prequant_mxfp8 if prequant_mxfp8 is not None else hidden_states
         gate: Optional[torch.Tensor] = None
-        if self.g_proj is not None:
-            gate = self.g_proj(prequant_mxfp8 if prequant_mxfp8 is not None else hidden_states)
-        elif self.g_proj_idx is not None:
+        if self.g_proj is None and self.g_proj_idx is not None:
             g_off = self.in_proj.offsets[self.g_proj_idx]
             gate = in_out[:, g_off : g_off + self.in_proj.shard_sizes[self.g_proj_idx]]
 
         ctx = get_forward_context()
         if ctx.is_profile:
             _ = self.q_a_layernorm(q_a_raw)
+            if self.g_proj is not None:
+                _ = self.g_proj(g_in)
             out = torch.empty(
                 (num_tokens, self.local_num_heads * self.v_head_dim), dtype=in_out.dtype, device=in_out.device
             )
@@ -287,8 +315,9 @@ class MlaDsaAttention(AttentionLayerBase):
             latent_out = backend.pcp_executor.forward_layer(
                 self, q_a_raw, c_kv_raw, k_pe, idx_k_raw, idx_weights_pcp, meta, ctx.cp_meta
             )
-            attn_out = laoyao_ops.mla_value_gate(latent_out, self.w_uv_t, gate, w_uv_transposed=True)
-            return self.o_proj(attn_out.reshape(num_tokens, self.local_num_heads * self.v_head_dim))
+            if self.g_proj is not None:
+                gate = self.g_proj(g_in)
+            return self._finish_latent_output(latent_out, gate, num_tokens)
 
         if backend.hisparse_executor is not None and not meta.is_decode:
             assert self.has_dsa and self.idx_wk_idx is not None and self.idx_wp_idx is not None
@@ -303,8 +332,9 @@ class MlaDsaAttention(AttentionLayerBase):
                 in_out[:, wp_off : wp_off + self.index_num_heads],
                 meta,
             )
-            attn_out = laoyao_ops.mla_value_gate(latent_out, self.w_uv_t, gate, w_uv_transposed=True)
-            return self.o_proj(attn_out.reshape(num_tokens, self.local_num_heads * self.v_head_dim))
+            if self.g_proj is not None:
+                gate = self.g_proj(g_in)
+            return self._finish_latent_output(latent_out, gate, num_tokens)
 
         mla_cache = backend.mla_caches[self.local_layer_idx]
 
@@ -355,10 +385,30 @@ class MlaDsaAttention(AttentionLayerBase):
             )
             q_full = self.q_proj(q_latent).view(num_tokens, self.local_num_heads, self.qk_head_dim)
 
-        latent_out = backend.forward_mla(q_full, idx_q, idx_weights, self, meta, ctx)
-        # 单核融合 latent @ W_UV^T * sigmoid(gate)。
-        attn_out = laoyao_ops.mla_value_gate(latent_out, self.w_uv_t, gate, w_uv_transposed=True)
-        return self.o_proj(attn_out.reshape(num_tokens, self.local_num_heads * self.v_head_dim))
+        overlap_g = (
+            self.g_proj is not None
+            and meta.is_decode
+            and num_tokens <= _GATE_OVERLAP_MAX_TOKENS
+            and ctx.aux_stream is not None
+        )
+        if overlap_g:
+            assert self.g_proj is not None and ctx.aux_stream is not None
+            if isinstance(g_in, Mxfp8Activation):
+                g_in.q.record_stream(ctx.aux_stream)
+                g_in.sf.record_stream(ctx.aux_stream)
+            else:
+                g_in.record_stream(ctx.aux_stream)
+            attn_out, gate = backend.forward_mla(
+                q_full, idx_q, idx_weights, self, meta, ctx, g_proj_fn=lambda: self.g_proj(g_in)  # type: ignore[misc]
+            )
+            assert gate is not None
+            gate.record_stream(torch.cuda.current_stream(gate.device))
+            return self._gate_and_out_proj(attn_out, gate, num_tokens)
+
+        if self.g_proj is not None:
+            gate = self.g_proj(g_in)
+        latent_out, _ = backend.forward_mla(q_full, idx_q, idx_weights, self, meta, ctx)
+        return self._finish_latent_output(latent_out, gate, num_tokens)
 
 
 class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
@@ -908,6 +958,21 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
         row_ends = meta.cu_seqlen_ke - meta.cu_seqlen_ks  # type: ignore[operator]
         return laoyao_ops.dsa_topk_select(logits, row_starts, row_ends, top_k=layer.index_topk)
 
+    @staticmethod
+    def _finish_phase2(
+        latent_fn: Callable[[], torch.Tensor],
+        layer: MlaDsaAttention,
+        ctx: ForwardContext,
+        g_proj_fn: Optional[Callable[[], torch.Tensor]],
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """When `g_proj_fn` is set, overlap Phase 2 (MLA + W_UV on main || g_proj on aux_stream)."""
+        if g_proj_fn is None:
+            return latent_fn(), None
+        return ctx.fork_join(
+            lambda: laoyao_ops.mla_value_gate(latent_fn(), layer.w_uv_t, None, w_uv_transposed=True),
+            g_proj_fn,
+        )
+
     def forward_mla(
         self,
         q_full: torch.Tensor,
@@ -916,9 +981,11 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
         layer: MlaDsaAttention,
         meta: MlaDsaMetadata,
         ctx: ForwardContext,
-    ) -> torch.Tensor:
+        *,
+        g_proj_fn: Optional[Callable[[], torch.Tensor]] = None,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.hisparse_executor is not None:
-            return self.hisparse_executor.forward_mla(q_full, idx_q, idx_weights, layer, meta, ctx)
+            return self.hisparse_executor.forward_mla(q_full, idx_q, idx_weights, layer, meta, ctx, g_proj_fn=g_proj_fn)
 
         mla_cache = self.mla_caches[layer.local_layer_idx]
         bt = meta.block_table_active
@@ -928,19 +995,25 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
         # 1. 短上下文（<= index_topk 且非 FP8_DS_MLA）统一 batch 或纯 Decode：直走单核 dense_mla_fwd（跳过 Indexer）。
         if not use_dsa_sparse and meta.uniform_q_len and self.mla_kv_format != KVCacheFormat.FP8_DS_MLA:
             q_mla = layer._prepare_q_mla(q_full, self)
-            return laoyao_ops.dense_mla_fwd(
-                q_mla,
-                mla_cache,
-                bt,
-                meta.seq_lens,
-                kv_format=self.mla_kv_format,
-                sm_scale=layer.scale,
-                q_scale=self.mla_q_scale,
-                k_scale=self.mla_k_scale,
-                causal=True,
+            return self._finish_phase2(
+                lambda: laoyao_ops.dense_mla_fwd(
+                    q_mla,
+                    mla_cache,
+                    bt,
+                    meta.seq_lens,
+                    kv_format=self.mla_kv_format,
+                    sm_scale=layer.scale,
+                    q_scale=self.mla_q_scale,
+                    k_scale=self.mla_k_scale,
+                    causal=True,
+                ),
+                layer,
+                ctx,
+                g_proj_fn,
             )
 
-        # 2. 长上下文纯 Decode（> index_topk 或 FP8_DS_MLA）：双流重叠 W_UK+q_quant (aux) || DSA Indexer (main) -> Sparse MLA。
+        # 2. 长上下文纯 Decode（> index_topk 或 FP8_DS_MLA）：
+        #    Phase 1: DSA Indexer (main) || W_UK+q_quant (aux)；Phase 2: Sparse MLA+W_UV (main) || g_proj (aux)。
         if meta.is_decode and layer.has_dsa:
             assert idx_q is not None and idx_weights is not None
             aux_stream = ctx.aux_stream
@@ -953,7 +1026,12 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
             )
             if aux_stream is not None:
                 q_mla.record_stream(main_stream)
-            return self._run_sparse_mla(q_mla, mla_cache, req_ids, bt, topk, layer.scale)
+            return self._finish_phase2(
+                lambda: self._run_sparse_mla(q_mla, mla_cache, req_ids, bt, topk, layer.scale),
+                layer,
+                ctx,
+                g_proj_fn,
+            )
 
         q_mla = layer._prepare_q_mla(q_full, self)
         # 3. 变长短上下文（如 Chunked/Mixed 批内各请求 q_len 不等，或无 DSA 的 FP8_DS_MLA）：直接构造因果逻辑索引走 sparse_mla_fwd。
@@ -965,12 +1043,22 @@ class MlaDsaBackend(AttentionBackend, PagedBlockTableMixin):
             else:
                 topk_dense = torch.where(cols <= meta.positions.unsqueeze(1), cols, -1)
                 req_ids = meta.q_token_to_seq  # type: ignore[assignment]
-            return self._run_sparse_mla(q_mla, mla_cache, req_ids, bt, topk_dense, layer.scale)
+            return self._finish_phase2(
+                lambda: self._run_sparse_mla(q_mla, mla_cache, req_ids, bt, topk_dense, layer.scale),
+                layer,
+                ctx,
+                g_proj_fn,
+            )
 
         # 4. 长上下文 Prefill / Chunked Prefill / Mixed（> index_topk）：完整 DSA Prefill 链 -> Sparse MLA。
         assert idx_q is not None and idx_weights is not None
         topk = self._score_prefill_topk(idx_q, idx_weights, layer, meta, idx_bt)
-        return self._run_sparse_mla(q_mla, mla_cache, meta.q_token_to_seq, bt, topk, layer.scale)  # type: ignore[arg-type]
+        return self._finish_phase2(
+            lambda: self._run_sparse_mla(q_mla, mla_cache, meta.q_token_to_seq, bt, topk, layer.scale),  # type: ignore[arg-type]
+            layer,
+            ctx,
+            g_proj_fn,
+        )
 
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:  # type: ignore[override]
         raise NotImplementedError("MlaDsaAttention calls MlaDsaBackend.forward_mla directly")

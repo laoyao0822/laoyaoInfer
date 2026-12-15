@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import TYPE_CHECKING, Any, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 import laoyao_ops
 import numpy as np
@@ -595,8 +595,10 @@ class HiSparseMlaExecutor:
         layer: MlaDsaAttention,
         meta: MlaDsaMetadata,
         ctx: ForwardContext,
-    ) -> torch.Tensor:
-        """Unified Decode HiSparse path (100% Full CUDA Graph safe, 2-stream W_UK+q_quant || Indexer+UVA gather)."""
+        *,
+        g_proj_fn: Optional[Callable[[], torch.Tensor]] = None,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Unified Decode HiSparse path (100% Full CUDA Graph safe, Phase 1 Indexer||W_UK, Phase 2 MLA+W_UV||g_proj)."""
         assert idx_q is not None and idx_weights is not None
         backend = self.backend
         l_idx = layer.local_layer_idx
@@ -611,17 +613,25 @@ class HiSparseMlaExecutor:
         if aux_stream is not None:
             q_mla.record_stream(main_stream)
 
-        # 4. 单次 sparse_mla_fwd 通读 Active Tail + Hot Cache（零 merge_attn_states）。
-        return laoyao_ops.sparse_mla_fwd(
-            q_mla,
-            backend.mla_caches[l_idx],
-            phys_topk,
-            kv_format=backend.mla_kv_format,
-            valid_counts=valid_counts,
-            q_scale=backend.mla_q_scale,
-            k_scale=backend.mla_k_scale,
-            sm_scale=layer.scale,
-            block_size=self.page_size,
+        def _sparse_mla() -> torch.Tensor:
+            # 4. 单次 sparse_mla_fwd 通读 Active Tail + Hot Cache（零 merge_attn_states）。
+            return laoyao_ops.sparse_mla_fwd(
+                q_mla,
+                backend.mla_caches[l_idx],
+                phys_topk,
+                kv_format=backend.mla_kv_format,
+                valid_counts=valid_counts,
+                q_scale=backend.mla_q_scale,
+                k_scale=backend.mla_k_scale,
+                sm_scale=layer.scale,
+                block_size=self.page_size,
+            )
+
+        if g_proj_fn is None:
+            return _sparse_mla(), None
+        return ctx.fork_join(
+            lambda: laoyao_ops.mla_value_gate(_sparse_mla(), layer.w_uv_t, None, w_uv_transposed=True),
+            g_proj_fn,
         )
 
     def _get_prefill_ws(self, slot: int, total_ws_pages: int, page_bytes: int) -> torch.Tensor:
